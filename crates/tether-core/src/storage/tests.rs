@@ -21,6 +21,7 @@ fn session(id: &str, workspace_id: &str) -> Session {
         workspace_id: workspace_id.into(),
         runner_id: "codex".into(),
         has_bot_prompt: true,
+        owner_plugin: None,
         origin: SessionOrigin::Bot {
             bot_id: "example".into(),
         },
@@ -610,4 +611,117 @@ fn tracks_monotonic_session_changes_across_mutations_reopen_and_backfill() {
     assert_eq!(deletions.changes[1].workspace_id, "ws-b");
     assert_eq!(deletions.changes[1].kind, crate::SessionChangeKind::Deleted);
     assert!(deletions.changes[1].session.is_none());
+}
+
+#[test]
+fn owner_migration_only_uses_historical_prompts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("old.db");
+    let store = SqliteStore::open(&db).unwrap();
+    store.create_workspace(&workspace("ws")).unwrap();
+    for id in ["a", "b", "main"] {
+        store.create_session(&session(id, "ws")).unwrap();
+    }
+    let prompt = |id: &str, sender: &str| SessionEvent {
+        kind: SessionEventKind::Prompt {
+            sender: sender.into(),
+            text: "继续".into(),
+            images: vec![],
+        },
+        ..event(sender, id, 1)
+    };
+    for (id, sender) in [
+        ("a", "plugin::bad"),
+        ("a", "plugin:bad id:note"),
+        ("a", "plugin: padded :note"),
+        ("a", "plugin:agent-group:member"),
+        ("a", "plugin:later"),
+        ("b", "plugin:Beta_2"),
+        ("main", "plugin:"),
+        ("main", "plugin:invalid.name"),
+        ("main", "plugin:不合法:note"),
+    ] {
+        store.append_event(&prompt(id, sender)).unwrap();
+    }
+    store
+        .db
+        .execute_batch(
+            "ALTER TABLE sessions DROP COLUMN owner_plugin;
+        ALTER TABLE session_changes DROP COLUMN owner_plugin;
+        DELETE FROM runtime_settings WHERE key='session_owner_migrated';",
+        )
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(&db).unwrap();
+    store
+        .append_event(&prompt("main", "plugin:forged"))
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(db).unwrap();
+    let main = store
+        .list_sessions_scoped(None, SessionScope::Main, None)
+        .unwrap();
+    assert_eq!(main.len(), 1);
+    assert_eq!(main[0].id, "main");
+    for (id, owner) in [("a", "agent-group"), ("b", "Beta_2")] {
+        let page = store
+            .list_session_changes_scoped(0, 10, None, SessionScope::All, Some(owner))
+            .unwrap();
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(page.changes[0].session_id, id);
+        assert_eq!(
+            page.changes[0]
+                .session
+                .as_ref()
+                .unwrap()
+                .owner_plugin
+                .as_deref(),
+            Some(owner)
+        );
+    }
+}
+
+#[test]
+fn scoped_changes_filter_before_limit_and_retain_both_kinds_of_tombstones() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for ws in ["ws", "other"] {
+        store.create_workspace(&workspace(ws)).unwrap();
+    }
+    for (id, ws, owner) in [
+        ("main", "ws", None),
+        ("one", "ws", Some("x")),
+        ("two", "ws", Some("y")),
+        ("other", "other", Some("x")),
+        ("three", "ws", Some("x")),
+    ] {
+        store
+            .create_session(&Session {
+                owner_plugin: owner.map(str::to_owned),
+                ..session(id, ws)
+            })
+            .unwrap();
+    }
+    let page = |cursor| {
+        store
+            .list_session_changes_scoped(cursor, 1, Some("ws"), SessionScope::Plugin, Some("x"))
+            .unwrap()
+    };
+    let first = page(0);
+    assert!(first.has_more);
+    assert_eq!(first.changes[0].session_id, "one");
+    let last = page(first.next_cursor);
+    assert!(!last.has_more);
+    assert_eq!(last.changes[0].session_id, "three");
+    assert!(store
+        .list_sessions_scoped(None, SessionScope::Main, Some("x"))
+        .is_err());
+    store.delete_session("one").unwrap();
+    store.remove_workspace("ws").unwrap();
+    let single = page(last.next_cursor);
+    assert_eq!(single.changes[0].session_id, "one");
+    assert_eq!(single.changes[0].kind, SessionChangeKind::Deleted);
+    let cascade = page(single.next_cursor);
+    assert_eq!(cascade.changes[0].session_id, "three");
+    assert_eq!(cascade.changes[0].kind, SessionChangeKind::Deleted);
+    assert!(!cascade.has_more);
 }

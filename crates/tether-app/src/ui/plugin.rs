@@ -792,6 +792,35 @@ impl TetherWindow {
             }
         }
         self.plugins.sync(catalog);
+        if self.plugins.dialog.as_ref().is_some_and(|dialog| {
+            !self
+                .plugins
+                .cards
+                .get(&dialog.plugin_id)
+                .is_some_and(PluginCard::rail_enabled)
+        }) {
+            self.finish_plugin_dialog(false, window, cx);
+        }
+        if matches!(&self.view, View::Plugin(id) if !self.plugins.cards.get(id).is_some_and(PluginCard::rail_enabled))
+        {
+            self.change_view(View::Command, window, cx);
+        }
+        let available = |id: &String| {
+            self.plugins
+                .cards
+                .get(id)
+                .is_some_and(PluginCard::rail_enabled)
+        };
+        self.plugins.parked_panels.retain(|_, id| available(id));
+        self.plugins.last_popover.retain(|_, (id, _)| available(id));
+        self.plugins
+            .panel_widths
+            .retain(|id, _| self.plugins.cards.contains_key(id));
+        for tab in &mut self.plugins.command_tabs {
+            if matches!(&tab.return_view,Some(View::Plugin(id)) if !available(id)) {
+                tab.return_view = None;
+            }
+        }
         if self.plugins.inspector.as_ref().is_some_and(|id| {
             !self.plugins.cards.get(id).is_some_and(|c| {
                 c.snapshot.enabled
@@ -840,8 +869,7 @@ impl TetherWindow {
                     .cards
                     .get(&modal.plugin_id)
                     .is_some_and(|card| {
-                        card.startup_enabled
-                            && card.snapshot.enabled
+                        card.snapshot.enabled
                             && card.running()
                             && card.snapshot.restart_count == modal.restart_count
                     })
@@ -857,6 +885,8 @@ impl TetherWindow {
         }) {
             self.close_plugin_popover(cx);
         }
+        #[cfg(target_os = "macos")]
+        self.sync_plugin_webview(window);
         cx.notify();
     }
 
@@ -1377,12 +1407,13 @@ impl PluginCard {
         manifest.webview.is_some() && manifest.entry.is_none()
     }
 
+    fn declarative_bot_only(&self) -> bool {
+        let manifest = &self.snapshot.manifest;
+        manifest.entry.is_none() && manifest.webview.is_none() && !manifest.bots.is_empty()
+    }
+
     fn rail_enabled(&self) -> bool {
-        if self.frontend_only() {
-            self.snapshot.enabled
-        } else {
-            self.startup_enabled
-        }
+        self.snapshot.enabled
     }
 
     fn running(&self) -> bool {
@@ -1463,8 +1494,7 @@ impl PluginsState {
 
     pub(super) fn right_panel_available(&self, plugin: &str) -> bool {
         self.cards.get(plugin).is_some_and(|card| {
-            card.startup_enabled
-                && card.snapshot.enabled
+            card.snapshot.enabled
                 && card
                     .snapshot
                     .manifest
@@ -1545,7 +1575,7 @@ impl PluginsState {
         self.cards
             .values()
             .find(|card| {
-                card.startup_enabled
+                card.snapshot.enabled
                     && card
                         .snapshot
                         .manifest
@@ -1591,6 +1621,7 @@ impl PluginsState {
         self.install_root = catalog.install_root;
         self.issues = catalog.issues;
         self.error = catalog.error.map(Into::into);
+        self.cards.retain(|id, _| catalog.plugins.contains_key(id));
         for (id, snapshot) in catalog.plugins {
             match self.cards.entry(id) {
                 Entry::Occupied(mut entry) => {

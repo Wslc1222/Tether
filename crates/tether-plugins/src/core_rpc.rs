@@ -30,7 +30,8 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
         | RuntimeError::ApprovalNotPending { .. } => "not_found",
         RuntimeError::SessionBusy(_) | RuntimeError::WorkspaceBusy(_) => "busy",
         RuntimeError::NoAvailableRunner => "unavailable",
-        RuntimeError::EmptyPrompt
+        RuntimeError::Storage(StoreError::InvalidSessionScope)
+        | RuntimeError::EmptyPrompt
         | RuntimeError::EmptyWorkspaceGroupName
         | RuntimeError::InvalidWorkspaceOrder
         | RuntimeError::InvalidApprovalOption(_)
@@ -247,12 +248,13 @@ pub(crate) fn dispatch_core(
                     .map_err(runtime_err)?,
             )
         }
-        "core.list_sessions" => to_value(runtime.list_sessions().map_err(runtime_err)?),
-        "core.list_session_changes" => {
+        "core.list_sessions" | "core.list_session_changes" => {
             #[derive(Default, Deserialize)]
             struct Params {
                 #[serde(default)]
                 cursor: Option<u64>,
+                scope: Option<tether_core::SessionScope>,
+                owner_plugin: Option<String>,
                 #[serde(default)]
                 limit: Option<usize>,
                 #[serde(default)]
@@ -263,12 +265,26 @@ pub(crate) fn dispatch_core(
             } else {
                 parse(params)?
             };
+            let scope = p.scope.unwrap_or_default();
+            if method == "core.list_sessions" {
+                return to_value(
+                    runtime
+                        .list_sessions_scoped(
+                            p.workspace_id.as_deref(),
+                            scope,
+                            p.owner_plugin.as_deref(),
+                        )
+                        .map_err(runtime_err)?,
+                );
+            }
             to_value(
                 runtime
-                    .list_session_changes(
+                    .list_session_changes_scoped(
                         p.cursor.unwrap_or(0),
                         p.limit.unwrap_or(50),
                         p.workspace_id.as_deref(),
+                        scope,
+                        p.owner_plugin.as_deref(),
                     )
                     .map_err(runtime_err)?,
             )
@@ -288,6 +304,8 @@ pub(crate) fn dispatch_core(
                 runner_id: String,
                 #[serde(default = "default_origin")]
                 origin: SessionOrigin,
+                #[serde(default)]
+                managed: bool,
                 title: String,
                 #[serde(default)]
                 external_session_id: Option<String>,
@@ -316,6 +334,7 @@ pub(crate) fn dispatch_core(
                         p.thinking_level,
                         p.service_tier,
                         p.permission_mode,
+                        p.managed.then(|| plugin_id.to_owned()),
                     )
                     .map_err(runtime_err)?,
             )
@@ -946,6 +965,45 @@ mod tests {
                 .workspace_id,
             second
         );
+    }
+
+    #[test]
+    fn managed_sessions_use_the_authenticated_plugin_and_keep_all_as_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let ws = runtime
+            .add_workspace(dir.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let call = |method, params| dispatch_core(&runtime, "owner", dir.path(), method, params);
+        for managed in [false, true] {
+            let created=call("core.create_session",json!({"workspace_id":ws.id,"runner_id":"agy","title":"test","owner_plugin":"spoof","managed":managed})).unwrap();
+            assert_eq!(created["owner_plugin"], json!(managed.then_some("owner")));
+        }
+        for method in ["core.list_sessions", "core.list_session_changes"] {
+            for (params, count) in [
+                (Value::Null, 2),
+                (json!({"scope":"main"}), 1),
+                (json!({"owner_plugin":"owner"}), 1),
+                (json!({"owner_plugin":"spoof"}), 0),
+            ] {
+                let result = call(method, params).unwrap();
+                assert_eq!(
+                    result
+                        .as_array()
+                        .or_else(|| result["changes"].as_array())
+                        .unwrap()
+                        .len(),
+                    count
+                );
+            }
+            assert_eq!(
+                call(method, json!({"scope":"main","owner_plugin":"owner"}))
+                    .unwrap_err()
+                    .code,
+                "invalid_params"
+            );
+        }
     }
 
     #[test]

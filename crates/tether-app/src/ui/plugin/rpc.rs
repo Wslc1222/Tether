@@ -14,6 +14,7 @@ use tether_plugins::{
 use tokio::sync::oneshot;
 
 pub(in crate::ui) struct Dialog {
+    pub(super) plugin_id: String,
     spec: DialogSpec,
     pub(super) focus: FocusHandle,
     return_focus: Option<FocusHandle>,
@@ -132,6 +133,7 @@ impl TetherWindow {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
             self.plugins.dialog = Some(Dialog {
+                plugin_id: plugin,
                 spec,
                 focus,
                 return_focus,
@@ -264,7 +266,7 @@ impl TetherWindow {
                                 .cards
                                 .get(id)
                                 .filter(|c| {
-                                    c.startup_enabled
+                                    c.snapshot.enabled
                                         && c.snapshot.manifest.slots.contains(&PluginSlot::MainView)
                                 })
                                 .ok_or_else(|| RpcError::not_found("未找到目标视图"))?;
@@ -467,7 +469,7 @@ impl TetherWindow {
                             .plugins
                             .cards
                             .get(&plugin)
-                            .filter(|card| card.startup_enabled && card.snapshot.enabled)
+                            .filter(|card| card.snapshot.enabled)
                             .ok_or_else(|| RpcError::unavailable("插件未启用"))?;
                         let manifest = &card.snapshot.manifest;
                         if !manifest.slots.contains(&PluginSlot::Modal) {

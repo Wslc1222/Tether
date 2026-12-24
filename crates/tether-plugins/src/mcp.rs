@@ -67,6 +67,8 @@ struct ResourceReadOutput {
 }
 
 pub(crate) struct RegisteredMcp {
+    instance_id: u64,
+    view: Arc<crate::host::PluginView>,
     plugin_id: String,
     default_targets: Vec<ToolTarget>,
     directory: Arc<BotTools>,
@@ -75,12 +77,16 @@ pub(crate) struct RegisteredMcp {
 
 impl RegisteredMcp {
     pub(crate) fn new(
+        instance_id: u64,
+        view: Arc<crate::host::PluginView>,
         plugin_id: String,
         default_targets: Vec<ToolTarget>,
         directory: Arc<BotTools>,
         rpc: Arc<RpcClient>,
     ) -> Self {
         Self {
+            instance_id,
+            view,
             plugin_id,
             default_targets: if default_targets.is_empty() {
                 vec![ToolTarget::Bots, ToolTarget::Runners]
@@ -90,6 +96,15 @@ impl RegisteredMcp {
             directory,
             rpc,
         }
+    }
+
+    fn register(&self, apply: impl FnOnce() -> bool) -> Result<(), String> {
+        // 与启停共享同一把锁，只将最终发布放在锁内。
+        let data = self.view.data.lock().unwrap();
+        if !data.snapshot.enabled || data.active_instance != Some(self.instance_id) || !apply() {
+            return Err("插件已停用或进程实例已失效".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn replace_tools(&self, specs: Vec<ToolSpec>) -> Result<(), String> {
@@ -131,7 +146,7 @@ impl RegisteredMcp {
                 input_schema: Arc::new(spec.input_schema),
                 annotations: spec.annotations,
                 targets,
-                call: Arc::new(move |caller_id, args| {
+                call: Arc::new(move |(caller_target, caller_id), args| {
                     let rpc = rpc.clone();
                     let validator = validator.clone();
                     let name = name.clone();
@@ -153,6 +168,7 @@ impl RegisteredMcp {
                                 json!({
                                     "call_id": call_id,
                                     "caller": caller_id,
+                                    "caller_target": caller_target,
                                     "tool_name": name,
                                     "arguments": args,
                                 }),
@@ -174,8 +190,10 @@ impl RegisteredMcp {
                 }),
             });
         }
-        self.directory.replace(&self.plugin_id, tools);
-        Ok(())
+        self.register(|| {
+            self.directory
+                .replace_for_instance(&self.plugin_id, self.instance_id, tools)
+        })
     }
 
     pub(crate) fn replace_resources(&self, specs: Vec<ResourceSpec>) -> Result<(), String> {
@@ -199,7 +217,7 @@ impl RegisteredMcp {
                 description: spec.description,
                 mime_type: spec.mime_type,
                 targets,
-                read: Arc::new(move |caller_id, uri| {
+                read: Arc::new(move |(caller_target, caller_id), uri| {
                     let rpc = rpc.clone();
                     Box::pin(async move {
                         let value = rpc
@@ -207,6 +225,7 @@ impl RegisteredMcp {
                                 "mcp.read_resource",
                                 json!({
                                     "caller": caller_id,
+                                    "caller_target": caller_target,
                                     "uri": uri,
                                 }),
                                 Duration::from_secs(15),
@@ -222,16 +241,20 @@ impl RegisteredMcp {
                 }),
             });
         }
-        self.directory.replace_resources(&self.plugin_id, resources);
-        Ok(())
+        self.register(|| {
+            self.directory.replace_resources_for_instance(
+                &self.plugin_id,
+                self.instance_id,
+                resources,
+            )
+        })
     }
 }
 
 impl Drop for RegisteredMcp {
     fn drop(&mut self) {
-        self.directory.replace(&self.plugin_id, Vec::new());
         self.directory
-            .replace_resources(&self.plugin_id, Vec::new());
+            .clear_for_instance(&self.plugin_id, self.instance_id);
     }
 }
 

@@ -144,15 +144,25 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
 
     // 1. 验证 Bot 与执行器双目标均已注册全部 MCP 工具与资源
     for target in [ToolTarget::Bots, ToolTarget::Runners] {
-        for tool_name in [
-            "task-board.list_tasks",
-            "task-board.get_task",
-            "task-board.create_task",
-            "task-board.update_task",
-            "task-board.delete_task",
-            "task-board.clear_completed",
+        for (name, read_only, destructive) in [
+            ("list_tasks", true, false),
+            ("get_task", true, false),
+            ("create_task", false, false),
+            ("update_task", false, false),
+            ("delete_task", false, true),
+            ("clear_completed", false, true),
         ] {
-            wait_for_tool(&runtime, target, tool_name).await;
+            let tool_name = format!("task-board.{name}");
+            wait_for_tool(&runtime, target, &tool_name).await;
+            let tool = runtime.bot_tools.get_for(target, &tool_name).unwrap();
+            assert_eq!(
+                json!(tool.annotations),
+                json!({
+                    "read_only_hint":read_only, "destructive_hint":destructive,
+                    "idempotent_hint":read_only, "open_world_hint":false
+                }),
+                "{target:?} {name}"
+            );
         }
         assert!(runtime
             .bot_tools
@@ -1101,7 +1111,7 @@ fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
         |visible| json!({"event":"ui.slot_state","params":{"slot":"main_view","visible":visible}});
     let mcp = |name: &str, arguments: Value| {
         json!({"id": name, "method": "mcp.call_tool", "params": {
-            "call_id": name, "caller": "dot", "tool_name": name, "arguments": arguments
+            "call_id": name, "caller": "dot", "caller_target":"bots", "tool_name": name, "arguments": arguments
         }})
     };
     let active =

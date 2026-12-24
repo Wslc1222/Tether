@@ -7,10 +7,12 @@ use std::{
     time::Duration,
 };
 use tether_core::{
-    bot_tools::ToolTarget, AccessMode, AgentRunner, ApprovalDecision, ApprovalOption,
-    CancellationToken, PermissionMode, RunnerApprovalRequest, RunnerControl, RunnerError,
-    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, ServiceTierOption, SessionEventKind,
-    SessionStatus, SqliteStore, TetherRuntime,
+    bot_tools::{ToolError, ToolReply, ToolTarget},
+    AccessMode, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken, PermissionMode,
+    RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
+    RunnerQuestionRequest, RunnerRequest, ServiceTierOption, SessionEventKind, SessionOrigin,
+    SessionScope, SessionStatus, SqliteStore, TetherRuntime, UserQuestion, UserQuestionAnswer,
+    UserQuestionResponse,
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
@@ -135,6 +137,7 @@ impl HostBridge for AppBridge {
 enum RunnerStep {
     Delta(&'static str),
     Approve(oneshot::Sender<ApprovalDecision>),
+    Ask(oneshot::Sender<UserQuestionResponse>),
     Complete,
     Fail(&'static str),
 }
@@ -212,6 +215,26 @@ impl AgentRunner for SyntheticRunner {
                         .recv_timeout(WAIT)
                         .map_err(|err| RunnerError::Runtime(err.to_string()))?;
                     let _ = reply.send(decision);
+                }
+                Ok(RunnerStep::Ask(reply)) => {
+                    let answers = control.register_question("publish");
+                    emit(RunnerEvent::QuestionRequested(RunnerQuestionRequest {
+                        question_id: "publish".into(),
+                        message: Some("确认发布参数".into()),
+                        questions: vec![UserQuestion {
+                            id: "token".into(),
+                            header: None,
+                            prompt: "输入发布口令".into(),
+                            options: vec![],
+                            multi_select: false,
+                            allow_custom: true,
+                            secret: true,
+                        }],
+                    }))?;
+                    let answer = answers
+                        .recv_timeout(WAIT)
+                        .map_err(|err| RunnerError::Runtime(err.to_string()))?;
+                    let _ = reply.send(answer);
                 }
                 Ok(RunnerStep::Complete) => {
                     return Ok(RunnerOutcome::Completed {
@@ -836,7 +859,12 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .await
     }
 
-    async fn tool(&self, target: ToolTarget, name: &str, args: Value) -> Value {
+    async fn call_tool(
+        &self,
+        target: ToolTarget,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolReply, ToolError> {
         let tool = self
             .runtime
             .bot_tools
@@ -846,14 +874,45 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             ToolTarget::Bots => BOT,
             ToolTarget::Runners => RUNNER,
         };
-        let result = timeout(
+        timeout(
             WAIT,
             (tool.call)(caller.into(), args.as_object().unwrap().clone()),
         )
         .await
         .unwrap()
-        .unwrap_or_else(|err| panic!("{target:?} 调用 {name} 失败：{err:?}"));
+    }
+
+    async fn tool(&self, target: ToolTarget, name: &str, args: Value) -> Value {
+        let result = self
+            .call_tool(target, name, args)
+            .await
+            .unwrap_or_else(|err| panic!("{target:?} 调用 {name} 失败：{err:?}"));
         Value::Object(result.structured.unwrap())
+    }
+
+    async fn wait_control(&self, group_id: &str, kind: &str) -> Value {
+        timeout(WAIT, async {
+            loop {
+                let pending = self
+                    .tool(
+                        ToolTarget::Bots,
+                        "list_pending_controls",
+                        json!({"group_id":group_id}),
+                    )
+                    .await;
+                if let Some(card) = pending["controls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|card| card["control_type"] == kind)
+                {
+                    return card.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("未收到 {kind} 控制卡"))
     }
 
     fn wire_frames(&self) -> Vec<Value> {
@@ -2136,17 +2195,27 @@ async fn both_mcp_targets_can_discover_models_and_update_members() {
         let model = &runner["models"][0];
         assert_eq!(model["id"], "test-model");
         assert_eq!(model["thinking_levels"], json!(["high", "xhigh"]));
-        let updated = group
-            .tool(
-                target,
-                "update_member",
-                json!({
-                    "group_id": group_id, "member_name": name, "runner_id": RUNNER,
-                    "model": model["id"], "thinking_level": "xhigh", "service_tier": null,
-                    "permission_mode": null, "max_concurrency": 2.0
-                }),
-            )
-            .await;
+        let mut args = json!({
+            "group_id":group_id,"member_name":name,"runner_id":RUNNER,
+            "model":model["id"],"thinking_level":"xhigh","service_tier":null,
+            "permission_mode":null,"max_concurrency":2.0
+        });
+        if target == ToolTarget::Runners {
+            // 即使 caller 名称与 Bot 相同，执行器端点也无权覆盖权限。
+            let tool = group
+                .runtime
+                .bot_tools
+                .get_for(target, "agent-group.update_member")
+                .unwrap();
+            let failure = (tool.call)(BOT.into(), args.as_object().unwrap().clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(failure,tether_core::bot_tools::ToolError::Execution(message) if message.contains("permission_mode"))
+            );
+            args.as_object_mut().unwrap().remove("permission_mode");
+        }
+        let updated = group.tool(target, "update_member", args).await;
         assert_eq!(updated["sessions_reset"], false);
         assert_eq!(updated["member"]["display_name"], name);
         assert_eq!(updated["member"]["max_concurrency"], 2);
@@ -3034,4 +3103,551 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
     assert_eq!(remaining["members"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["members"][0]["display_name"], "成员 B");
     group.finish_with_dialogs(3).await;
+}
+
+#[tokio::test]
+async fn member_sessions_are_isolated_from_main_discovery_and_sync() {
+    let mut group = AgentGroup::start().await;
+    group.create_group().await;
+    let runtime = group.runtime.clone();
+    let main = runtime
+        .create_session(
+            &group.workspace_id,
+            RUNNER,
+            SessionOrigin::Local,
+            "普通会话",
+            None,
+            None,
+        )
+        .unwrap();
+    group.send("@成员 A 核对归属").await;
+    let turn = group.next_turn("成员 A").await;
+    let member = runtime
+        .get_session(&turn.request.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(member.owner_plugin.as_deref(), Some(PLUGIN));
+    assert_eq!(member.origin, SessionOrigin::Local);
+    assert!(runtime
+        .get_session(&main.id)
+        .unwrap()
+        .unwrap()
+        .owner_plugin
+        .is_none());
+    let workspace = Some(group.workspace_id.as_str());
+    for (scope, owner, expected) in [
+        (SessionScope::Main, None, &main.id),
+        (SessionScope::Plugin, None, &member.id),
+        (SessionScope::All, Some(PLUGIN), &member.id),
+    ] {
+        let sessions = runtime
+            .list_sessions_scoped(workspace, scope, owner)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(&sessions[0].id, expected);
+        let page = runtime
+            .list_session_changes_scoped(0, 1, workspace, scope, owner)
+            .unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(&page.changes[0].session_id, expected);
+    }
+    assert!(runtime
+        .list_sessions_scoped(workspace, SessionScope::Plugin, Some("task-board"))
+        .unwrap()
+        .is_empty());
+    turn.delta("归属核对完成");
+    turn.complete();
+    group
+        .wait_main_stopped(|view| has_text(view, "归属核对完成"))
+        .await;
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
+    use ToolTarget::{Bots, Runners};
+    let group = AgentGroup::start().await;
+    let dir = &group.runtime.bot_tools;
+    let private = [
+        "list_pending_controls",
+        "respond_approval",
+        "answer_question",
+        "create_group",
+        "update_group",
+        "add_member",
+        "remove_member",
+        "rename_topic",
+        "mark_topic_read",
+    ];
+    let read_only = [
+        "list_groups",
+        "list_runners",
+        "list_topics",
+        "get_group",
+        "read_group_messages",
+        "search_group_messages",
+        "list_pending_controls",
+    ];
+    let destructive = [
+        "update_member",
+        "update_group",
+        "remove_member",
+        "archive_topic",
+        "stop_member",
+        "stop_group_relay",
+    ];
+    let open_world = ["post_group_message", "respond_approval"];
+    let runner_tools = dir.list_for(Runners);
+    assert_eq!(dir.list_for(Bots).len(), 23);
+    assert_eq!(runner_tools.len(), 14);
+    for name in read_only
+        .into_iter()
+        .chain(destructive)
+        .chain(open_world)
+        .chain([
+            "start_new_topic",
+            "create_topic",
+            "reopen_topic",
+            "answer_question",
+            "create_group",
+            "add_member",
+            "rename_topic",
+            "mark_topic_read",
+        ])
+    {
+        let key = format!("{PLUGIN}.{name}");
+        for target in [Bots, Runners] {
+            let tool = dir.get_for(target, &key);
+            if target == Runners && private.contains(&name) {
+                assert!(!runner_tools.iter().any(|item| item.name == key), "{key}");
+                assert!(tool.is_none(), "执行器不应取得 {key} 的调用句柄");
+                continue;
+            }
+            let tool = tool.unwrap_or_else(|| panic!("{target:?} 缺少 {key}"));
+            assert_eq!(
+                json!(tool.annotations),
+                json!({
+                    "read_only_hint":read_only.contains(&name),
+                    "destructive_hint":destructive.contains(&name)||open_world.contains(&name),
+                    "idempotent_hint":read_only.contains(&name)||name=="mark_topic_read",
+                    "open_world_hint":open_world.contains(&name),
+                }),
+                "{target:?} {key}"
+            );
+        }
+    }
+    group.finish_with_dialogs(0).await;
+}
+
+#[tokio::test]
+async fn bot_approves_and_answers_a_secret_question_without_disclosing_controls() {
+    use ToolTarget::{Bots, Runners};
+    let mut group = AgentGroup::start().await;
+    let gid = group.create_group().await;
+    let other = group
+        .tool(
+            Bots,
+            "create_group",
+            json!({"workspace_id":group.workspace_id,"name":"其他群"}),
+        )
+        .await;
+    let update = json!({"group_id":gid,"member_name":"成员 A","permission_mode":"full_access"});
+    let tool = group
+        .runtime
+        .bot_tools
+        .get_for(Runners, "agent-group.update_member")
+        .unwrap();
+    for caller in [RUNNER, BOT] {
+        let denied = (tool.call)(caller.into(), update.as_object().unwrap().clone()).await;
+        assert!(
+            matches!(denied,Err(ToolError::Execution(message)) if message.contains("permission_mode"))
+        );
+    }
+    assert_ne!(
+        group.group_state(&gid).await["members"][0]["permission_mode"],
+        "full_access"
+    );
+    group.tool(Bots, "update_member", update).await;
+    group
+        .tool(
+            Bots,
+            "post_group_message",
+            json!({"group_id":gid,"content":"@成员 A 准备发布"}),
+        )
+        .await;
+    let turn = group.next_turn("成员 A").await;
+    assert_eq!(turn.request.permission_mode, PermissionMode::FullAccess);
+    let sid = turn.request.session_id.clone();
+    let (tx, rx) = oneshot::channel();
+    turn.steps.send(RunnerStep::Approve(tx)).unwrap();
+    let pending = group.wait_control(&gid, "approval").await;
+    assert_eq!(pending["control_id"], "write-review");
+    assert_eq!(pending["session_id"], sid);
+    assert_eq!(pending["detail"], "release.md");
+    assert_eq!(pending["options"][0]["id"], "allow");
+    let redacted = group
+        .call_tool(Runners, "get_group", json!({"group_id":gid}))
+        .await
+        .unwrap();
+    let redacted = format!("{redacted:?}");
+    for hidden in ["write-review", "release.md", "确认写入发布说明", "允许一次"] {
+        assert!(!redacted.contains(hidden));
+    }
+    let report = group
+        .tool(Bots, "list_groups", json!({"only_attention":true}))
+        .await;
+    assert_eq!(report["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(report["groups"][0]["waiting_count"], 1);
+    assert_eq!(report["groups"][0]["id"], gid);
+    let approve = json!({
+        "group_id":gid, "topic_id":pending["topic_id"], "session_id":sid,
+        "approval_id":pending["control_id"], "option_id":"allow"
+    });
+    for (key, value) in [
+        ("group_id", other["group"]["id"].clone()),
+        ("topic_id", other["topic_id"].clone()),
+        ("approval_id", json!("expired")),
+        ("option_id", json!("invalid")),
+    ] {
+        let mut invalid = approve.clone();
+        invalid[key] = value;
+        assert!(
+            matches!(
+                group.call_tool(Bots, "respond_approval", invalid).await,
+                Err(ToolError::Execution(_))
+            ),
+            "{key}"
+        );
+        assert!(group.runtime.pending_approval(&sid).is_some());
+    }
+    let accepted = group.tool(Bots, "respond_approval", approve.clone()).await;
+    assert_eq!(accepted["responded"], true);
+    assert_eq!(
+        timeout(WAIT, rx).await.unwrap().unwrap(),
+        ApprovalDecision::Selected("allow".into())
+    );
+    assert!(group
+        .call_tool(Bots, "respond_approval", approve)
+        .await
+        .is_err());
+    let (tx, rx) = oneshot::channel();
+    turn.steps.send(RunnerStep::Ask(tx)).unwrap();
+    let question = group.wait_control(&gid, "question").await;
+    assert_eq!(question["questions"][0]["secret"], true);
+    assert_eq!(question["session_id"], sid);
+    let secret = "synthetic-answer-92743";
+    let answer = json!({
+        "group_id":gid, "session_id":sid, "question_id":question["control_id"],
+        "answers":[{"id":"token","custom_text":secret}]
+    });
+    let mut invalid = answer.clone();
+    invalid["answers"][0]["selected"] = json!(["invalid"]);
+    let error = group
+        .call_tool(Bots, "answer_question", invalid)
+        .await
+        .unwrap_err();
+    assert!(matches!(&error,ToolError::Execution(message) if !message.contains(secret)));
+    assert!(group.runtime.pending_question(&sid).is_some());
+    let reply = group
+        .call_tool(Bots, "answer_question", answer.clone())
+        .await
+        .unwrap();
+    assert!(!format!("{reply:?}").contains(secret));
+    assert_eq!(reply.structured.unwrap()["answered_count"], 1);
+    assert_eq!(
+        timeout(WAIT, rx).await.unwrap().unwrap(),
+        UserQuestionResponse::Submitted(vec![UserQuestionAnswer {
+            id: "token".into(),
+            selected: vec![],
+            custom_text: Some(secret.into())
+        }])
+    );
+    let expired = group
+        .call_tool(Bots, "answer_question", answer)
+        .await
+        .unwrap_err();
+    assert!(!format!("{expired:?}").contains(secret));
+    turn.delta("发布参数已确认");
+    turn.complete();
+    group
+        .wait_main_stopped(|view| has_text(view, "发布参数已确认"))
+        .await;
+    assert_eq!(
+        group.runtime.get_session(&sid).unwrap().unwrap().status,
+        SessionStatus::Completed
+    );
+    assert_eq!(
+        group.tool(Bots, "list_pending_controls", json!({})).await["controls"],
+        json!([])
+    );
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn desktop_and_bot_cannot_both_resolve_the_same_approval() {
+    let mut group = AgentGroup::start().await;
+    let gid = group.create_group().await;
+    group.send("@成员 A 核对审批").await;
+    let turn = group.next_turn("成员 A").await;
+    let (tx, rx) = oneshot::channel();
+    turn.steps.send(RunnerStep::Approve(tx)).unwrap();
+    let card = group.wait_control(&gid, "approval").await;
+    let sid = turn.request.session_id.clone();
+    let args = json!({
+        "group_id":gid, "session_id":sid, "approval_id":card["control_id"],"option_id":"allow"
+    });
+    // 先让 Bot 请求入队，再从桌面使用的内核入口提交相反决定。
+    let (bot, desktop) = tokio::join!(
+        biased;
+        group.call_tool(ToolTarget::Bots, "respond_approval", args),
+        async {
+            tokio::task::yield_now().await;
+            group.runtime.respond_approval(&sid, "write-review", ApprovalDecision::Denied)
+        }
+    );
+    assert_ne!(bot.is_ok(), desktop.is_ok());
+    assert_eq!(
+        timeout(WAIT, rx).await.unwrap().unwrap(),
+        if desktop.is_ok() {
+            ApprovalDecision::Denied
+        } else {
+            ApprovalDecision::Selected("allow".into())
+        }
+    );
+    assert!(group
+        .runtime
+        .pending_approval(&turn.request.session_id)
+        .is_none());
+    turn.delta("单次审批完成");
+    turn.complete();
+    group
+        .wait_main_stopped(|view| has_text(view, "单次审批完成"))
+        .await;
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn bot_manages_group_topics_and_members_and_filters_live_activity() {
+    use ToolTarget::Bots;
+    let mut group = AgentGroup::start().await;
+    group
+        .host
+        .set_slot_visible(PLUGIN, MainView, false)
+        .unwrap();
+    let created = group
+        .tool(
+            Bots,
+            "create_group",
+            json!({
+                "name":"待发布", "workspace_id":group.workspace_id,
+                "members":[{
+                    "display_name":"成员 A", "runner_id":RUNNER,
+                    "model":"test-model", "thinking_level":"high"
+                }]
+            }),
+        )
+        .await;
+    let gid = &created["group"]["id"];
+    let tid = &created["topic_id"];
+    let member = &created["members"][0];
+    assert_eq!(member["display_name"], "成员 A");
+    let updated = group
+        .tool(
+            Bots,
+            "update_group",
+            json!({
+                "group_id":gid, "name":GROUP, "description":"发布巡检",
+                "lead_member_id":member["id"]
+            }),
+        )
+        .await;
+    assert_eq!(updated["group"]["name"], GROUP);
+    assert_eq!(updated["group"]["lead_member_id"], member["id"]);
+    let renamed = group
+        .tool(
+            Bots,
+            "rename_topic",
+            json!({"group_id":gid,"topic_id":tid,"title":"部署"}),
+        )
+        .await;
+    assert_eq!(renamed["topic"]["title"], "部署");
+    let added = group
+        .tool(
+            Bots,
+            "add_member",
+            json!({
+                "group_id":gid, "display_name":"成员 B", "runner_id":ALT_RUNNER,
+                "model":"alt-model", "thinking_level":"low"
+            }),
+        )
+        .await;
+    assert_eq!(
+        group.group_state(gid.as_str().unwrap()).await["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let removed = group
+        .tool(
+            Bots,
+            "remove_member",
+            json!({"group_id":gid,"member_name":"成员 B"}),
+        )
+        .await;
+    assert_eq!(removed["member_id"], added["member"]["id"]);
+    assert_eq!(removed["removed"], true);
+
+    let post = group
+        .tool(
+            Bots,
+            "post_group_message",
+            json!({"group_id":gid,"content":"@成员 A 检查发布"}),
+        )
+        .await;
+    let turn = group.next_turn("成员 A").await;
+    let active = group
+        .tool(
+            Bots,
+            "list_groups",
+            json!({"only_unread":true,"only_active":true,"only_attention":true}),
+        )
+        .await;
+    let row = &active["groups"][0];
+    assert_eq!(row["id"], *gid);
+    assert_eq!(row["has_attention"], true);
+    assert_eq!(row["active_topic_count"], 1);
+    assert_eq!(row["running_count"], 1);
+    assert_eq!(row["queued_count"], 0);
+    assert_eq!(row["waiting_count"], 0);
+    assert_eq!(row["stalled_count"], 0);
+    assert_eq!(row["latest_message_id"], post["message"]["id"]);
+    assert_eq!(row["last_message_preview"], "@成员 A 检查发布");
+    assert_eq!(row["last_message_sender"], post["message"]["sender_name"]);
+    assert_eq!(row["last_message_at_ms"], post["message"]["created_at_ms"]);
+    let topics = group
+        .tool(Bots, "list_topics", json!({"group_id":gid}))
+        .await;
+    assert_eq!(topics["active_topic_id"], *tid);
+    let topic = &topics["topics"][0];
+    assert_eq!(topic["title"], "部署");
+    for key in [
+        "running_count",
+        "queued_count",
+        "waiting_count",
+        "stalled_count",
+        "unread_count",
+        "latest_message_id",
+        "last_message_preview",
+        "last_message_sender",
+        "last_message_at_ms",
+    ] {
+        assert_eq!(topic[key], row[key], "{key}");
+    }
+    let since = row["last_activity_at_ms"].as_i64().unwrap();
+    let unchanged = group
+        .tool(Bots, "list_groups", json!({"updated_after_ms":since}))
+        .await;
+    assert_eq!(unchanged["groups"], json!([]));
+    let queued = group
+        .tool(
+            Bots,
+            "post_group_message",
+            json!({"group_id":gid,"topic_id":tid,"content":"@成员 A 再核对一次"}),
+        )
+        .await;
+    assert_eq!(queued["dispatches"][0]["delivery"], "queued");
+    let changed = group
+        .tool(Bots, "list_groups", json!({"updated_after_ms":since}))
+        .await;
+    assert_eq!(changed["groups"][0]["queued_count"], 1);
+    assert_eq!(
+        changed["groups"][0]["latest_message_id"],
+        queued["message"]["id"]
+    );
+    let read = group
+        .tool(
+            Bots,
+            "mark_topic_read",
+            json!({"group_id":gid,"topic_id":tid}),
+        )
+        .await;
+    assert_eq!(read["unread_count"], 0);
+    for filter in ["only_attention", "only_unread"] {
+        assert_eq!(
+            group
+                .tool(Bots, "list_groups", json!({(filter):true}))
+                .await["groups"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        group
+            .tool(Bots, "list_topics", json!({"group_id":gid}))
+            .await["topics"][0]["unread_count"],
+        0
+    );
+
+    let busy = group
+        .call_tool(
+            Bots,
+            "update_member",
+            json!({
+                "group_id":gid,"member_id":member["id"],"permission_mode":"full_access"
+            }),
+        )
+        .await;
+    assert!(matches!(busy, Err(ToolError::Execution(_))));
+    let mut remove = json!({"group_id":gid,"member_id":member["id"]});
+    let rejected = group.call_tool(Bots, "remove_member", remove.clone()).await;
+    assert!(matches!(rejected,Err(ToolError::Execution(message)) if message.contains("运行")));
+    assert_eq!(
+        group
+            .runtime
+            .get_session(&turn.request.session_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::Running
+    );
+    remove["force"] = json!(true);
+    let forced = group.tool(Bots, "remove_member", remove).await;
+    assert_eq!(forced["member_id"], member["id"]);
+    assert_eq!(
+        group.tool(Bots, "get_group", json!({"group_id":gid})).await["members"],
+        json!([])
+    );
+    assert_eq!(
+        group
+            .tool(Bots, "list_groups", json!({"only_active":true}))
+            .await["groups"],
+        json!([])
+    );
+    group.no_turn().await;
+    assert_eq!(
+        group
+            .runtime
+            .get_session(&turn.request.session_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::Cancelled
+    );
+    group
+        .tool(
+            Bots,
+            "update_group",
+            json!({"group_id":gid,"archived":true}),
+        )
+        .await;
+    assert_eq!(
+        group.tool(Bots, "list_groups", json!({})).await["groups"],
+        json!([])
+    );
+    let archived = group
+        .tool(Bots, "list_groups", json!({"include_archived":true}))
+        .await;
+    assert_eq!(archived["groups"][0]["id"], *gid);
+    group.finish_with_dialogs(0).await;
 }

@@ -1,8 +1,8 @@
 use crate::{
     session::is_bot_prompt_sender, AccessMode, PermissionMode, Session, SessionChange,
     SessionChangeKind, SessionChangesPage, SessionEvent, SessionEventKind, SessionEventsPage,
-    SessionOrigin, SessionStatus, SessionUsage, TitleGenerationConfig, TitleGenerationMessage,
-    Workspace, WorkspaceGroup,
+    SessionOrigin, SessionScope, SessionStatus, SessionUsage, TitleGenerationConfig,
+    TitleGenerationMessage, Workspace, WorkspaceGroup,
 };
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
@@ -19,6 +19,8 @@ mod tests;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("scope=main 与 owner_plugin 冲突")]
+    InvalidSessionScope,
     #[error("无法确定 Tether 数据目录")]
     NoDataDirectory,
     #[error("无法访问 Tether 数据目录: {0}")]
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     runner_id TEXT NOT NULL,
     origin TEXT NOT NULL,
+    owner_plugin TEXT,
     status TEXT NOT NULL,
     external_session_id TEXT,
     model TEXT,
@@ -113,6 +116,7 @@ CREATE TABLE IF NOT EXISTS change_counters (
 CREATE TABLE IF NOT EXISTS session_changes (
     session_id TEXT PRIMARY KEY NOT NULL,
     workspace_id TEXT NOT NULL,
+    owner_plugin TEXT,
     change_seq INTEGER NOT NULL UNIQUE,
     kind TEXT NOT NULL,
     changed_at_ms INTEGER NOT NULL
@@ -125,10 +129,10 @@ CREATE INDEX IF NOT EXISTS session_changes_workspace_seq
 const WORKSPACE_COLUMNS: &str = "id, name, path, access_mode, default_runner, group_id, sort_order";
 const SESSION_COLUMNS: &str = "id, title, workspace_id, runner_id, origin, status,
     external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms,
-    last_attention_at_ms, service_tier, permission_mode, title_customized";
+    last_attention_at_ms, service_tier, permission_mode, title_customized, owner_plugin";
 const SESSION_COLUMNS_S: &str = "s.id, s.title, s.workspace_id, s.runner_id, s.origin, s.status,
     s.external_session_id, s.model, s.thinking_level, s.unread, s.created_at_ms, s.updated_at_ms,
-    s.last_attention_at_ms, s.service_tier, s.permission_mode, s.title_customized";
+    s.last_attention_at_ms, s.service_tier, s.permission_mode, s.title_customized, s.owner_plugin";
 
 impl SqliteStore {
     /// 默认使用 `$XDG_DATA_HOME/tether/tether.db` 或 `~/.local/share/tether/tether.db`。
@@ -284,6 +288,19 @@ impl SqliteStore {
                  );",
             )?;
         }
+        for table in ["sessions", "session_changes"] {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='owner_plugin')",
+                [table],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                transaction.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN owner_plugin TEXT"),
+                    [],
+                )?;
+            }
+        }
         let has_session_counter: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM change_counters WHERE name = 'session')",
             [],
@@ -304,8 +321,8 @@ impl SqliteStore {
                 seq += 1;
                 transaction.execute(
                     "INSERT INTO session_changes
-                        (session_id, workspace_id, change_seq, kind, changed_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                        (session_id, workspace_id, change_seq, kind, changed_at_ms, owner_plugin)
+                     VALUES (?1, ?2, ?3, ?4, ?5, (SELECT owner_plugin FROM sessions WHERE id=?1))",
                     params![
                         session_id,
                         workspace_id,
@@ -318,6 +335,36 @@ impl SqliteStore {
             transaction.execute(
                 "INSERT INTO change_counters (name, value) VALUES ('session', ?1)",
                 [seq],
+            )?;
+        }
+        // 仅迁移历史事件一次。升级后 sender 仍是展示字段，不能用于改变会话归属。
+        if transaction.execute(
+            "INSERT OR IGNORE INTO runtime_settings (key,value) VALUES ('session_owner_migrated','1')", []
+        )? != 0 {
+            let mut prompts = transaction.prepare(
+                "SELECT e.session_id, json_extract(e.kind, '$.sender') AS sender
+                 FROM session_events e JOIN sessions s ON s.id = e.session_id
+                 WHERE s.owner_plugin IS NULL AND json_extract(e.kind, '$.type') = 'prompt'
+                   AND sender GLOB 'plugin:*'
+                 ORDER BY e.sequence",
+            )?;
+            let mut owners = HashMap::new();
+            let mut rows = prompts.query([])?;
+            while let Some(row) = rows.next()? {
+                let sender: String = row.get(1)?;
+                let id = sender.split(':').nth(1).unwrap_or_default();
+                if crate::session::is_valid_plugin_id(id) {
+                    owners.entry(row.get::<_, String>(0)?).or_insert_with(|| id.to_owned());
+                }
+            }
+            let mut update = transaction.prepare("UPDATE sessions SET owner_plugin = ?1 WHERE id = ?2")?;
+            for (session, owner) in owners {
+                update.execute(params![owner, session])?;
+            }
+            transaction.execute(
+                "UPDATE session_changes AS c SET owner_plugin = s.owner_plugin
+                 FROM sessions AS s WHERE c.session_id = s.id AND s.owner_plugin IS NOT NULL",
+                [],
             )?;
         }
         transaction.execute(
@@ -405,19 +452,17 @@ impl SqliteStore {
             let rows = query.query_map([id], |row| row.get(0))?;
             rows.collect::<Result<_, _>>()?
         };
-        let deleted = transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id])? != 0;
-        if deleted {
-            let ts = now_ms();
-            for session_id in sessions {
-                record_session_change(
-                    &transaction,
-                    &session_id,
-                    id,
-                    SessionChangeKind::Deleted,
-                    ts,
-                )?;
-            }
+        let ts = now_ms();
+        for session_id in sessions {
+            record_session_change(
+                &transaction,
+                &session_id,
+                id,
+                SessionChangeKind::Deleted,
+                ts,
+            )?;
         }
+        let deleted = transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id])? != 0;
         transaction.commit()?;
         Ok(deleted)
     }
@@ -714,16 +759,14 @@ impl SqliteStore {
         let Some(workspace_id) = workspace_id else {
             return Ok(false);
         };
+        record_session_change(
+            &transaction,
+            id,
+            &workspace_id,
+            SessionChangeKind::Deleted,
+            now_ms(),
+        )?;
         let deleted = transaction.execute("DELETE FROM sessions WHERE id = ?1", [id])? != 0;
-        if deleted {
-            record_session_change(
-                &transaction,
-                id,
-                &workspace_id,
-                SessionChangeKind::Deleted,
-                now_ms(),
-            )?;
-        }
         transaction.commit()?;
         Ok(deleted)
     }
@@ -752,16 +795,22 @@ impl SqliteStore {
     }
 
     pub fn list_sessions(&self, workspace_id: Option<&str>) -> Result<Vec<Session>, StoreError> {
-        let filter = if workspace_id.is_some() {
-            "WHERE workspace_id = ?1"
-        } else {
-            ""
-        };
+        self.list_sessions_scoped(workspace_id, SessionScope::All, None)
+    }
+
+    pub fn list_sessions_scoped(
+        &self,
+        workspace_id: Option<&str>,
+        scope: SessionScope,
+        owner_plugin: Option<&str>,
+    ) -> Result<Vec<Session>, StoreError> {
+        let filter = session_filter(scope, owner_plugin)?;
         let mut query = self.db.prepare_cached(&format!(
             "SELECT {SESSION_COLUMNS}, has_bot_prompt
-             FROM sessions {filter} ORDER BY updated_at_ms DESC, id"
+             FROM sessions c WHERE (?1 IS NULL OR c.workspace_id=?1) AND {filter}
+             ORDER BY updated_at_ms DESC, id"
         ))?;
-        let rows = query.query_map(rusqlite::params_from_iter(workspace_id), read_session)?;
+        let rows = query.query_map(params![workspace_id, owner_plugin], read_session)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -771,6 +820,18 @@ impl SqliteStore {
         limit: usize,
         workspace_id: Option<&str>,
     ) -> Result<SessionChangesPage, StoreError> {
+        self.list_session_changes_scoped(cursor, limit, workspace_id, SessionScope::All, None)
+    }
+
+    pub fn list_session_changes_scoped(
+        &self,
+        cursor: u64,
+        limit: usize,
+        workspace_id: Option<&str>,
+        scope: SessionScope,
+        owner_plugin: Option<&str>,
+    ) -> Result<SessionChangesPage, StoreError> {
+        let filter = session_filter(scope, owner_plugin)?;
         let limit = limit.clamp(1, 100);
         let workspace_id = workspace_id.map(str::trim).filter(|id| !id.is_empty());
         let cursor_i64 = i64::try_from(cursor).unwrap_or(i64::MAX);
@@ -786,9 +847,8 @@ impl SqliteStore {
             .max(0) as u64;
 
         let fetch_limit = (limit + 1) as i64;
-        let mut changes = if let Some(ws) = workspace_id {
-            let mut query = self.db.prepare(&format!(
-                "SELECT
+        let mut query = self.db.prepare(&format!(
+            "SELECT
                     c.change_seq,
                     c.kind,
                     c.session_id,
@@ -805,39 +865,15 @@ impl SqliteStore {
                     s.has_bot_prompt
                  FROM session_changes c
                  LEFT JOIN sessions s ON s.id = c.session_id
-                 WHERE c.change_seq > ?1 AND c.workspace_id = ?2
-                 ORDER BY c.change_seq ASC
-                 LIMIT ?3"
-            ))?;
-            let rows =
-                query.query_map(params![cursor_i64, ws, fetch_limit], read_session_change)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut query = self.db.prepare(&format!(
-                "SELECT
-                    c.change_seq,
-                    c.kind,
-                    c.session_id,
-                    c.workspace_id,
-                    c.changed_at_ms,
-                    (
-                        SELECT e.request_id
-                        FROM session_events e
-                        WHERE e.session_id = c.session_id AND e.request_id IS NOT NULL
-                        ORDER BY e.sequence DESC
-                        LIMIT 1
-                    ),
-                    {SESSION_COLUMNS_S},
-                    s.has_bot_prompt
-                 FROM session_changes c
-                 LEFT JOIN sessions s ON s.id = c.session_id
-                 WHERE c.change_seq > ?1
-                 ORDER BY c.change_seq ASC
-                 LIMIT ?2"
-            ))?;
-            let rows = query.query_map(params![cursor_i64, fetch_limit], read_session_change)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+                 WHERE c.change_seq > ?3 AND (?1 IS NULL OR c.workspace_id=?1) AND {filter}
+                 ORDER BY c.change_seq ASC LIMIT ?4"
+        ))?;
+        let mut changes = query
+            .query_map(
+                params![workspace_id, owner_plugin, cursor_i64, fetch_limit],
+                read_session_change,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
 
         let has_more = changes.len() > limit;
         if has_more {
@@ -1117,6 +1153,19 @@ fn change_kind_text(kind: SessionChangeKind) -> &'static str {
     }
 }
 
+fn session_filter(
+    scope: SessionScope,
+    owner_plugin: Option<&str>,
+) -> Result<&'static str, StoreError> {
+    match (scope, owner_plugin) {
+        (SessionScope::Main, Some(_)) => Err(StoreError::InvalidSessionScope),
+        (_, Some(_)) => Ok("c.owner_plugin = ?2"),
+        (SessionScope::Main, None) => Ok("?2 IS NULL AND c.owner_plugin IS NULL"),
+        (SessionScope::Plugin, None) => Ok("?2 IS NULL AND c.owner_plugin IS NOT NULL"),
+        (SessionScope::All, None) => Ok("?2 IS NULL"),
+    }
+}
+
 fn next_session_change_seq(db: &Connection) -> Result<i64, StoreError> {
     db.execute(
         "INSERT INTO change_counters (name, value) VALUES ('session', 1)
@@ -1139,10 +1188,11 @@ fn record_session_change(
 ) -> Result<(), StoreError> {
     let seq = next_session_change_seq(db)?;
     db.execute(
-        "INSERT INTO session_changes (session_id, workspace_id, change_seq, kind, changed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO session_changes (session_id, workspace_id, change_seq, kind, changed_at_ms, owner_plugin)
+         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT owner_plugin FROM sessions WHERE id=?1))
          ON CONFLICT(session_id) DO UPDATE SET
              workspace_id = excluded.workspace_id,
+             owner_plugin = excluded.owner_plugin,
              change_seq = excluded.change_seq,
              kind = excluded.kind,
              changed_at_ms = excluded.changed_at_ms",
@@ -1196,7 +1246,8 @@ fn read_session_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Session> {
         workspace_id: row.get(offset + 2)?,
         runner_id: row.get(offset + 3)?,
         has_bot_prompt: matches!(origin, SessionOrigin::Bot { .. })
-            || row.get::<_, bool>(offset + 16)?,
+            || row.get::<_, bool>(offset + 17)?,
+        owner_plugin: row.get(offset + 16)?,
         origin,
         status: read_enum(row, offset + 5)?,
         external_session_id: row.get(offset + 6)?,
@@ -1262,7 +1313,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
     db.execute(
         &format!(
             "INSERT INTO sessions ({SESSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         ),
         params![
             session.id,
@@ -1281,6 +1332,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
             session.service_tier,
             session.permission_mode.map(PermissionMode::as_str),
             session.title_customized,
+            session.owner_plugin,
         ],
     )?;
     Ok(())

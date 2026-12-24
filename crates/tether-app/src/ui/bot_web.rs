@@ -286,7 +286,7 @@ impl TetherWindow {
         }
     }
 
-    fn selected_web_bot(&self) -> Option<BotDescriptor> {
+    pub(super) fn selected_web_bot(&self) -> Option<BotDescriptor> {
         let mut bots = self.bridge.web_bots().map(|(bot, _)| bot);
         let first = bots.next()?;
         if self.bot_web.selected.as_deref() == Some(first.id.as_ref()) {

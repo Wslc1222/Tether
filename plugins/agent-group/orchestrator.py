@@ -260,6 +260,9 @@ class Orchestrator:
         self._running_sessions = {sid for sid, session in app.sessions.items() if session.get("status") == "running"}
         self._terminal_sessions: set[str] = set()
         self._observed_at = app.clock()
+        self.pending_controls = set()
+        self.removing_members = {}
+        self.deferred_dispatches = {}
         self.approvals: dict[str, dict] = {}
         self.questions: dict[str, dict] = {}
         self.usages: dict[str, dict] = {}
@@ -394,6 +397,30 @@ class Orchestrator:
                 queued_count=queued_count,
             )
         return state
+
+    def topic_counts(self, group_id, topic_id):
+        executions = self.group_executions(group_id, topic_id=topic_id, include_unused=True)
+        running = waiting = stalled = 0
+        host_queue = set()
+        for member in executions:
+            sid = member["session_id"]
+            turn = self.turns.get(execution_key(member["id"], member.get("instance_slot"), topic_id=topic_id))
+            waiting += (sid in self.approvals) + (sid in self.questions)
+            stalled += bool(turn and turn.stalled_warned)
+            if not self._has_control(sid):
+                running += bool((turn and not turn.pending_queue) or (
+                    self.app.sessions.get(sid, {}).get("status") == "running" and sid not in self._terminal_sessions
+                ))
+            host_queue.update((sid, item["id"]) for item in self.host_queues.get(sid, ()))
+        queued = sum(len(run["pending_queue"]) for run in self.store.list_runs(group_id, OPEN_RUNS, topic_id=topic_id))
+        for turn in self._all_turns():
+            if turn.topic_id == topic_id and turn.pending_queue:
+                if turn.queued:
+                    host_queue.add((turn.session_id, turn.request_id))
+                else:
+                    queued += 1
+        return dict(running_count=running, queued_count=queued + len(host_queue),
+                    waiting_count=waiting, stalled_count=stalled)
 
     def _all_turns(self) -> Iterable[Turn]:
         yield from self.turns.values()
@@ -942,6 +969,8 @@ class Orchestrator:
                 entry = None
                 busy = False
                 for candidate in candidates:
+                    if candidate["member_id"] in self.removing_members:
+                        continue
                     member = members[candidate["member_id"]]
                     slots = self._entry_slots(member, candidate)
                     busy_slots = []
@@ -1101,6 +1130,7 @@ class Orchestrator:
             title = f"{title[:39]}…"
 
         self.app.rpc("core.create_session", {
+            "managed": True,
             "workspace_id": group["workspace_id"],
             "runner_id": member["runner_id"],
             "title": title or name,
@@ -1458,6 +1488,10 @@ class Orchestrator:
                 return
             if turn.cancelled:
                 self._finish(turn, "cancelled")
+                return
+            if turn.member_id in self.removing_members:
+                # 取消回执未齐时保留尚未发送的指令，移除失败才恢复分派。
+                self.deferred_dispatches[turn.member_id].append(lambda: dispatch(synced))
                 return
             params = dict(base_params)
             if desired_level is not None:
@@ -2001,6 +2035,84 @@ class Orchestrator:
         elif turn.message_id is not None:
             self.store.update_message(turn.message_id, status="cancelled", tool_hint=None)
 
+    def remove_member(self, group_id, member, force, done):
+        member_id = member["id"]
+        if member_id in self.removing_members:
+            raise ValueError("成员正在移除")
+        executions = self.group_executions(group_id, [member], all_topics=True, include_unused=True)
+        turns = [turn for turn in self._all_turns() if turn.member_id == member_id]
+        pending = any(entry["member_id"] == member_id for run in self.store.list_runs(group_id, OPEN_RUNS)
+                      for entry in run["pending_queue"])
+        if not force and (turns or pending or any(
+            self.member_state(item, live=True)["status"] != "idle" for item in executions
+        )):
+            raise ValueError("成员仍在运行、排队或等待处理")
+
+        def finish(ok):
+            self.removing_members.pop(member_id, None)
+            deferred = self.deferred_dispatches.pop(member_id, ())
+            if ok and self.store.get_member(member_id):
+                for turn in list(self._all_turns()):
+                    if turn.member_id == member_id:
+                        turn.cancelled = True
+                        self._finish(turn, "cancelled", pump=False)
+                for item in executions:
+                    self._pending_queue_resumes.pop(item["session_id"], None)
+                self.store.remove_member(member_id)
+                self.member_changed(member_id, group_id)
+                self.app.sync_session_tags()
+                self.app.group_changed(group_id)
+                done(True)
+            else:
+                for resume in deferred:
+                    resume()
+                done(False)
+
+        # 等待正在提交的指令拿到请求 ID，避免漏停刚开始的轮次。
+        def cancel():
+            active = [turn for turn in self._all_turns() if turn.member_id == member_id]
+            if any(turn.session_id is None or turn.submitting_prompt or turn.submitting_follow_up for turn in active):
+                return
+            self.removing_members[member_id] = None
+            requests = {turn.request_id for turn in active if turn.request_id and not turn.queued}
+            queue = {(turn.session_id, turn.request_id) for turn in active if turn.queued}
+            sessions = set()
+            for item in self.group_executions(group_id, [member], all_topics=True):
+                sid = item["session_id"]
+                queue.update((sid, entry["id"]) for entry in self.host_queues.get(sid, ()))
+                if sid and (self._has_control(sid) or self.app.sessions.get(sid, {}).get("status") == "running") and not any(
+                    turn.session_id == sid and turn.request_id in requests for turn in active
+                ):
+                    sessions.add(sid)
+            calls = [
+                *(("core.remove_queued", {"session_id": sid, "queued_id": qid}, "removed") for sid, qid in queue),
+                *(("core.cancel_request", {"request_id": rid}, "cancelled") for rid in requests),
+                *(("core.cancel_session", {"session_id": sid}, "cancelled") for sid in sessions),
+            ]
+            remaining = len(calls)
+            if not remaining:
+                finish(True)
+                return
+            confirmed = True
+
+            def acknowledged(ok, result, error, field):
+                nonlocal remaining, confirmed
+                confirmed = confirmed and ok and (result or {}).get(field) is True
+                remaining -= 1
+                if not remaining:
+                    finish(confirmed)
+
+            for method, params, field in calls:
+                self.app.rpc(method, params, lambda ok, result, error, field=field:
+                             acknowledged(ok, result, error, field))
+
+        if force:
+            self.deferred_dispatches[member_id] = []
+            self.removing_members[member_id] = cancel
+            cancel()
+        else:
+            finish(True)
+
     def stop_member(
         self, group_id: str, member_id: str, instance_slot: int | None = None, *, topic_id: str | None = None,
     ) -> None:
@@ -2097,20 +2209,30 @@ class Orchestrator:
         self.app.group_changed(group["id"])
 
     def respond_approval(self, session_id: str, approval_id: str, option_id: str | None) -> None:
-        self._respond("approval", session_id, approval_id, {"option_id": option_id})
+        self.respond_control("approval", session_id, approval_id, {"option_id": option_id})
 
     def answer_question(self, session_id: str, question_id: str, answers: list[dict] | None) -> None:
-        self._respond("question", session_id, question_id, {"answers": answers})
+        self.respond_control("question", session_id, question_id, {"answers": answers})
 
-    def _respond(self, kind: str, session_id: str, control_id: str, data: dict) -> None:
+    def respond_control(self, kind: str, session_id: str, control_id: str, data: dict, done=None) -> None:
         controls = self.approvals if kind == "approval" else self.questions
         control = controls.get(session_id)
         id_field = f"{kind}_id"
         if control is None or control[id_field] != control_id:
-            return
+            raise ValueError("控制卡已失效")
+        key = (kind, session_id, control_id)
+        if key in self.pending_controls:
+            raise ValueError("该控制卡正在提交")
+        self.pending_controls.add(key)
 
         def responded(ok: bool, result: Any, error: Any) -> None:
-            if not ok:
+            self.pending_controls.discard(key)
+            ok = ok and (result or {}).get("ok", True)
+            if ok and controls.get(session_id) is control:
+                self._control_updated(kind, session_id, None)
+            if done:
+                done(ok)
+            elif not ok:
                 self.app.toast("提交失败，请检查原会话中的待处理请求", "warning")
 
         method = "core.respond_approval" if kind == "approval" else "core.answer_question"

@@ -822,6 +822,7 @@ impl TetherRuntime {
             thinking_level,
             None,
             None,
+            None,
         )
     }
 
@@ -837,6 +838,7 @@ impl TetherRuntime {
         thinking_level: Option<String>,
         service_tier: Option<String>,
         permission_mode: Option<PermissionMode>,
+        owner_plugin: Option<String>,
     ) -> Result<Session, RuntimeError> {
         self.runner(runner_id)?;
         let state = self.inner.state.lock().unwrap();
@@ -852,6 +854,7 @@ impl TetherRuntime {
         session.external_session_id = external_session_id.filter(|id| !id.trim().is_empty());
         session.service_tier = normalize_selection(service_tier);
         session.permission_mode = permission_mode;
+        session.owner_plugin = owner_plugin;
         state.store.create_session(&session)?;
         self.inner
             .bus
@@ -861,6 +864,38 @@ impl TetherRuntime {
 
     pub fn list_sessions(&self) -> Result<Vec<Session>, RuntimeError> {
         Ok(self.inner.state.lock().unwrap().store.list_sessions(None)?)
+    }
+
+    pub fn list_sessions_scoped(
+        &self,
+        workspace_id: Option<&str>,
+        scope: crate::SessionScope,
+        owner_plugin: Option<&str>,
+    ) -> Result<Vec<Session>, RuntimeError> {
+        Ok(self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .list_sessions_scoped(workspace_id, scope, owner_plugin)?)
+    }
+
+    pub fn list_session_changes_scoped(
+        &self,
+        cursor: u64,
+        limit: usize,
+        workspace_id: Option<&str>,
+        scope: crate::SessionScope,
+        owner_plugin: Option<&str>,
+    ) -> Result<crate::SessionChangesPage, RuntimeError> {
+        Ok(self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .list_session_changes_scoped(cursor, limit, workspace_id, scope, owner_plugin)?)
     }
 
     pub fn list_session_changes(

@@ -942,7 +942,7 @@ class AgentGroupPlugin:
         if self.panel_member_form is form:
             self.panel_member_form = None
 
-    def apply_member_changes(self, group_id, current, patch, *, from_panel=False, strict_idle=False):
+    def validate_member_selection(self, current, patch, *, from_panel=False):
         changes = {key: current[key] for key in MEMBER_CONFIG_FIELDS | {"display_name"}} if current else {}
         changes.update(patch)
         runner_id = changes["runner_id"]
@@ -975,6 +975,10 @@ class AgentGroupPlugin:
         if levels and not thinking and (from_panel or explicit):
             raise ValueError(ui.MISSING_MAX_THINKING_MESSAGE)
 
+        return changes
+
+    def apply_member_changes(self, group_id, current, patch, *, from_panel=False, strict_idle=False):
+        changes = self.validate_member_selection(current, patch, from_panel=from_panel)
         sessions_reset = False
         if current:
             member_id = current["id"]
@@ -1003,7 +1007,9 @@ class AgentGroupPlugin:
             options_changed = changed & {"thinking_level", "service_tier", "permission_mode"}
             delegation_updates = []
             session_updates = []
-            if same_runner_model and options_changed:
+            if not changed.intersection({"runner_id", "model"}) and options_changed:
+                thinking = changes["thinking_level"]
+                levels = ui.member_thinking_levels(self.runners.get(changes["runner_id"], {}), changes["model"])
                 for execution in executions:
                     if execution["id"] != member_id or not (execution_id := execution.get("instance_id")):
                         continue
@@ -1510,6 +1516,9 @@ class AgentGroupPlugin:
             callback = self.callbacks.pop(frame["id"], None)
             if callback:
                 callback(frame["ok"], frame.get("result"), frame.get("error") or {})
+                for cancel in list(self.orchestrator.removing_members.values()):
+                    if cancel:
+                        cancel()
             return True
 
         params = frame.get("params") or {}
@@ -1519,9 +1528,15 @@ class AgentGroupPlugin:
                 if not self.store:
                     raise ValueError("群聊插件正在初始化")
                 if frame["method"] == "mcp.call_tool":
-                    result = mcp.call_tool(
-                        self, params, lambda value: self.emit({"id": request_id, "ok": True, "result": value}),
-                    )
+                    def reply(value):
+                        if value is None:
+                            self.emit({"id": request_id, "ok": False, "error": {
+                                "code": "execution_failed", "message": "宿主未确认操作成功，请重新查询当前状态",
+                            }})
+                        else:
+                            self.emit({"id": request_id, "ok": True, "result": value})
+
+                    result = mcp.call_tool(self, params, reply)
                 elif frame["method"] == "mcp.read_resource":
                     result = mcp.read_resource(self, params)
                 else:

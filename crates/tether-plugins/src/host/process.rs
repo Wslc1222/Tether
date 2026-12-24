@@ -109,6 +109,7 @@ impl PluginChild {
             exited.cancel();
             (exit, write_error)
         };
+        let dispatcher_runtime = dispatcher.runtime.clone();
         let view = dispatcher.view.clone();
         let host = dispatcher.host.clone();
         let remote = dispatcher
@@ -127,6 +128,7 @@ impl PluginChild {
             drain_after_exit(&exited, read_stdout(stdout, ctx)),
             drain_after_exit(&exited, read_stderr(stderr, &mut tail)),
         );
+        view.data.lock().unwrap().invalidate(&dispatcher_runtime);
         rpc.close();
         if let Some((host, id)) = remote {
             if let Some(inner) = host.upgrade() {

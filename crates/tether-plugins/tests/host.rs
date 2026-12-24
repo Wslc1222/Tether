@@ -673,6 +673,7 @@ for line in sys.stdin:
             dict(uri="demo://status",name="状态")]))
     elif name=="mcp.call_tool":
         assert p["tool_name"]=="echo"
+        assert p["caller_target"]==p["caller"]+"s"
         if p["arguments"].get("hold"):
             pending[p["call_id"]]=p["caller"]
             log("等待 "+p["caller"])
@@ -681,6 +682,7 @@ for line in sys.stdin:
     elif name=="mcp.cancel_tool":
         log("已取消 "+pending.pop(p["call_id"]))
     elif name=="mcp.read_resource":
+        assert p["caller_target"]==p["caller"]+"s"
         emit(id=f["id"],ok=True,result=dict(contents=[dict(uri=p["uri"],text=p["caller"])]))
 "#,
     );
@@ -1109,4 +1111,148 @@ for line in sys.stdin:
         }
         host.stop_all().await;
     }
+}
+
+#[tokio::test]
+async fn gemini_web_declarative_plugin_registers_without_process() {
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/gemini-web/plugin.toml");
+    let raw = fs::read_to_string(&manifest_path).unwrap();
+    let table: toml::Value = toml::from_str(&raw).unwrap();
+    let json_manifest = serde_json::to_value(&table).unwrap();
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    assert!(
+        validator.is_valid(&json_manifest),
+        "plugins/gemini-web/plugin.toml 不符合 schema: {:?}",
+        validator.iter_errors(&json_manifest).collect::<Vec<_>>()
+    );
+
+    let parsed: tether_plugins::PluginManifest = toml::from_str(&raw).unwrap();
+    assert!(parsed.entry.is_none());
+    assert!(parsed.webview.is_none());
+    assert!(parsed.slots.is_empty());
+    assert_eq!(parsed.bots.len(), 1);
+
+    use tether_plugins::settings::{MemorySecretStore, PluginSettingsStore};
+
+    type CapturedBot = (String, tether_plugins::PluginBotSpec, bool, bool);
+    struct CapturingBridge(Arc<std::sync::Mutex<Vec<CapturedBot>>>);
+    impl tether_plugins::HostBridge for CapturingBridge {
+        fn call_app(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+        ) -> tether_plugins::BridgeFuture {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn call_bots(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+        ) -> tether_plugins::BridgeFuture {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn register_plugin_bot(
+            &self,
+            plugin_id: &str,
+            spec: tether_plugins::PluginBotSpec,
+            on_connect: Option<tether_plugins::PluginBotHook>,
+            on_disconnect: Option<tether_plugins::PluginBotHook>,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push((
+                plugin_id.into(),
+                spec,
+                on_connect.is_some(),
+                on_disconnect.is_some(),
+            ));
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("gemini-web");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("plugin.toml"), &raw).unwrap();
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(CapturingBridge(captured.clone())),
+    );
+    assert!(
+        host.discovery_issues().is_empty(),
+        "{:?}",
+        host.discovery_issues()
+    );
+    host.set_plugin_enabled("gemini-web", true).unwrap();
+    host.start_enabled_plugins().await;
+
+    let snapshot = host.snapshot("gemini-web").unwrap();
+    assert_eq!(snapshot.state, PluginState::Stopped);
+
+    let registered = captured.lock().unwrap();
+    assert_eq!(registered.len(), 1);
+    let (owner, spec, has_connect, has_disconnect) = &registered[0];
+    assert_eq!(owner, "gemini-web");
+    assert!(!has_connect);
+    assert!(!has_disconnect);
+    assert_eq!(spec.id, "gemini-web");
+    assert_eq!(spec.display_name, "Gemini 网页");
+    assert_eq!(spec.web_url.as_deref(), Some("https://gemini.google.com/app"));
+    assert!(!spec.managed);
+
+    assert_eq!(spec.fields.len(), 1);
+    assert_eq!(spec.fields[0].id, "web_url");
+    assert_eq!(spec.fields[0].kind, "web_url");
+    assert_eq!(
+        spec.fields[0].default.as_deref(),
+        Some("https://gemini.google.com/app")
+    );
+
+    let presentation = spec.web_presentation.as_ref().unwrap();
+    assert_eq!(presentation.route_prefix.as_deref(), Some("/"));
+    assert_eq!(presentation.target, "bard-sidenav");
+    assert_eq!(presentation.content, "bard-sidenav-content");
+    assert_eq!(
+        presentation.required,
+        vec![
+            "bard-sidenav-container",
+            "bard-sidenav",
+            "bard-sidenav-content",
+        ]
+    );
+    assert_eq!(presentation.excluded_routes.len(), 12);
+    assert!(presentation.excluded_routes.iter().any(|r| r == "/login"));
+    assert!(presentation
+        .excluded_routes
+        .iter()
+        .any(|r| r == "/notebooks"));
+
+    let notification = spec.web_notification.as_ref().unwrap();
+    assert!(notification
+        .busy_selectors
+        .iter()
+        .any(|s| s == "model-response [aria-busy='true']"));
+    assert!(notification
+        .busy_selectors
+        .iter()
+        .any(|s| s == "button[aria-label*='Stop' i]"));
+    assert_eq!(notification.latest_message_selectors.len(), 4);
+    assert_eq!(notification.incoming_message_selectors.len(), 2);
+    assert_eq!(notification.outgoing_message_selectors.len(), 3);
+    assert_eq!(notification.message_container_selectors.len(), 5);
 }

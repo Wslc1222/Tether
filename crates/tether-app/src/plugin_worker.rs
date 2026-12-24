@@ -43,6 +43,7 @@ pub(crate) struct AppCall {
 pub(crate) enum PluginOperation {
     SetEnabled(String, bool),
     Install(PathBuf),
+    Uninstall(String),
 }
 
 #[derive(Clone, Default)]
@@ -204,6 +205,10 @@ impl PluginWorker {
                                             send.send_modify(|catalog| {
                                                 catalog.plugins.insert(change.plugin_id, Arc::new(snapshot));
                                             });
+                                        } else if change.change == tether_plugins::PluginChange::Removed {
+                                            send.send_modify(|catalog| {
+                                                catalog.plugins.remove(&change.plugin_id);
+                                            });
                                         }
                                     }
                                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -216,14 +221,8 @@ impl PluginWorker {
                         };
                                 match request {
                                     Request::Manage(operation, reply) => {
-                                        let host = host.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            let result = match operation {
-                                                PluginOperation::SetEnabled(id, enabled) => host.set_plugin_enabled(&id, enabled).map_err(|e| e.to_string()),
-                                                PluginOperation::Install(path) => host.install_plugin(&path).map(|_| ()).map_err(|e| e.to_string()),
-                                            };
-                                            let _ = reply.send(result);
-                                        });
+                                        // 在请求循环中按入队顺序等待管理操作，避免旧操作覆盖新的用户选择。
+                                        let _ = reply.send(operation.apply(&host).await);
                                     }
                                     Request::Action { plugin_id, action_id, payload, source, slot, reply } => {
                                         let host = host.clone();
@@ -468,6 +467,34 @@ impl PluginWorker {
 impl Drop for PluginWorker {
     fn drop(&mut self) {
         self.requests.close();
+    }
+}
+
+impl PluginOperation {
+    async fn apply(self, host: &Arc<PluginHost>) -> RequestResult {
+        match self {
+            Self::SetEnabled(id, false) => host.stop_plugin(&id).await,
+            Self::SetEnabled(id, true) => {
+                if host.snapshot(&id).is_some_and(|s| {
+                    s.manifest.entry.is_some()
+                        && s.manifest.activation == tether_plugins::ActivationMode::Startup
+                }) {
+                    host.start_plugin(&id).await
+                } else {
+                    host.set_plugin_enabled(&id, true)
+                }
+            }
+            Self::Uninstall(id) => host.uninstall_plugin(&id).await,
+            Self::Install(path) => {
+                let host = host.clone();
+                return tokio::task::spawn_blocking(move || host.install_plugin(&path))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+            }
+        }
+        .map_err(|e| e.to_string())
     }
 }
 

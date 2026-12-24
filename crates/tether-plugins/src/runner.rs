@@ -148,14 +148,20 @@ impl RegisteredRunners {
                     && turn.events.send(event).is_ok()
             })
     }
+
+    pub(crate) fn unregister(&self) {
+        if self.bridge.turns.lock().unwrap().take().is_none() {
+            return;
+        }
+        for runner in &self.registrations {
+            self.runtime.unregister_runner(runner);
+        }
+    }
 }
 
 impl Drop for RegisteredRunners {
     fn drop(&mut self) {
-        self.bridge.turns.lock().unwrap().take();
-        for runner in &self.registrations {
-            self.runtime.unregister_runner(runner);
-        }
+        self.unregister();
     }
 }
 

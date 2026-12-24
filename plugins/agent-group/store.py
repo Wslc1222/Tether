@@ -282,6 +282,13 @@ class Store:
         self.connection.executescript(SCHEMA)
         self._migrate_bot_messages()
         self.connection.execute("PRAGMA foreign_keys = ON")
+        # 覆盖流式批量落盘、终态和重启恢复，同一毫秒内乱序完结也能推进巡检游标。
+        self.connection.execute("""
+            CREATE TEMP TRIGGER group_message_activity AFTER UPDATE ON group_messages BEGIN
+                UPDATE groups SET updated_at_ms = max(updated_at_ms + 1, NEW.updated_at_ms)
+                WHERE id = NEW.group_id;
+            END
+        """)
         for table, column, column_type in (
             ("group_messages", "thinking_level", "TEXT"),
             ("group_messages", "instance_slot", "INTEGER"),
@@ -392,17 +399,32 @@ class Store:
         if table not in {"group_members", "topic_member_sessions"}:
             fields["updated_at_ms"] = now_ms()
         if fields:
-            assignments = ", ".join(f"{name} = ?" for name in fields)
+            assignments = ", ".join(
+                "updated_at_ms = max(updated_at_ms + 1, ?)" if table == "groups" and name == "updated_at_ms"
+                else f"{name} = ?" for name in fields
+            )
             self.connection.execute(
                 f"UPDATE {table} SET {assignments} WHERE id = ?", (*fields.values(), row_id),
             )
 
     def create_group(
-        self, name: str, workspace_id: str, description: str = "",
+        self, name: str, workspace_id: str, description: str = "", *, members=(),
     ) -> dict[str, Any]:
         group_id = uuid.uuid4().hex
         fields = {"name": name, "workspace_id": workspace_id}
         _group_changes(fields)
+        names = set()
+        if sum(member["is_lead"] for member in members) > 1:
+            raise ValueError("群聊只能设置一位 Lead")
+        for member in members:
+            _validate_member_config(member, "display_name", "显示名")
+            maximum = member["max_concurrency"]
+            aliases = {member["display_name"].casefold()}
+            if maximum > 1:
+                aliases.update(execution_name(member, slot).casefold() for slot in range(1, maximum + 1))
+            if aliases & names:
+                raise ValueError("成员显示名或槽位点名冲突")
+            names.update(aliases)
         ts = now_ms()
         legacy = "groups" in self._legacy_hops_tables
         with self.connection:
@@ -413,6 +435,8 @@ class Store:
                 (group_id, fields["name"], fields["workspace_id"], description.strip(), ts, ts),
             )
             self._insert_topic(group_id, DEFAULT_TOPIC_TITLE, ts)
+            for member in members:
+                self._insert_member(group_id, uuid.uuid4().hex, member)
         return self.get_group(group_id)
 
     def get_group(self, group_id: str, topic_id: str | None = None) -> dict[str, Any] | None:
@@ -454,12 +478,20 @@ class Store:
             (include_archived,),
         )
 
-    def update_group(self, group_id: str, **changes: Any) -> dict[str, Any]:
+    def update_group(self, group_id: str, *, before_archive=None, **changes: Any) -> dict[str, Any]:
         group = self.get_group(group_id)
         if group is None:
             raise KeyError(group_id)
         _group_changes(changes)
+        lead = changes.pop("lead_member_id", group["lead_member_id"])
+        if lead is not None and not self._one("SELECT id FROM group_members WHERE id = ? AND group_id = ?", (lead, group_id)):
+            raise ValueError("Lead 必须是群内成员")
+        if changes.get("archived") and not group["archived"] and before_archive:
+            before_archive()
         with self.connection:
+            if lead != group["lead_member_id"]:
+                self._set_lead(group_id, lead)
+                self._invalidate_roster(group_id)
             self._update("groups", group_id, changes, GROUP_FIELDS)
             if any(field in changes and changes[field] != group[field] for field in ("name", "description")):
                 self._invalidate_roster(group_id)
@@ -574,6 +606,17 @@ class Store:
             (group_id, status, status),
         )
 
+    def topic_messages_summary(self, group_id):
+        return self._many(
+            """SELECT t.*, m.id AS latest_message_id, m.sender_name AS last_message_sender,
+                      CASE WHEN m.images_json != '[]' THEN '[图片] ' || substr(m.content, 1, 160)
+                           ELSE substr(m.content, 1, 160) END AS last_message_preview,
+                      m.created_at_ms AS last_message_at_ms
+               FROM group_topics t LEFT JOIN group_messages m ON m.id = (
+                   SELECT max(id) FROM group_messages WHERE topic_id = t.id AND status != 'streaming'
+               ) WHERE t.group_id = ? ORDER BY t.rowid""", (group_id,),
+        )
+
     def is_topic_empty(self, topic_id: str) -> bool:
         return self.connection.execute(
             f"SELECT 1 FROM group_topics t WHERE t.id = ? AND {EMPTY_TOPIC_PREDICATE}", (topic_id,),
@@ -584,6 +627,15 @@ class Store:
             f"SELECT t.id FROM group_topics t WHERE t.group_id = ? AND t.status = 'active' AND {EMPTY_TOPIC_PREDICATE}",
             (group_id,),
         )}
+
+    def _advance_topic_activity(self, group_id: str) -> None:
+        # 旧库的最新活动可能只记在话题上，归档或删除前先把该游标推进到群记录。
+        self.connection.execute(
+            """UPDATE groups SET updated_at_ms = max(updated_at_ms + 1, ?,
+                   (SELECT coalesce(max(updated_at_ms), 0) + 1 FROM group_topics
+                    WHERE group_id = groups.id AND status = 'active'))
+               WHERE id = ?""", (now_ms(), group_id),
+        )
 
     def create_topic(self, group_id: str, title: str | None = None) -> dict[str, Any]:
         group = self.get_group(group_id)
@@ -596,27 +648,33 @@ class Store:
                 group_id, title.strip() if title is not None else DEFAULT_TOPIC_TITLE,
                 now_ms(), title_auto=title is None, title_custom=title is not None,
             )
+            self._advance_topic_activity(group_id)
         return self.get_topic(topic_id)
 
     def update_topic(self, topic_id: str, *, title: str) -> dict[str, Any]:
         title = title.strip()
         if not 1 <= len(title) <= 80:
             raise ValueError("话题标题须为 1 到 80 个字符")
-        if self.get_topic(topic_id) is None:
+        topic = self.get_topic(topic_id)
+        if topic is None:
             raise KeyError("未找到群聊话题")
         with self.connection:
+            self._advance_topic_activity(topic["group_id"])
             self._update("group_topics", topic_id, {"title": title, "title_auto": 0, "title_custom": 1},
                          {"title", "title_auto", "title_custom"})
         return self.get_topic(topic_id)
 
     def apply_generated_title(self, group_id: str, topic_id: str, title: str) -> bool:
         with self.connection:
-            return self.connection.execute(
+            changed = self.connection.execute(
                 """UPDATE group_topics SET title = ?
                    WHERE id = ? AND group_id = ? AND title_custom = 0 AND status = 'active'
                      AND EXISTS (SELECT 1 FROM groups WHERE id = group_topics.group_id AND archived = 0)""",
                 (title, topic_id, group_id),
             ).rowcount == 1
+            if changed:
+                self._advance_topic_activity(group_id)
+            return changed
 
     def select_topic(self, group_id: str, topic_id: str) -> None:
         topic = self.get_topic(topic_id)
@@ -631,6 +689,7 @@ class Store:
             raise ValueError("群聊不存在或已归档")
         with self.connection:
             topic = self.get_topic(topic_id)
+            self._advance_topic_activity(group_id)
             if group["active_topic_id"] == topic_id:
                 remaining = [t for t in self.list_topics(group_id, status="active") if t["id"] != topic_id]
                 if remaining:
@@ -653,6 +712,7 @@ class Store:
             raise ValueError("群聊不存在或已归档")
         with self.connection:
             self._update("group_topics", topic_id, {"status": "active"}, {"status"})
+            self._advance_topic_activity(group_id)
             if select:
                 self.connection.execute("UPDATE groups SET active_topic_id = ? WHERE id = ?", (topic_id, group_id))
         return self.get_topic(topic_id)
@@ -749,6 +809,8 @@ class Store:
                 raise KeyError(template_id)
 
     def _invalidate_roster(self, group_id: str) -> None:
+        self.connection.execute("UPDATE groups SET updated_at_ms = max(updated_at_ms + 1, ?) WHERE id = ?",
+                                (now_ms(), group_id))
         self.connection.execute(
             "UPDATE topic_member_sessions SET prompt_seeded = 0 WHERE group_id = ? AND prompt_seeded = 1",
             (group_id,),
@@ -761,7 +823,7 @@ class Store:
         if member_id is not None:
             self.connection.execute("UPDATE group_members SET is_lead = 1 WHERE id = ?", (member_id,))
         self.connection.execute(
-            "UPDATE groups SET lead_member_id = ?, updated_at_ms = ? WHERE id = ?",
+            "UPDATE groups SET lead_member_id = ?, updated_at_ms = max(updated_at_ms, ?) WHERE id = ?",
             (member_id, now_ms(), group_id),
         )
 
@@ -780,21 +842,27 @@ class Store:
         if permission_mode is not _UNSET_PERMISSION:
             fields["permission_mode"] = permission_mode
         self.validate_member_changes(group_id, member_id, fields)
-        alias = (fields["display_name"],) if self._legacy_alias_column else ()
+        fields.update(role_prompt=role_prompt, model=model, thinking_level=thinking_level, service_tier=service_tier,
+                      color_tone=color_tone, is_lead=is_lead)
         with self.connection:
-            self.connection.execute(
-                f"""INSERT INTO group_members (id, group_id, {"alias," if alias else ""} display_name, role_prompt,
-                   can_edit_files, permission_mode, runner_id, model, thinking_level, service_tier, color_tone, max_concurrency,
-                   sort_order, created_at_ms)
-                   VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       (SELECT coalesce(max(sort_order), -1) + 1 FROM group_members WHERE group_id = ?), ?)""",
-                (member_id, group_id, *alias, fields["display_name"], role_prompt, fields["can_edit_files"], fields["permission_mode"],
-                 fields["runner_id"], model, thinking_level, service_tier, color_tone, max_concurrency, group_id, now_ms()),
-            )
-            if is_lead:
-                self._set_lead(group_id, member_id)
-            self._invalidate_roster(group_id)
+            self._insert_member(group_id, member_id, fields)
         return self.get_member(member_id)
+
+    def _insert_member(self, group_id, member_id, fields):
+        alias = (fields["display_name"],) if self._legacy_alias_column else ()
+        self.connection.execute(
+            f"""INSERT INTO group_members (id, group_id, {"alias," if alias else ""} display_name, role_prompt,
+               can_edit_files, permission_mode, runner_id, model, thinking_level, service_tier, color_tone, max_concurrency,
+               sort_order, created_at_ms)
+               VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   (SELECT coalesce(max(sort_order), -1) + 1 FROM group_members WHERE group_id = ?), ?)""",
+            (member_id, group_id, *alias, fields["display_name"], fields["role_prompt"], fields["can_edit_files"], fields["permission_mode"],
+             fields["runner_id"], fields["model"], fields["thinking_level"], fields["service_tier"],
+             fields.get("color_tone", "info"), fields["max_concurrency"], group_id, now_ms()),
+        )
+        if fields["is_lead"]:
+            self._set_lead(group_id, member_id)
+        self._invalidate_roster(group_id)
 
     def get_member(self, member_id: str, *, topic_id: str | None = None) -> dict[str, Any] | None:
         member = self._one(
@@ -941,6 +1009,10 @@ class Store:
         if member is None:
             raise KeyError(member_id)
         with self.connection:
+            for run in self.list_runs(member["group_id"], OPEN_RUNS):
+                pending = [entry for entry in run["pending_queue"] if entry["member_id"] != member_id]
+                if pending != run["pending_queue"]:
+                    self._update("relay_runs", run["id"], {"pending_queue": pending}, RUN_FIELDS)
             self.connection.execute("DELETE FROM group_members WHERE id = ?", (member_id,))
             self._invalidate_roster(member["group_id"])
         self._refresh_session_bindings()
@@ -1075,7 +1147,7 @@ class Store:
                            WHERE id = ? AND title_auto = 1""", (title, topic_id),
                     )
                 self.connection.execute("UPDATE group_topics SET updated_at_ms = ? WHERE id = ?", (ts, topic_id))
-                self.connection.execute("UPDATE groups SET updated_at_ms = ? WHERE id = ?", (ts, group_id))
+                self.connection.execute("UPDATE groups SET updated_at_ms = max(updated_at_ms + 1, ?) WHERE id = ?", (ts, group_id))
             cleanup.pop_all()
         return self.get_message(result.lastrowid)
 

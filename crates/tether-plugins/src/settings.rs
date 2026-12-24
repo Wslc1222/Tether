@@ -220,6 +220,23 @@ impl PluginSettingsStore {
         ))
     }
 
+    pub(crate) fn remove(&self, manifest: &PluginManifest) -> Result<(), PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        let mut file = self.read()?;
+        for field in manifest.settings.iter().filter(|field| field.secret) {
+            self.secrets
+                .delete(&format!("plugin:{}:{}", manifest.id, field.key))?;
+        }
+        if let Some(saved) = file.remove(&manifest.id) {
+            for key in saved.runtime_secrets {
+                self.secrets
+                    .delete(&format!("plugin:{}:runtime:{key}", manifest.id))?;
+            }
+            self.write(&file)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_enabled(
         &self,
         plugin_id: &str,

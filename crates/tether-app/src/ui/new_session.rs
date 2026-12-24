@@ -265,6 +265,7 @@ impl TetherWindow {
             options.thinking_level.clone(),
             options.service_tier.clone(),
             None,
+            None,
         ) {
             Ok(session) => session,
             Err(error) => {

@@ -160,3 +160,143 @@ fn installs_webview_assets_only_after_the_entry_is_validated() {
     assert!(!host.snapshot("frontend").unwrap().enabled);
     assert!(root.join("frontend/dist/style.css").is_file());
 }
+
+#[tokio::test]
+async fn only_explicit_user_installations_are_removable_and_data_survives() {
+    use std::sync::Arc;
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSettingsStore},
+        NoopHostBridge, PluginHost,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    let builtin = temp.path().join("Contents/Resources/plugins");
+    fs::create_dir_all(&builtin).unwrap();
+    super::write_plugin(&builtin, "builtin", "");
+    let settings = temp.path().join("settings.json");
+    let host = PluginHost::discover_with_trusted_root(
+        runtime(),
+        [root.clone(), builtin.clone(), example_root()],
+        PluginSettingsStore::new(&settings, Arc::new(MemorySecretStore::default())),
+        Arc::new(NoopHostBridge),
+        Some(root.clone()),
+    );
+    for id in [HELLO, "builtin"] {
+        assert!(!host.snapshot(id).unwrap().removable);
+        assert!(host.uninstall_plugin(id).await.is_err());
+    }
+    let archive = temp.path().join("plugin.zip");
+    package(
+        &archive,
+        &[
+            ("plugin.toml", &MANIFEST.replace(HELLO, "user-plugin")),
+            ("main.py", SCRIPT),
+        ],
+    );
+    host.install_plugin(&archive).unwrap();
+    let id = "user-plugin";
+    assert!(host.snapshot(id).unwrap().removable);
+    let custom = discover(runtime(), temp.path(), [&root]);
+    assert!(!custom.snapshot(id).unwrap().removable);
+    assert!(custom.uninstall_plugin(id).await.is_err());
+    let path = root.join(id);
+    let original = root.join("original");
+    #[cfg(unix)]
+    {
+        fs::rename(&path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        assert!(host.uninstall_plugin(id).await.is_err());
+        assert!(original.join("plugin.toml").exists());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&original, &path).unwrap();
+    }
+    fs::write(path.join("plugin.toml"), MANIFEST).unwrap();
+    assert!(host.uninstall_plugin(id).await.is_err());
+    fs::write(path.join("plugin.toml"), MANIFEST.replace(HELLO, id)).unwrap();
+    host.start_plugin(id).await.unwrap();
+    let data = temp.path().join("plugin-data").join(id).join("saved");
+    fs::write(&data, "saved").unwrap();
+    let mut events = host.subscribe();
+    host.uninstall_plugin(id).await.unwrap();
+    wait_change(&mut events, id, |event| *event == PluginChange::Removed).await;
+    assert!(host.snapshot(id).is_none());
+    assert!(host.ensure_started(id).await.is_err());
+    assert!(!path.exists());
+    assert!(data.exists());
+    assert!(!fs::read_to_string(&settings).unwrap().contains(id));
+}
+
+#[tokio::test]
+async fn settings_cleanup_errors_cannot_resurrect_deleted_plugin() {
+    use std::sync::Arc;
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSettingsStore},
+        NoopHostBridge, PluginHost,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("plugins");
+    fs::create_dir(&root).unwrap();
+    super::write_plugin(&root, "test", "");
+    let settings = temp.path().join("settings.json");
+    let host = PluginHost::discover_with_trusted_root(
+        runtime(),
+        [&root],
+        PluginSettingsStore::new(&settings, Arc::new(MemorySecretStore::default())),
+        Arc::new(NoopHostBridge),
+        Some(root.clone()),
+    );
+    host.stop_plugin("test").await.unwrap();
+    fs::write(&settings, "invalid").unwrap();
+    assert!(host.uninstall_plugin("test").await.is_err());
+    assert!(host.snapshot("test").is_none());
+    assert!(!root.join("test").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_install_ancestor_never_authorizes_removing_a_repository_plugin() {
+    use std::{os::unix::fs::symlink, sync::Arc};
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSettingsStore},
+        NoopHostBridge, PluginHost,
+    };
+    // 在临时 HOME 下显式指定默认安装路径，不改并行测试共享的 HOME。
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let tether = home.join(".config/tether");
+    let root = tether.join("plugins");
+    let repo = temp.path().join("repository");
+    fs::create_dir_all(repo.join("plugins")).unwrap();
+    let external = super::write_plugin(&repo.join("plugins"), "sample", "");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let scan = || {
+        PluginHost::discover_with_trusted_root(
+            runtime(),
+            [&root],
+            PluginSettingsStore::new(
+                home.join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+            Arc::new(NoopHostBridge),
+            Some(root.clone()),
+        )
+    };
+
+    symlink(&repo, &tether).unwrap();
+    let linked = scan();
+    assert!(!linked.snapshot("sample").unwrap().removable);
+    assert!(linked.uninstall_plugin("sample").await.is_err());
+    assert!(external.is_file());
+
+    // 正常发现后再替换祖先，已显示的卸载入口也不能沿链接删除。
+    fs::remove_file(&tether).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    super::write_plugin(&root, "sample", "");
+    let host = scan();
+    assert!(host.snapshot("sample").unwrap().removable);
+    fs::rename(&tether, home.join("original")).unwrap();
+    symlink(&repo, &tether).unwrap();
+    assert!(host.uninstall_plugin("sample").await.is_err());
+    assert!(external.is_file());
+    assert!(home.join("original/plugins/sample/plugin.toml").is_file());
+}

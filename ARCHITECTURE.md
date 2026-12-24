@@ -41,6 +41,8 @@
 - 执行器将结构化问答与权限请求分别通过 `RunnerControl` 交给内核，指挥台在输入框上方呈现行内轻卡片。统一问答支持选项和自定义答复，按执行器能力处理多选、跳过与密钥输入。
 - `SessionUsage` 保存执行器实际报告的上下文、本轮用量及累计 Token。流式更新只写内存并发布 `UsageUpdated`，在轮次结束时写入 SQLite。可选字段保留缺失状态。
 
+- `owner_plugin` 独立于 `origin`，插件只可通过 `core.create_session` 的 `managed: true` 创建自身托管会话。首次升级在同一 SQLite 事务内按最早有效 `plugin:<id>` 或 `plugin:<id>:…` 的 Prompt 回填历史会话及变更表，迁移后不再根据发送者认领。删除前记录归属，增量查询在 SQL 分页前过滤。升级后清空旧列表并从 0 重同步，按 `workspace_id + scope + owner_plugin` 分开维护游标。范围为 `main`、`plugin`、`all`，内核及插件默认全部，Bot MCP 默认仅发现主会话。按已知 ID 操作不受发现范围限制。
+
 ### 2.2 可插拔 Bot 层（`tether-bots`）
 
 `BotAdapter` 提供描述符、状态订阅、连接与断开、终态事件推送契约。`BotManager` 默认注册 OpenAI Dot、Grok Bot 和 Gemini Agent。非凭据配置与自动连接偏好保存在 `bots.json`，密钥字段由 macOS Keychain 托管。
@@ -81,7 +83,8 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 ### 2.4 声明式 UI 与插件协议（`tether-plugins`）
 
 - **发现**。按优先级扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/` 中的 `<id>/plugin.toml`。同 ID 取首个有效清单。非空的 `TETHER_PLUGINS_DIR` 可指定唯一根目录。
-- **生命周期**。启动期加载已启用的 `startup` 插件并注册 Bot 描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用，启停选择持久化，重启生效。
+- **生命周期**。启动期加载已启用的 `startup` 插件并注册 Bot 描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用。桌面串行执行管理操作，启停即时生效，只有静态 `[[bots]]` 描述符变更需要重启。插件生命周期锁串行化启动、停止与卸载，按需启动在锁内复核偏好。工具和资源发布与实例失效共用插件状态锁，按实例序号清理。宿主按实际端点绑定 `caller_target`（`bots` 或 `runners`）。
+- **卸载边界**。启停和卸载会改变本机进程和文件，属于宿主专属权限，不向插件开放 RPC。发现根与删除授权分离，默认仅允许可信用户安装目录下的直接子目录，卸载前复核原始目录项、规范化父目录和清单 ID。卸载清除注册、设置与安装文件，保留独立数据，向远程及 WebView 发送 `plugins.changed` 的 `removed` 事件。
 - **数据与控制**。子进程以当前用户身份运行，stdin/stdout 交换 v3 Request、Response、Event 三种 NDJSON 帧。初始化快照包含工作区、工作区分组、会话、执行器和账号。`RuntimeEvent` 按主题推送，流式事件需订阅 `session_events` 或 `*`。
 - **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向 Bot 与执行器注册。`HostBridge` 接收清单中的 Bot 描述符，转发 Bot 调用和桌面操作。
 - **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。8 个槽位复用 45 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。

@@ -83,7 +83,7 @@ async fn stopped_plugin_stays_disabled_until_started_again() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(catalog.plugins["hello-status"].state, PluginState::Running);
+    assert_eq!(catalog.plugins["hello-status"].state, PluginState::Stopped);
     drop(catalog);
     close(app);
 
@@ -92,6 +92,14 @@ async fn stopped_plugin_stays_disabled_until_started_again() {
     manage(&app.worker, PluginOperation::SetEnabled(id, true))
         .await
         .unwrap();
+    timeout(
+        WAIT,
+        app.updates
+            .wait_for(|c| c.plugins["hello-status"].state == PluginState::Running),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     close(app);
 
     let mut app = open();

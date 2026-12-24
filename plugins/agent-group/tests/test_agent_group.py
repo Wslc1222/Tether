@@ -838,6 +838,7 @@ class OrchestrationTests(unittest.TestCase):
                    for entry in self.store.get_run(run_id)["pending_queue"]}
         self.assertEqual(pending, {worker["id"]: "medium", review["id"]: None, plain["id"]: None})
         params, created = self.host.take("core.create_session")
+        self.assertIs(params["managed"], True)
         self.assertEqual((params["title"], params["thinking_level"]), ("检查改动", "medium"))
         created(True, {"id": "planner", "model": "deep", "thinking_level": "medium"}, None)
         dispatched = self.accept(lead)
@@ -2699,6 +2700,8 @@ class ProtocolTests(unittest.TestCase):
                 "read_group_messages", "search_group_messages",
                 "post_group_message", "start_new_topic", "stop_group_relay", "stop_member",
                 "list_topics", "create_topic", "archive_topic", "reopen_topic",
+                "list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
+                "add_member", "remove_member", "rename_topic", "mark_topic_read",
             ],
         )
 
@@ -3797,6 +3800,8 @@ class ProtocolTests(unittest.TestCase):
         request, = self.frames()
         self.assertEqual((request["method"], request["params"]),
                          ("core.answer_question", {**question["submit_payload"], "answers": answers}))
+        self.plugin.handle_frame({"id": request["id"], "ok": False})
+        self.frames()
         self.action(question["skip_action_id"], **question["skip_payload"])
         request, = self.frames()
         self.assertEqual((request["method"], request["params"]),
@@ -4904,6 +4909,356 @@ class ProtocolTests(unittest.TestCase):
                              ("已有第一段第二段",))
             self.assertEqual(store.get_message(msg_id)["content"], "已有第一段第二段")
             self.assertIsNone(self.plugin.wait_seconds())
+
+    def bot_request(self, tool, **arguments):
+        self.plugin.handle_frame({"id": "bot-call", "method": "mcp.call_tool", "params": {
+            "tool_name": tool, "arguments": arguments, "caller": "runner", "caller_target": "bots",
+        }})
+        return self.frames()
+
+    def test_mcp_targets_annotations_and_trusted_caller(self):
+        private = {"list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
+                   "add_member", "remove_member", "rename_topic", "mark_topic_read"}
+        readonly = {"list_groups", "list_runners", "get_group", "list_topics", "read_group_messages",
+                    "search_group_messages", "list_pending_controls"}
+        external = {"post_group_message", "respond_approval"}
+        destructive = external | {"update_member", "update_group", "remove_member", "archive_topic",
+                                  "stop_member", "stop_group_relay"}
+        for tool in mcp.TOOLS:
+            name = tool["name"]
+            self.assertEqual(tool.get("targets"), ["bots"] if name in private else None)
+            self.assertEqual(tool["annotations"], dict(
+                read_only_hint=name in readonly, destructive_hint=name in destructive,
+                open_world_hint=name in external, idempotent_hint=name in readonly | {"mark_topic_read"},
+            ))
+            if name in private:
+                with self.assertRaisesRegex(ValueError, "Bot"):
+                    mcp.call_tool(self.plugin, {"caller": "bot", "caller_target": "runners",
+                                                "tool_name": name, "arguments": {}})
+        group_id = self.plugin.store.create_group("权限", "ws")["id"]
+        member = self.plugin.store.add_member(group_id, "成员", "runner")
+        args = dict(group_id=group_id, member_id=member["id"], permission_mode="full_access")
+        with self.assertRaisesRegex(ValueError, "permission_mode"):
+            mcp.call_tool(self.plugin, {"caller": "bot", "caller_target": "runners",
+                                        "tool_name": "update_member", "arguments": args})
+        frames = self.bot_request("update_member", **args)
+        self.assertTrue(frames[-1]["ok"])
+        self.assertEqual(self.plugin.store.get_member(member["id"])["permission_mode"], "full_access")
+
+    def test_mcp_monitor_stream_completion_counts_filters_and_read(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        group = store.create_group("巡检", "ws")
+        gid, first = group["id"], group["topic_id"]
+        member = store.add_member(gid, "实施", "runner", max_concurrency=2)
+        mid = member["id"]
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(mid, slot)
+            store.update_instance(instance["id"], session_id=f"s{slot}")
+        second = store.create_topic(gid)["id"]
+        instance = store.get_or_create_instance(mid, 2)
+        store.update_instance(instance["id"], session_id="s3")
+        relay.approvals["s1"] = {"approval_id": "a"}
+        relay.questions["s1"] = {"question_id": "q"}
+        turn = Turn(mid, gid, "s2", first, started=True, instance_slot=2, stalled_warned=True)
+        relay.turns[turn.key] = turn
+        self.plugin.sessions["s3"] = {"status": "running"}
+        relay.host_queues["s2"] = [{"id": "pending"}]
+        queued = Turn(mid, gid, "s2", first, instance_slot=2, request_id="pending", queued=True)
+        relay.follow_ups[queued.sender] = queued
+        old = store.append_message(gid, "member", "实施", topic_id=first, status="streaming")
+        new = store.append_message(gid, "user", "我", "后发先完成")
+        archived = store.create_topic(gid)["id"]
+        store.append_message(gid, "user", "我", "已归档")
+        store.archive_topic(gid, archived)
+        store.add_topic_unread(first)
+        report, _ = self.mcp_call("list_groups", only_unread=True, only_active=True, only_attention=True)
+        row, = report["groups"]
+        self.assertEqual([row[k] for k in ("active_topic_count", "running_count", "queued_count",
+                                           "waiting_count", "stalled_count", "has_attention")], [2, 2, 1, 2, 1, True])
+        self.assertEqual(row["latest_message_id"], new["id"])
+        cursor = row["last_activity_at_ms"]
+        self.assertEqual(self.mcp_call("list_groups", updated_after_ms=cursor)[0]["groups"], [])
+        store.append_message_delta(old["id"], "先发后完成")
+        store.flush_message_deltas()
+        flushed, = self.mcp_call("list_groups", updated_after_ms=cursor)[0]["groups"]
+        store.update_message(old["id"], status="completed")
+        final, = self.mcp_call("list_groups", updated_after_ms=flushed["last_activity_at_ms"])[0]["groups"]
+        self.assertEqual(final["latest_message_id"], new["id"])
+        topics = self.mcp_call("list_topics", group_id=gid)[0]["topics"]
+        self.assertEqual((topics[0]["last_message_sender"], topics[0]["last_message_preview"],
+                          topics[0]["latest_message_id"], topics[0]["waiting_count"]), ("实施", "先发后完成", old["id"], 2))
+        self.assertEqual(topics[1]["running_count"], 1)
+        self.mcp_call("read_group_messages", group_id=gid, topic_id=first)
+        self.assertEqual(store.get_topic(first)["unread_count"], 1)
+        self.assertFalse(self.bot_request("mark_topic_read", group_id=gid)[0]["ok"])
+        self.mcp_call("mark_topic_read", group_id=gid, topic_id=first)
+        self.assertEqual(self.mcp_call("list_groups", only_unread=True)[0]["groups"], [])
+        relay.questions.clear()
+        relay.approvals.clear()
+        self.assertTrue(self.mcp_call("list_groups", only_attention=True)[0]["groups"])
+        turn.stalled_warned = False
+        self.assertFalse(self.mcp_call("list_groups", only_attention=True)[0]["groups"])
+
+    @patch("store.now_ms", return_value=1000)
+    def test_mcp_topic_changes_advance_group_cursor_in_same_millisecond(self, clock):
+        store = self.plugin.store
+        gid = store.create_group("巡检", "ws")["id"]
+        cursor = self.mcp_call("list_groups")[0]["groups"][0]["last_activity_at_ms"]
+
+        def changed(active):
+            nonlocal cursor
+            row, = self.mcp_call("list_groups", updated_after_ms=cursor)[0]["groups"]
+            self.assertEqual((row["id"], row["active_topic_count"]), (gid, active))
+            self.assertGreater(row["updated_at_ms"], cursor)
+            self.assertGreater(row["last_activity_at_ms"], cursor)
+            cursor = row["last_activity_at_ms"]
+
+        clock.return_value = 2000
+        tid = self.mcp_call("create_topic", group_id=gid)[0]["topic_id"]
+        changed(2)
+        deleted, _ = self.mcp_call("archive_topic", group_id=gid, topic_id=tid)
+        self.assertEqual(deleted["topic"]["status"], "deleted")
+        changed(1)
+        tid = self.mcp_call("create_topic", group_id=gid)[0]["topic_id"]
+        store.append_message(gid, "user", "我", "保留话题", topic_id=tid)
+        changed(2)
+        self.mcp_call("rename_topic", group_id=gid, topic_id=tid, title="新标题")
+        changed(2)
+        # 模拟升级前已存在的群记录，最新时间只在即将归档的话题上。
+        with store.connection:
+            store.connection.execute("UPDATE group_topics SET updated_at_ms = 3000 WHERE id = ?", (tid,))
+        cursor = self.mcp_call("list_groups")[0]["groups"][0]["last_activity_at_ms"]
+        self.assertEqual(cursor, 3000)
+        archived, _ = self.mcp_call("archive_topic", group_id=gid, topic_id=tid)
+        self.assertEqual(archived["topic"]["status"], "archived")
+        changed(1)
+        self.mcp_call("reopen_topic", group_id=gid, topic_id=tid)
+        changed(2)
+
+    def test_mcp_controls_cross_check_session_member_slot_and_topic_before_rpc(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        group = store.create_group("控制卡", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        member = store.add_member(gid, "甲", "runner", max_concurrency=2)
+        other = store.add_member(gid, "乙", "runner")
+        store.update_member(other["id"], session_id="other")
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(member["id"], slot)
+            store.update_instance(instance["id"], session_id=f"s{slot}")
+        other_topic = store.create_topic(gid)["id"]
+        relay.approvals["s2"] = {"approval_id": "a", "options": [{"id": "allow"}]}
+        relay.questions["s2"] = {"question_id": "q", "questions": [{"id": "input"}]}
+        for tool, payload in (
+            ("respond_approval", {"approval_id": "a", "option_id": "allow"}),
+            ("answer_question", {"question_id": "q", "answers": [{"id": "input", "custom_text": "回答"}]}),
+        ):
+            args = dict(group_id=gid, topic_id=tid, session_id="s2", member_name="甲-2", **payload)
+            for conflict in ({"member_name": "乙"}, {"member_name": "甲-1"}, {"topic_id": other_topic}):
+                with self.subTest(tool=tool, conflict=conflict):
+                    error, = self.bot_request(tool, **{**args, **conflict})
+                    self.assertEqual(error["id"], "bot-call")
+                    self.assertFalse(error["ok"])
+                    self.assertEqual(error["error"]["code"], "invalid_params")
+            request, = self.bot_request(tool, **args)
+            self.assertEqual(request["method"], f"core.{tool}")
+            self.assertEqual(request["params"], dict(session_id="s2", **payload))
+            self.reply(request, {"ok": True})
+            self.assertTrue(self.frames()[-1]["ok"])
+
+    def test_mcp_control_scope_exact_match_approval_and_async_failure(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        group = store.create_group("甲", "ws")
+        gid, topic = group["id"], group["topic_id"]
+        member = store.add_member(gid, "成员", "runner", max_concurrency=2)
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(member["id"], slot)
+            store.update_instance(instance["id"], session_id=f"s{slot}")
+        other = store.create_group("乙", "ws")["id"]
+        other_topic = store.create_topic(gid)["id"]
+        relay.approvals["s2"] = {"approval_id": "a", "title": "写文件", "detail": "private-path",
+                                 "options": [{"id": "allow", "label": "允许"}]}
+        card, = self.mcp_call("list_pending_controls")[0]["controls"]
+        self.assertEqual((card["control_type"], card["control_id"], card["instance_slot"], card["detail"],
+                          card["topic_id"], card["member_id"]), ("approval", "a", 2, "private-path", topic, member["id"]))
+        self.assertEqual(self.mcp_call("list_pending_controls", group_id=other)[0]["controls"], [])
+        self.assertNotIn("private-path", str(self.mcp_call("get_group", group_id=gid, topic_id=topic)))
+        args = dict(group_id=gid, approval_id="a", session_id="s2", option_id="allow")
+        for change in (dict(group_id=other), dict(topic_id=other_topic), dict(session_id="s1"),
+                       dict(approval_id="old"), dict(option_id="bogus")):
+            self.assertFalse(self.bot_request("respond_approval", **{**args, **change})[0]["ok"])
+        by_name = dict(group_id=gid, approval_id="a", member_name="成员", option_id=None)
+        self.assertFalse(self.bot_request("respond_approval", **by_name)[0]["ok"])
+        self.assertFalse(self.bot_request("respond_approval", **by_name, topic_id=topic)[0]["ok"])
+        self.assertFalse(self.bot_request("respond_approval", group_id=gid, session_id="s2", approval_id="a")[0]["ok"])
+        request, = self.bot_request("respond_approval", **args)
+        self.assertEqual(request["method"], "core.respond_approval")
+        self.assertFalse(self.bot_request("respond_approval", **args)[0]["ok"])
+        self.plugin.handle_frame({"id": request["id"], "ok": False, "error": {"message": "host failure"}})
+        self.assertFalse(self.frames()[0]["ok"])
+        by_name.update(member_name="成员-2", topic_id=topic)
+        request, = self.bot_request("respond_approval", **by_name)
+        self.assertIsNone(request["params"]["option_id"])
+        self.reply(request, {"ok": True})
+        self.assertTrue(self.frames()[-1]["ok"])
+        self.assertFalse(self.bot_request("respond_approval", **args)[0]["ok"])
+
+    def test_mcp_question_validation_and_secret_redaction(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        gid = store.create_group("提问", "ws")["id"]
+        member = store.add_member(gid, "问答", "runner")
+        store.update_member(member["id"], session_id="sid")
+        relay.questions["sid"] = {"question_id": "q", "questions": [
+            {"id": "one", "options": [{"value": "a"}, {"value": "b"}]},
+            {"id": "two", "secret": True, "options": [{"value": "x"}], "allow_custom": True},
+        ]}
+        args = dict(group_id=gid, session_id="sid", question_id="q")
+        secret = {"id": "two", "custom_text": "secret-answer"}
+        choice = {"id": "one", "selected": ["a"]}
+        for answers in ([], [choice], [choice, choice], [{"id": "stale"}, secret],
+                        [dict(choice, selected=["bad"]), secret], [dict(choice, selected=["a", "b"]), secret],
+                        [{"id": "one", "custom_text": "hidden"}, secret]):
+            error, = self.bot_request("answer_question", **args, answers=answers)
+            self.assertFalse(error["ok"])
+            self.assertNotIn("secret-answer", str(error))
+        self.assertFalse(self.bot_request("answer_question", **args)[0]["ok"])
+        self.assertFalse(self.bot_request("answer_question", **dict(args, question_id="old"), answers=None)[0]["ok"])
+        for success in (False, True):
+            request, = self.bot_request("answer_question", **args, answers=[choice, secret])
+            self.assertEqual(request["params"]["answers"], [choice, secret])
+            self.assertFalse(self.bot_request("answer_question", **args, answers=None)[0]["ok"])
+            self.plugin.handle_frame({"id": request["id"], "ok": success, "error": {"message": "secret-answer"}})
+            frames = self.frames()
+            self.assertEqual(frames[-1]["ok"], success)
+            self.assertNotIn("secret-answer", str(frames))
+            self.assertNotIn("secret-answer", str(store.list_messages(gid)))
+        self.assertEqual(frames[-1]["result"]["structured_content"]["answered_count"], 2)
+        relay.questions["sid"] = {"question_id": "multi", "questions": [{
+            "id": "multi", "options": [{"value": "a"}, {"value": "b"}], "allow_other": True, "multi_select": True,
+        }]}
+        multi = {"id": "multi", "selected": ["a", "b"], "custom": "其他"}
+        request, = self.bot_request("answer_question", **dict(args, question_id="multi"), answers=[multi])
+        self.assertEqual(request["params"]["answers"][0]["custom_text"], "其他")
+        self.reply(request, {"ok": True})
+        self.frames()
+        relay.questions["sid"] = {"question_id": "next", "questions": []}
+        request, = self.bot_request("answer_question", **dict(args, question_id="next"), answers=None)
+        self.reply(request, {"ok": True})
+        self.assertTrue(self.frames()[-1]["result"]["structured_content"]["skipped"])
+
+    def test_mcp_create_atomic_member_validation_and_group_updates(self):
+        store = self.plugin.store
+        lead = dict(display_name="Lead", runner_id="runner", is_lead=True, max_concurrency=2)
+        worker = dict(display_name="实施", runner_id="runner")
+        args = dict(name="研发", workspace_id="ws", description="测试")
+        for patch_member in (dict(display_name="lead-1"), dict(runner_id="missing"), dict(model="bad"),
+                             dict(thinking_level="bad"), dict(service_tier="bad"), dict(permission_mode="bad"),
+                             dict(max_concurrency=6), dict(is_lead=True)):
+            error, = self.bot_request("create_group", **args, members=[lead, {**worker, **patch_member}])
+            self.assertFalse(error["ok"])
+        self.assertFalse(self.bot_request("create_group", name="错误", workspace_id="bad")[0]["ok"])
+        self.assertEqual(store.list_groups(), [])
+        insert = store._insert_member
+
+        def fail_second(gid, mid, fields):
+            if fields["display_name"] == "实施":
+                raise ValueError("写入中断")
+            insert(gid, mid, fields)
+
+        with patch.object(store, "_insert_member", side_effect=fail_second):
+            self.assertFalse(self.bot_request("create_group", **args, members=[lead, worker])[0]["ok"])
+        for table in ("groups", "group_topics", "group_members"):
+            self.assertEqual(store.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        result, frames = self.mcp_call("create_group", **args, members=[lead])
+        self.assertTrue(any(f.get("method") == "mcp.register_resources" for f in frames))
+        gid, topic = result["group"]["id"], result["topic_id"]
+        self.assertEqual(result["group"]["lead_member_id"], result["members"][0]["id"])
+        self.assertFalse(self.bot_request("add_member", group_id=gid, **worker, model="bad")[0]["ok"])
+        added = self.mcp_call("add_member", group_id=gid, **worker)[0]["member"]
+        self.assertEqual((added["model"], added["thinking_level"]), ("model", "high"))
+        store.update_member(added["id"], session_id="sid")
+        self.mcp_call("update_group", group_id=gid, name="新群", description="新简介", lead_member_id=added["id"])
+        self.assertTrue(store.get_member(added["id"])["is_lead"])
+        self.assertFalse(store.get_member(result["members"][0]["id"])["is_lead"])
+        _, frames = self.mcp_call("rename_topic", group_id=gid, topic_id=topic, title="新标题")
+        tags = next(f["params"]["tags"] for f in frames if f.get("method") == "ui.set_session_tags")
+        self.assertEqual(tags[0]["item"]["label"], "新群 · 新标题 · 实施")
+        runs = []
+        for tid in (topic, store.create_topic(gid)["id"]):
+            msg = store.append_message(gid, "user", "我", "任务", topic_id=tid)
+            runs.append(store.create_run(gid, msg["id"], "round_robin")["id"])
+        self.assertFalse(self.bot_request("update_group", group_id=gid, archived=True, lead_member_id="bad")[0]["ok"])
+        self.assertTrue(all(store.get_run(rid)["status"] == "active" for rid in runs))
+        _, frames = self.mcp_call("update_group", group_id=gid, archived=True, lead_member_id=None)
+        self.assertIsNone(store.get_group(gid)["lead_member_id"])
+        self.assertTrue(all(store.get_run(rid)["status"] == "stopped" for rid in runs))
+        self.assertEqual(store.list_groups(), [])
+        resources = next(f["params"]["resources"] for f in frames if f.get("method") == "mcp.register_resources")
+        self.assertEqual(len(resources), 1)
+
+    def test_mcp_force_remove_waits_for_inflight_create_and_send(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        for phase in ("create", "send"):
+            with self.subTest(phase=phase):
+                gid = store.create_group(phase, "ws")["id"]
+                member = store.add_member(gid, "开发", "runner", model="model", thinking_level="high")
+                relay.post_message(gid, "@开发 检查")
+                create, = [f for f in self.frames() if f.get("method") == "core.create_session"]
+                self.assertTrue(create["params"]["managed"])
+                args = dict(group_id=gid, member_id=member["id"], force=True)
+                if phase == "create":
+                    self.assertEqual(self.bot_request("remove_member", **args), [])
+                self.reply(create, {"id": phase, "model": "model", "thinking_level": "high"})
+                frames = self.frames()
+                if phase == "send":
+                    send, = [f for f in frames if f.get("method") == "core.send_prompt"]
+                    self.assertEqual(self.bot_request("remove_member", **args), [])
+                    self.reply(send, {"request_id": "started"})
+                    cancel, = [f for f in self.frames() if f.get("method") == "core.cancel_request"]
+                    self.assertEqual(cancel["params"], {"request_id": "started"})
+                    self.assertIsNotNone(store.get_member(member["id"]))
+                    self.reply(cancel, {"cancelled": True})
+                    frames = self.frames()
+                self.assertFalse(any(f.get("method") == "core.send_prompt" for f in frames))
+                self.assertTrue(next(f for f in frames if f.get("id") == "bot-call")["ok"])
+                self.assertIsNone(store.get_member(member["id"]))
+                self.assertFalse(relay.turns)
+
+    def test_mcp_remove_all_topics_strict_idle_and_force_ack(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        gid = store.create_group("移除", "ws")["id"]
+        mid = store.add_member(gid, "成员", "runner", max_concurrency=2)["id"]
+        first = store.get_or_create_instance(mid, 2)
+        store.update_instance(first["id"], session_id="busy")
+        store.create_topic(gid)
+        second = store.get_or_create_instance(mid, 1)
+        store.update_instance(second["id"], session_id="queued")
+        args = dict(group_id=gid, member_name="成员")
+        for mapping, value in ((relay.questions, {"question_id": "q"}), (relay.approvals, {"approval_id": "a"}),
+                               (relay.host_queues, [{"id": "queued"}]), (self.plugin.sessions, {"status": "running"})):
+            mapping["busy"] = value
+            self.assertFalse(self.bot_request("remove_member", **args)[0]["ok"])
+            mapping.pop("busy")
+        msg = store.append_message(gid, "user", "我", "待分派")
+        run = store.create_run(gid, msg["id"], "round_robin", [{"member_id": mid, "msg_id": msg["id"]}])
+        self.assertFalse(self.bot_request("remove_member", **args)[0]["ok"])
+        self.plugin.sessions["busy"] = {"status": "running"}
+        relay.host_queues["queued"] = [{"id": "item"}]
+        for success in (False, True):
+            frames = self.bot_request("remove_member", **args, force=True)
+            requests = {f["method"]: f for f in frames}
+            self.assertEqual(set(requests), {"core.cancel_session", "core.remove_queued"})
+            self.reply(requests["core.remove_queued"], {"removed": True})
+            self.assertEqual(self.frames(), [])
+            self.assertIsNotNone(store.get_member(mid))
+            self.reply(requests["core.cancel_session"], {"cancelled": success})
+            self.assertEqual(self.frames()[-1]["ok"], success)
+            if not success:
+                self.assertEqual(store.member_for_session("busy")["id"], mid)
+                self.assertEqual(store.get_run(run["id"])["pending_queue"], run["pending_queue"])
+        self.assertIsNone(store.get_member(mid))
+        self.assertFalse(store.get_run(run["id"])["pending_queue"])
+        idle = store.add_member(gid, "空闲", "runner")
+        self.assertTrue(self.mcp_call("remove_member", group_id=gid, member_id=idle["id"])[0]["removed"])
 
     def test_mcp_lists_available_runners_and_normalizes_model_options(self):
         runner = self.plugin.runners["runner"]

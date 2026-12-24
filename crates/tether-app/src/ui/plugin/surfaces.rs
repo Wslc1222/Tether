@@ -57,8 +57,7 @@ impl PluginCard {
     }
 
     pub(super) fn popover_available(&self) -> bool {
-        self.startup_enabled
-            && self.snapshot.enabled
+        self.snapshot.enabled
             && (self.running() || self.snapshot.manifest.activation == ActivationMode::OnDemand)
     }
 }
@@ -1653,7 +1652,7 @@ impl TetherWindow {
         self.plugins
             .cards
             .iter()
-            .filter(|(_, card)| card.startup_enabled)
+            .filter(|(_, card)| card.snapshot.enabled)
             .flat_map(|(owner, card)| {
                 let menus = &card.snapshot.manifest.menus;
                 (if message {

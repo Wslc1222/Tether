@@ -37,6 +37,14 @@ const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
         "submit_follow_up_with_options",
         "借用路径便捷入口，core.submit_follow_up 已通过 submit_image_sources 覆盖",
     ),
+    (
+        "list_sessions",
+        "全量便捷入口，core.list_sessions 已通过 list_sessions_scoped 覆盖",
+    ),
+    (
+        "list_session_changes",
+        "全量便捷入口，core.list_session_changes 已通过 list_session_changes_scoped 覆盖",
+    ),
     ("new", "宿主初始化构造器"),
     ("open_default", "宿主初始化构造器"),
     ("with_default_runners", "宿主初始化构造器"),

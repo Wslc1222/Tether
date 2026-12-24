@@ -431,6 +431,12 @@ class TaskBoardPlugin:
             {
                 "name": "list_tasks",
                 "description": "查询任务面板中的任务列表与各状态统计，支持按状态、工作区、关联会话、负责方或关键字筛选。",
+                "annotations": {
+                    "read_only_hint": True,
+                    "destructive_hint": False,
+                    "idempotent_hint": True,
+                    "open_world_hint": False,
+                },
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,
@@ -460,6 +466,12 @@ class TaskBoardPlugin:
             {
                 "name": "get_task",
                 "description": "按 task_id 读取单条任务详情及关联会话的实时状态。",
+                "annotations": {
+                    "read_only_hint": True,
+                    "destructive_hint": False,
+                    "idempotent_hint": True,
+                    "open_world_hint": False,
+                },
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,
@@ -472,6 +484,12 @@ class TaskBoardPlugin:
             {
                 "name": "create_task",
                 "description": "在任务面板的「待办（todo）」列新增一条任务记录（新任务固定创建为待办；如需变更状态请调用 update_task）。",
+                "annotations": {
+                    "read_only_hint": False,
+                    "destructive_hint": False,
+                    "idempotent_hint": False,
+                    "open_world_hint": False,
+                },
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,
@@ -501,6 +519,12 @@ class TaskBoardPlugin:
             {
                 "name": "update_task",
                 "description": "更新任务面板中的指定任务，支持修改内容、状态列（todo/in_progress/needs_input/done）、负责方及关联 session_id/workspace_id（传空字符串或 null 可解除关联）。",
+                "annotations": {
+                    "read_only_hint": False,
+                    "destructive_hint": False,
+                    "idempotent_hint": False,
+                    "open_world_hint": False,
+                },
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,
@@ -518,6 +542,12 @@ class TaskBoardPlugin:
             {
                 "name": "delete_task",
                 "description": "从任务面板中删除指定 task_id 的任务记录（不会删除关联的 Tether 会话）。",
+                "annotations": {
+                    "read_only_hint": False,
+                    "destructive_hint": True,
+                    "idempotent_hint": False,
+                    "open_world_hint": False,
+                },
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,
@@ -530,6 +560,12 @@ class TaskBoardPlugin:
             {
                 "name": "clear_completed",
                 "description": "批量清理任务面板中已完成（done）的任务，可选仅清理指定工作区。",
+                "annotations": {
+                    "read_only_hint": False,
+                    "destructive_hint": True,
+                    "idempotent_hint": False,
+                    "open_world_hint": False,
+                },
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,

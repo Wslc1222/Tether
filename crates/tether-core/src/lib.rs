@@ -33,7 +33,7 @@ pub use runtime::{
 };
 pub use session::{
     is_bot_prompt_sender, is_local_prompt_sender, Session, SessionChange, SessionChangeKind,
-    SessionChangesPage, SessionOrigin, SessionStatus,
+    SessionChangesPage, SessionOrigin, SessionScope, SessionStatus,
 };
 pub use storage::{SqliteStore, StoreError};
 pub use usage::{

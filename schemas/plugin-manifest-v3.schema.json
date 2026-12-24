@@ -84,6 +84,7 @@
     },
     "mcp": {
       "type": "object",
+      "description": "targets 限定注册目标。调用时宿主按实际端点设置 caller_target，实例停用或退出后注册立即失效。",
       "properties": {
         "targets": {
           "type": "array",
@@ -94,7 +95,7 @@
       },
       "additionalProperties": false
     },
-    "activation": {"enum": ["startup", "on_demand"]},
+    "activation": {"enum": ["startup", "on_demand"], "description": "启用后 startup 子进程立即启动，on_demand 等待首次使用。静态 bots 描述符在宿主重启后生效。"},
     "subscribe": {"type": "array", "items": {"type": "string"}},
     "rich_blocks": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
     "file_handlers": {

@@ -383,9 +383,24 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         ),
         RpcFrame::request("9", "core.list_session_changes", json!(null)),
         RpcFrame::request(
+            "managed",
+            "core.list_sessions",
+            json!({"scope":"plugin","owner_plugin":"owner"}),
+        ),
+        RpcFrame::request(
+            "tool",
+            "mcp.call_tool",
+            json!({"caller_target":"runners","caller":"bot","tool_name":"test","call_id":"x","arguments":{}}),
+        ),
+        RpcFrame::request(
+            "read",
+            "mcp.read_resource",
+            json!({"caller_target":"bots","caller":"agent","uri":"demo://status"}),
+        ),
+        RpcFrame::request(
             "create-session",
             "core.create_session",
-            json!({"workspace_id":"w","runner_id":"r","title":"会话","permission_mode":"full_access"}),
+            json!({"workspace_id":"w","runner_id":"r","title":"会话","managed":true,"permission_mode":"full_access"}),
         ),
         RpcFrame::request(
             "reset-permission",
@@ -627,6 +642,9 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         json!({"method":"core.list_sessions"}),
         json!({"id":true,"ok":true}),
         json!({"event":"ui.render","params":{"slot":"left_sidebar","root":{"kind":"textarea"}}}),
+        json!({"id":"scope","method":"core.list_sessions","params":{"scope":"main","owner_plugin":"x"}}),
+        json!({"id":"scope","method":"core.list_session_changes","params":{"scope":"other"}}),
+        json!({"id":"tool","method":"mcp.read_resource","params":{"caller":"x","caller_target":"other","uri":"test://status"}}),
         json!({"id":"10","method":"core.list_session_changes","params":{"limit":0}}),
         json!({"id":"events","method":"core.list_session_events","params":{"session_id":"s","before_id":42}}),
         json!({"id":"events","method":"core.list_session_events","params":{"session_id":"s","limit":-1}}),

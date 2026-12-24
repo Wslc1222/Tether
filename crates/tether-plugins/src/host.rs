@@ -56,7 +56,7 @@ pub struct PluginSnapshot {
     pub manifest: PluginManifest,
     pub manifest_path: PathBuf,
     pub view_context: Option<crate::FocusContext>,
-    /// 用户选择的启用状态（重启生效，不热重载）。
+    pub removable: bool,
     pub enabled: bool,
     pub state: PluginState,
     pub views: BTreeMap<PluginSlot, UiNode>,
@@ -87,6 +87,7 @@ pub struct PluginWebViewEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginChange {
+    Removed,
     Enabled(bool),
     State(PluginState),
     Render(PluginSlot),
@@ -102,6 +103,8 @@ pub enum PluginChange {
 
 #[derive(Debug, Error)]
 pub enum PluginHostError {
+    #[error("无法卸载插件（{0}）")]
+    Uninstall(#[from] io::Error),
     #[error(transparent)]
     Settings(#[from] PluginSettingsError),
     #[error("未发现插件 {0}")]
@@ -118,7 +121,7 @@ pub enum PluginHostError {
     SupervisorFailed(String),
 }
 
-/// 管理启动期发现的插件。不做热重载，变更后重启 Tether 生效。
+/// 管理已发现和用户安装的插件。
 pub struct PluginHost(Arc<HostInner>);
 
 // 进程仅弱引用宿主，避免监督任务与插件表互相持有。
@@ -127,6 +130,7 @@ pub struct HostInner {
     runtime: Arc<TetherRuntime>,
     bridge: Arc<dyn HostBridge>,
     install_root: Option<PathBuf>,
+    trusted_root: Option<PathBuf>,
     plugins: RwLock<BTreeMap<String, Arc<Plugin>>>,
     issues: Vec<PluginDiscoveryIssue>,
     settings: Arc<PluginSettingsStore>,
@@ -205,6 +209,24 @@ impl PluginHost {
         settings: PluginSettingsStore,
         bridge: Arc<dyn HostBridge>,
     ) -> Self {
+        Self::discover_with_trusted_root(
+            runtime,
+            roots,
+            settings,
+            bridge,
+            env::home_dir().map(|home| home.join(".config/tether/plugins")),
+        )
+    }
+
+    /// 仅由宿主显式配置可信卸载目录，发现路径本身不授予删除权限。
+    pub fn discover_with_trusted_root(
+        runtime: Arc<TetherRuntime>,
+        roots: impl IntoIterator<Item = impl AsRef<Path>>,
+        settings: PluginSettingsStore,
+        bridge: Arc<dyn HostBridge>,
+        trusted_root: Option<PathBuf>,
+    ) -> Self {
+        let trusted_root = trusted_root.and_then(|path| std::path::absolute(path).ok());
         let mut roots = roots.into_iter().peekable();
         let install_root = roots.peek().map(|root| root.as_ref().to_path_buf());
         let (discovered, mut issues) = manifest::scan(roots);
@@ -228,6 +250,7 @@ impl PluginHost {
                     }
                 };
                 let plugin = Plugin::new(
+                    trusted_root.as_deref(),
                     manifest_path,
                     manifest,
                     enabled,
@@ -248,6 +271,7 @@ impl PluginHost {
             runtime,
             bridge,
             install_root,
+            trusted_root,
             plugins: RwLock::new(plugins),
             issues,
             settings: Arc::new(settings),
@@ -279,6 +303,7 @@ impl PluginHost {
     ) {
         let id = manifest.id.clone();
         let plugin = Plugin::new(
+            self.trusted_root.as_deref(),
             manifest_path,
             manifest,
             false,
@@ -537,7 +562,7 @@ impl PluginHost {
                 continue;
             }
             if has_entry && activation == ActivationMode::Startup {
-                let _ = self.start_plugin(&id).await;
+                let _ = self.ensure_started(&id).await;
             }
             for bot in bots {
                 let (on_connect, on_disconnect) =
@@ -596,64 +621,63 @@ impl PluginHost {
         }
     }
 
-    /// 持久化启停偏好（不热重载，重启 Tether 后生效）。
+    /// 持久化启停偏好。停用立即撤销注册，桌面通过 stop_plugin 等待子进程退出。
     pub fn set_plugin_enabled(
         &self,
         plugin_id: &str,
         enabled: bool,
     ) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
-        plugin.set_enabled(self, enabled)?;
+        plugin.set_enabled(self, enabled, false)?;
         self.refresh_focus();
         Ok(())
     }
 
     /// 按需确保已启用插件处于运行态（用于 on_demand 激活）。
     pub async fn ensure_started(&self, plugin_id: &str) -> Result<(), PluginHostError> {
-        let plugin = self.plugin(plugin_id)?;
-        let (enabled, running, has_entry) = {
-            let data = plugin.view.data.lock().unwrap();
-            (
-                data.snapshot.enabled,
-                data.snapshot.state == PluginState::Running,
-                data.snapshot.manifest.entry.is_some(),
-            )
-        };
-        if running || !has_entry {
-            return Ok(());
-        }
-        if !enabled {
-            return Err(PluginHostError::Disabled(plugin_id.into()));
-        }
-        self.start_plugin(plugin_id).await
+        self.start(plugin_id, false).await
     }
 
     pub async fn start_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
+        self.start(plugin_id, true).await
+    }
+
+    async fn start(&self, plugin_id: &str, explicit: bool) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
-        plugin.set_enabled(self, true)?;
-        if let Some(running) = process.as_mut() {
-            if !running.task.is_finished()
-                && !running.stop.is_cancelled()
-                && plugin.view.data.lock().unwrap().snapshot.state == PluginState::Running
+        if explicit {
+            plugin.set_enabled(self, true, false)?;
+        }
+        {
+            let data = plugin.view.data.lock().unwrap();
+            if !data.snapshot.enabled || data.uninstalling {
+                return Err(PluginHostError::Disabled(plugin_id.into()));
+            }
+            if data.snapshot.manifest.entry.is_none()
+                || (data.active_instance.is_some()
+                    && process
+                        .as_ref()
+                        .is_some_and(|run| !run.task.is_finished() && !run.stop.is_cancelled()))
             {
                 return Ok(());
             }
+        }
+        if let Some(running) = process.as_mut() {
+            running.stop.cancel();
             let _ = (&mut running.task).await;
             *process = None;
         }
-        if let Some(running) = plugin.launch(plugin_id, self)? {
-            *process = Some(running);
-        }
+        *process = plugin.launch(plugin_id, self)?;
         Ok(())
     }
 
     pub async fn stop_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
-        plugin.set_enabled(self, false)?;
+        let saved = plugin.set_enabled(self, false, false);
         self.refresh_focus();
-        plugin.stop(plugin_id, &mut process).await
+        plugin.stop(plugin_id, &mut process).await?;
+        saved
     }
 
     pub async fn stop_all(&self) -> BTreeMap<String, PluginHostError> {
@@ -661,6 +685,7 @@ impl PluginHost {
         let plugins = self.plugins.read().unwrap().clone();
         for (id, plugin) in plugins {
             let mut process = plugin.process.lock().await;
+            plugin.view.data.lock().unwrap().invalidate(&self.runtime);
             if let Err(error) = plugin.stop(&id, &mut process).await {
                 errors.insert(id, error);
             }
@@ -1067,6 +1092,9 @@ impl PluginHost {
     ) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut data = plugin.view.data.lock().unwrap();
+        if data.uninstalling {
+            return Err(PluginHostError::Disabled(plugin_id.into()));
+        }
         let manifest = &data.snapshot.manifest;
         let settings = self
             .settings
@@ -1138,12 +1166,14 @@ impl PluginHost {
 }
 
 struct Plugin {
+    removable_root: Option<PathBuf>,
     process: AsyncMutex<Option<RunningPlugin>>,
     view: Arc<PluginView>,
 }
 
 impl Plugin {
     fn new(
+        trusted_root: Option<&Path>,
         manifest_path: PathBuf,
         manifest: PluginManifest,
         enabled: bool,
@@ -1151,15 +1181,20 @@ impl Plugin {
         events: &broadcast::Sender<PluginHostEvent>,
         webviews: &Arc<WebViewEvents>,
     ) -> Self {
+        let removable_root =
+            trusted_root.and_then(|root| install::verified_root(root, &manifest_path).ok());
+        let removable = removable_root.is_some();
         let settings_values = visible_settings(&manifest, effective);
         let topics: BTreeSet<String> = manifest.subscribe.iter().cloned().collect();
         Self {
+            removable_root,
             process: AsyncMutex::new(None),
             view: Arc::new(PluginView {
                 events: events.clone(),
                 webviews: webviews.clone(),
                 data: Mutex::new(PluginData {
                     snapshot: PluginSnapshot {
+                        removable,
                         manifest,
                         manifest_path,
                         view_context: None,
@@ -1180,6 +1215,9 @@ impl Plugin {
                     rpc: None,
                     opened_files: VecDeque::new(),
                     started: false,
+                    uninstalling: false,
+                    active_instance: None,
+                    runners: None,
                     topics,
                     slot_visibility: BTreeMap::new(),
                     last_action_origin: Default::default(),
@@ -1188,11 +1226,30 @@ impl Plugin {
         }
     }
 
-    fn set_enabled(&self, host: &PluginHost, enabled: bool) -> Result<(), PluginSettingsError> {
+    fn set_enabled(
+        &self,
+        host: &PluginHost,
+        enabled: bool,
+        uninstalling: bool,
+    ) -> Result<(), PluginHostError> {
         let mut data = self.view.data.lock().unwrap();
+        if data.uninstalling {
+            return Err(PluginHostError::Disabled(data.snapshot.manifest.id.clone()));
+        }
+        if !enabled {
+            data.invalidate(&host.runtime);
+            host.runtime
+                .bot_tools
+                .clear_plugin(&data.snapshot.manifest.id);
+        }
         if data.snapshot.enabled != enabled {
             let plugin_id = &data.snapshot.manifest.id;
-            host.settings.set_enabled(plugin_id, enabled)?;
+            let saved = host.settings.set_enabled(plugin_id, enabled);
+            if enabled {
+                if let Err(error) = saved {
+                    return Err(error.into());
+                }
+            }
             if !enabled {
                 let mut active = host.webviews.active.lock().unwrap();
                 if active
@@ -1220,7 +1277,9 @@ impl Plugin {
                 plugin_id: data.snapshot.manifest.id.clone(),
                 change: PluginChange::Enabled(enabled),
             });
+            saved?;
         }
+        data.uninstalling = uninstalling;
         Ok(())
     }
 
@@ -1231,6 +1290,9 @@ impl Plugin {
     ) -> Result<Option<RunningPlugin>, PluginHostError> {
         let app = host.app.lock().unwrap();
         let mut data = self.view.data.lock().unwrap();
+        if !data.snapshot.enabled || data.uninstalling {
+            return Err(PluginHostError::Disabled(plugin_id.into()));
+        }
         let path = &data.snapshot.manifest_path;
         let launch = || -> Result<_, String> {
             let (manifest, argv) =
@@ -1270,6 +1332,9 @@ impl Plugin {
             data.snapshot.restart_count += 1;
             data.snapshot.view_context = None;
         }
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let instance_id = NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        data.active_instance = Some(instance_id);
         data.started = true;
         data.opened_files.clear();
         data.rpc = Some(rpc.clone());
@@ -1290,6 +1355,12 @@ impl Plugin {
                 rpc.try_notify("ui.slot_state", json!({ "slot": slot, "visible": true }));
             }
         }
+        let runners = Arc::new(crate::runner::RegisteredRunners::new(
+            host.runtime.clone(),
+            &manifest,
+            rpc.clone(),
+        ));
+        data.runners = Some(runners.clone());
         host.webviews.subscribe_remote(&data);
         host.webviews.changed(&data.snapshot, "state");
         drop(data);
@@ -1297,11 +1368,6 @@ impl Plugin {
             plugin_id: plugin_id.into(),
             change: PluginChange::State(PluginState::Running),
         });
-        let runners = Arc::new(crate::runner::RegisteredRunners::new(
-            host.runtime.clone(),
-            &manifest,
-            rpc.clone(),
-        ));
         if !manifest.runners.is_empty() {
             if let RpcFrame::Event { params, .. } = &mut init {
                 if let Some(snapshot) = params.get_mut("snapshot") {
@@ -1318,6 +1384,8 @@ impl Plugin {
             .map(|mcp| mcp.targets.clone())
             .unwrap_or_default();
         let mcp = Arc::new(crate::mcp::RegisteredMcp::new(
+            instance_id,
+            self.view.clone(),
             manifest.id.clone(),
             default_targets,
             host.runtime.bot_tools.clone(),
@@ -1381,12 +1449,29 @@ pub(super) struct PluginData {
     pub(super) rpc: Option<Arc<RpcClient>>,
     pub(super) opened_files: VecDeque<PathBuf>,
     started: bool,
+    uninstalling: bool,
+    pub(super) active_instance: Option<u64>,
+    runners: Option<Arc<crate::runner::RegisteredRunners>>,
     pub(super) topics: BTreeSet<String>,
     last_action_origin: remote::ActionOrigin,
     pub(super) slot_visibility: BTreeMap<PluginSlot, BTreeSet<String>>,
 }
 
 impl PluginData {
+    fn invalidate(&mut self, runtime: &TetherRuntime) {
+        if let Some(instance_id) = self.active_instance.take() {
+            runtime
+                .bot_tools
+                .clear_for_instance(&self.snapshot.manifest.id, instance_id);
+        }
+        if let Some(rpc) = &self.rpc {
+            rpc.close();
+        }
+        if let Some(runners) = self.runners.take() {
+            runners.unregister();
+        }
+    }
+
     fn webview_manifest(&self) -> Result<&PluginManifest, PluginHostError> {
         let manifest = &self.snapshot.manifest;
         if !self.snapshot.enabled {
@@ -1502,6 +1587,8 @@ impl PluginView {
 
     fn finish(&self, state: PluginState) {
         self.update(PluginChange::State(state.clone()), |data| {
+            data.active_instance = None;
+            data.runners = None;
             if let Some(rpc) = data.rpc.take() {
                 rpc.close();
             }
@@ -1517,5 +1604,106 @@ impl PluginView {
             data.snapshot.rail_badge = None;
             data.snapshot.header_badges.clear();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{mcp::RegisteredMcp, settings::MemorySecretStore};
+    use tether_core::{bot_tools::ToolTarget, SqliteStore};
+
+    #[tokio::test]
+    async fn disabled_and_stale_instances_cannot_register_or_clear_a_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("probe");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.toml"),
+            r#"
+protocol_version=3
+id="probe"
+name="probe"
+version="1"
+entry="python3 main.py"
+activation="on_demand"
+slots=[]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.py"),
+            "import sys\nfor line in sys.stdin:\n if 'host.shutdown' in line: break\n",
+        )
+        .unwrap();
+        let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let host = PluginHost::discover_in_with_settings(
+            runtime.clone(),
+            [temp.path()],
+            PluginSettingsStore::new(
+                temp.path().join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+        );
+        let plugin = host.plugin("probe").unwrap();
+        let lock = plugin.process.lock().await;
+        let pending = host.ensure_started("probe");
+        tokio::pin!(pending);
+        tokio::select! { biased;
+            _=&mut pending=>panic!("按需启动必须先取得生命周期锁"),
+            _=tokio::task::yield_now()=>{}
+        }
+        host.set_plugin_enabled("probe", false).unwrap();
+        drop(lock);
+        assert!(matches!(pending.await, Err(PluginHostError::Disabled(_))));
+        assert!(!host.snapshot("probe").unwrap().enabled);
+        let registrar = || {
+            let data = plugin.view.data.lock().unwrap();
+            RegisteredMcp::new(
+                data.active_instance.unwrap(),
+                plugin.view.clone(),
+                "probe".into(),
+                vec![],
+                runtime.bot_tools.clone(),
+                data.rpc.clone().unwrap(),
+            )
+        };
+        let tools = || {
+            serde_json::from_value(
+                json!([{"name":"echo","description":"echo","input_schema":{"type":"object"}}]),
+            )
+            .unwrap()
+        };
+        let resources =
+            || serde_json::from_value(json!([{"name":"status","uri":"test://status"}])).unwrap();
+        host.start_plugin("probe").await.unwrap();
+        let old = registrar();
+        old.replace_tools(tools()).unwrap();
+        old.replace_resources(resources()).unwrap();
+        let cached = runtime.bot_tools.get("probe.echo").unwrap();
+        host.set_plugin_enabled("probe", false).unwrap();
+        assert!(host.ensure_started("probe").await.is_err());
+        assert!(old.replace_tools(tools()).is_err());
+        assert!(old.replace_resources(resources()).is_err());
+        assert!((cached.call)("bot".into(), Default::default())
+            .await
+            .is_err());
+        host.start_plugin("probe").await.unwrap();
+        let current = registrar();
+        current.replace_tools(tools()).unwrap();
+        current.replace_resources(resources()).unwrap();
+        assert!(old.replace_tools(vec![]).is_err());
+        drop(old);
+        assert!(runtime.bot_tools.get("probe.echo").is_some());
+        assert!(runtime
+            .bot_tools
+            .get_resource_for(ToolTarget::Bots, "test://status")
+            .is_some());
+        host.stop_plugin("probe").await.unwrap();
+        assert!(runtime.bot_tools.list().is_empty());
+        assert!(runtime
+            .bot_tools
+            .list_resources_for(ToolTarget::Bots)
+            .is_empty());
     }
 }

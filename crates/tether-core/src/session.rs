@@ -13,6 +13,16 @@ pub enum SessionOrigin {
     },
 }
 
+/// 会话发现范围，归属与发起来源独立。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScope {
+    #[default]
+    All,
+    Main,
+    Plugin,
+}
+
 /// 统一会话状态（用于侧栏呼吸灯与远程 Bot 轮询/推送）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +44,8 @@ pub struct Session {
     pub workspace_id: String,
     pub runner_id: String,
     pub origin: SessionOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_plugin: Option<String>,
     /// 会话由 Bot 创建，或历史中已有 Bot 发送的指令。
     #[serde(default, alias = "has_brain_prompt")]
     pub has_bot_prompt: bool,
@@ -74,6 +86,7 @@ impl Session {
             runner_id: runner_id.into(),
             has_bot_prompt: matches!(origin, SessionOrigin::Bot { .. }),
             origin,
+            owner_plugin: None,
             status: SessionStatus::Idle,
             external_session_id: None,
             model,
@@ -117,6 +130,14 @@ pub struct SessionChangesPage {
     pub latest_cursor: u64,
     pub has_more: bool,
     pub changes: Vec<SessionChange>,
+}
+
+/// 插件清单和历史会话归属使用同一标识符规则。
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 pub fn is_local_prompt_sender(sender: &str) -> bool {

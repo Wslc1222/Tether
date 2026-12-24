@@ -117,6 +117,8 @@ pub struct PluginSessionSummary {
     pub workspace_id: String,
     pub runner_id: String,
     pub origin: SessionOrigin,
+    #[serde(default)]
+    pub owner_plugin: Option<String>,
     #[serde(default, alias = "has_brain_prompt")]
     pub has_bot_prompt: bool,
     pub status: SessionStatus,
@@ -143,6 +145,7 @@ impl PluginSessionSummary {
             workspace_id: session.workspace_id,
             runner_id: session.runner_id,
             origin: session.origin,
+            owner_plugin: session.owner_plugin,
             has_bot_prompt: session.has_bot_prompt,
             status: session.status,
             external_session_id: session.external_session_id,

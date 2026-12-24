@@ -81,10 +81,22 @@ impl WebViewEvents {
     }
 
     pub(super) fn changed(&self, s: &PluginSnapshot, change: &str) {
-        self.publish(
-            "plugins.changed",
-            || json!({"plugin_id":s.manifest.id,"change":change,"plugin":s.remote_summary()}),
-        );
+        if change == "removed" || (change == "enabled" && !s.enabled) {
+            for state in self.remote.lock().unwrap().states.values_mut() {
+                for slot in [
+                    PluginSlot::RightPanel,
+                    PluginSlot::CommandTab,
+                    PluginSlot::Popover,
+                    PluginSlot::Modal,
+                ] {
+                    state.update(&s.manifest, slot, false, &Value::Null);
+                }
+            }
+        }
+        let params =
+            || json!({"plugin_id":s.manifest.id,"change":change,"plugin":s.remote_summary()});
+        self.publish("plugins.changed", params);
+        self.notify(None, &["plugins"], "plugins.changed", params);
     }
 
     pub(super) fn notify_remote(
@@ -422,6 +434,7 @@ entry="private-command"
             events: broadcast::channel(1).0,
         });
         let plugin = Plugin::new(
+            None,
             "plugin.toml".into(),
             manifest,
             true,

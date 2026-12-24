@@ -908,19 +908,76 @@ fn empty_plugin_page_imports_a_zip_after_cancelling_the_picker(cx: &mut TestAppC
         .iter()
         .any(|label| label.contains("热重载") || label == "重新发现" || label == "权限"));
     click(&mut visual, "plugin-enabled:hello-status");
-    wait_for_label(&mut visual, "重启生效");
-    wait_for_label(&mut visual, "已更新启用状态，重启 Tether 后生效");
+    wait_for_label(&mut visual, "运行中");
+    wait_for_label(&mut visual, "插件已启用");
     handle
         .update(&mut visual, |view, _, _| {
             let snapshot = &view.plugins.cards["hello-status"].snapshot;
             assert!(snapshot.enabled);
-            assert_eq!(snapshot.state, PluginState::Stopped);
+            assert_eq!(snapshot.state, PluginState::Running);
         })
         .unwrap();
     assert!(directory
         .path()
         .join("plugins/hello-status/main.py")
         .is_file());
+}
+
+#[gpui_kit::test]
+fn removable_plugin_requires_confirmation_and_disappears_from_catalog(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("plugins");
+    let installed = root.join("hello-status");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(
+        installed.join("plugin.toml"),
+        include_str!("../../../../../plugins/hello-status/plugin.toml"),
+    )
+    .unwrap();
+    let settings = directory.path().join("settings.json");
+    fs::write(&settings, r#"{"hello-status":{"$disabled":true}}"#).unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    cx.executor().allow_parking();
+    let startup = PluginWorker::start(runtime, None, move |runtime, bridge| {
+        Ok(PluginHost::discover_with_trusted_root(
+            runtime,
+            [root.clone()],
+            PluginSettingsStore::new(settings.clone(), Arc::new(MemorySecretStore::default())),
+            bridge,
+            Some(root.clone()),
+        ))
+    });
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+        view.attach_plugins(startup, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "示例状态面板");
+    click(&mut visual, "plugin-uninstall:hello-status");
+    visual.simulate_prompt_answer("取消");
+    visual.run_until_parked();
+    assert!(directory.path().join("plugins/hello-status").exists());
+    click(&mut visual, "plugin-uninstall:hello-status");
+    visual.simulate_prompt_answer("卸载");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        visual.run_until_parked();
+        if handle
+            .read_with(&visual, |view, _| {
+                view.plugins.pending.is_none() && view.plugins.cards.is_empty()
+            })
+            .unwrap()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "卸载后未刷新目录");
+        thread::sleep(Duration::from_millis(5));
+    }
+    wait_for_plugin_text(&mut visual, "尚未发现插件");
+    assert!(!directory.path().join("plugins/hello-status").exists());
 }
 
 #[gpui_kit::test]
@@ -2911,6 +2968,7 @@ for line in sys.stdin:
                 title: title.into(),
                 workspace_id: "work".into(),
                 runner_id: "settings-runner".into(),
+                owner_plugin: None,
                 origin: SessionOrigin::Local,
                 title_customized: false,
                 has_bot_prompt: false,
@@ -5662,6 +5720,21 @@ web_url = "https://example.invalid/"
             assert!(!view.plugin_webview_occluded());
         })
         .unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_plugin_catalog(
+                PluginCatalog {
+                    scan: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert!(view.view == View::Command);
+            assert!(view.plugins.cards.is_empty());
+            assert!(view.plugin_webview_target().is_none());
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]
@@ -6114,6 +6187,7 @@ fn chat_message_shares_copy_disclosures_and_turn_projection_across_slots(cx: &mu
                 workspace_id: id.into(),
                 runner_id: "fixture".into(),
                 title: id.into(),
+                owner_plugin: None,
                 origin: SessionOrigin::Local,
                 title_customized: false,
                 has_bot_prompt: false,
@@ -8869,4 +8943,189 @@ for line in sys.stdin:
             view.state.active().unwrap().session.id == background
         });
     }
+}
+
+#[gpui_kit::test]
+fn declarative_bot_only_plugin_status_matrix(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/gemini-web/plugin.toml");
+    let raw = fs::read_to_string(&manifest_path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("gemini-web");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("plugin.toml"), &raw).unwrap();
+
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime,
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let base_snapshot = host.snapshot("gemini-web").unwrap();
+    assert_eq!(base_snapshot.state, PluginState::Stopped);
+
+    cx.update(gpui_kit::init);
+
+    for (startup_enabled, enabled, expected_status, expect_restart) in [
+        (true, true, "网页 Bot · 已启用", false),
+        (true, false, "网页 Bot · 已启用", true),
+        (false, true, "网页 Bot · 已停用", true),
+        (false, false, "网页 Bot · 已停用", false),
+    ] {
+        let mut initial = base_snapshot.clone();
+        initial.enabled = startup_enabled;
+        let mut current = base_snapshot.clone();
+        current.enabled = enabled;
+        let handle = cx.open_window(size(px(900.), px(650.)), |window, cx| {
+            let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+            view.sync_plugin_catalog(
+                PluginCatalog {
+                    scan: 1,
+                    plugins: BTreeMap::from([("gemini-web".into(), Arc::new(initial))]),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            if enabled != startup_enabled {
+                view.sync_plugin_catalog(
+                    PluginCatalog {
+                        scan: 1,
+                        plugins: BTreeMap::from([("gemini-web".into(), Arc::new(current))]),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+            }
+            view
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        draw(&mut visual);
+        let labels = visual.update(|window, _| {
+            texts(window)
+                .iter()
+                .filter(|t| t.visible())
+                .map(|t| t.text().to_string())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            labels.iter().any(|l| l == expected_status),
+            "startup_enabled={startup_enabled}, enabled={enabled}: expected {expected_status}, got {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().any(|l| l == "重启生效"),
+            expect_restart,
+            "startup_enabled={startup_enabled}, enabled={enabled}: labels={labels:?}"
+        );
+    }
+
+    // 确认 Crashed 状态优先级高于 declarative_bot_only
+    let mut crashed = base_snapshot.clone();
+    crashed.enabled = true;
+    crashed.state = PluginState::Crashed {
+        message: "boom".into(),
+    };
+    let handle = cx.open_window(size(px(900.), px(650.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+        view.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins: BTreeMap::from([("gemini-web".into(), Arc::new(crashed))]),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    wait_for_plugin_text(&mut visual, "已崩溃");
+}
+
+#[gpui_kit::test]
+fn gemini_web_plugin_bot_is_selectable_alongside_builtin_gemini(cx: &mut TestAppContext) {
+    use std::borrow::Cow;
+    use tether_bots::{
+        BotAdapter, BotConfigField, BotConfigFieldKind, BotConfigValue, BotDescriptor,
+        GeminiBotAdapter, MemorySecretStore as BotMemorySecretStore,
+    };
+
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/gemini-web/plugin.toml");
+    let raw = fs::read_to_string(&manifest_path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("gemini-web");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("plugin.toml"), &raw).unwrap();
+
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime.clone(),
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let spec = host.snapshot("gemini-web").unwrap().manifest.bots[0].clone();
+    assert_eq!(spec.id, "gemini-web");
+    assert_eq!(spec.web_url.as_deref(), Some("https://gemini.google.com/app"));
+    assert!(!spec.managed);
+
+    let gemini_web_desc = BotDescriptor {
+        id: Cow::Owned(spec.id),
+        display_name: Cow::Owned(spec.display_name),
+        web_url: spec.web_url.map(Cow::Owned),
+        fields: Cow::Owned(
+            spec.fields
+                .into_iter()
+                .map(|field| BotConfigField {
+                    id: Cow::Owned(field.id),
+                    label: Cow::Owned(field.label),
+                    kind: BotConfigFieldKind::WebUrl,
+                    secret: field.secret,
+                    required: field.required,
+                    default: field.default.map(BotConfigValue::Text),
+                })
+                .collect(),
+        ),
+        web_presentation: None,
+        web_notification: None,
+    };
+    let gemini = GeminiBotAdapter::new(runtime, Arc::new(BotMemorySecretStore::default()));
+    let refs = [gemini.descriptor(), &gemini_web_desc];
+
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(650.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::BotWeb, false);
+        view.bridge = crate::ui::bridge::BridgeState::with_test_bots(&refs);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let web_ids: Vec<_> = view
+                .bridge
+                .web_bots()
+                .map(|(bot, _)| bot.id.to_string())
+                .collect();
+            assert_eq!(web_ids, vec!["gemini", "gemini-web"]);
+            view.select_bot_web("gemini-web", window, cx);
+            assert_eq!(
+                view.selected_web_bot().map(|bot| bot.id.to_string()),
+                Some("gemini-web".to_string())
+            );
+            view.select_bot_web("gemini", window, cx);
+            assert_eq!(
+                view.selected_web_bot().map(|bot| bot.id.to_string()),
+                Some("gemini".to_string())
+            );
+        })
+        .unwrap();
 }

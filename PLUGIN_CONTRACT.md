@@ -24,7 +24,9 @@ main_layout = "scroll"
 
 启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。顶层 `entry` 按命令和参数拆分。纯声明网页 Bot 和纯前端 WebView 插件可省略顶层 `entry`。
 
-默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[bots]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求、接收 WebView 消息或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。停用插件时其活跃 WebView 停止接收事件。
+默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[bots]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求、接收 WebView 消息或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。桌面启用 `startup` 进程插件时立即启动，停用时立即撤销 MCP 工具、资源和执行器，停止子进程并关闭相关视图。仅静态 `[[bots]]` 描述符的注册与移除需要重启 Tether。每次启动分配新实例序号，宿主拒绝过期注册，旧进程退出不会清除新实例的目录。按需启动不会改变停用偏好。
+
+启停、安装和卸载属于宿主专属管理权限，涉及本地代码执行和目录删除，不向插件、WebView 或远程 RPC 开放。默认仅允许卸载从可信用户安装目录 `~/.config/tether/plugins` 直接发现且经复核的插件。仓库、应用内置和自定义发现目录（含 `TETHER_PLUGINS_DIR`）不自动取得删除授权。卸载保留独立数据目录、会话及其归属。
 
 `install_plugin` 从 ZIP 根目录或一个一级目录读取清单，先在首个扫描根目录暂存并校验，再按插件 ID 安装。宿主拒绝越界路径、符号链接和已有 ID，新安装的插件默认为停用。迁移 v2 插件时移除 `permissions`，将版本改为 3，并改写消息收发。更新插件文件后重启 Tether 以加载新版本。
 
@@ -121,7 +123,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 事件及其 params 如下。
 
-- `plugins.changed` 携带 `{plugin_id,change,plugin}`。change 为 enabled、state、badge、status_items、session_tags 或 view_context，plugin 为上述摘要。每个主视图各自上报的 `view_context` 为完整 `FocusContext` 或 null，与当前桌面视图无关。上报值变化、会话或工作区失效时更新摘要，停用及进程停止时随 enabled 或 state 事件清空。
+- `plugins.changed` 携带 `{plugin_id,change,plugin}`。change 为 enabled、state、badge、status_items、session_tags、view_context 或 removed，plugin 为上述摘要。`removed` 携带移除前的最后摘要，订阅方按 `plugin_id` 移除本地缓存和视图。每个主视图各自上报的 `view_context` 为完整 `FocusContext` 或 null，与当前桌面视图无关。上报值变化、会话或工作区失效时更新摘要，停用及进程停止时随 enabled 或 state 事件清空。
 - `plugins.view_updated` 携带 `{plugin_id,slot,root}`。成功的补丁只投递 `plugins.view_patched`，载荷为 `{plugin_id,slot,key,node}`。缺失基线时可用 get_views 重新取得快照。
 - `plugins.surface_event` 携带 `{plugin_id,surface_id,kind,params}`。kind 为 modal、right_panel、popover、command_tab、dialog、navigate 或 toast。明确的远端动作只投递给发起视口，`app.toast` 也遵循该规则。没有明确远端来源的 toast 使用 surface_id 为 null 的广播。远程来源或来源未知且仅远端挂载时不在桌面打开浮层。有远程目标时桌面返回 unavailable 按成功处理。
 - `plugins.webview_event` 携带 `{plugin_id,surface_id,event,params}`，仅定向发给对应桥接方。桌面与远端 WebView 订阅互相独立，子进程 webview.post_message 在任一端投递成功时返回 `{delivered:true}`。
@@ -146,6 +148,12 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 `core.move_workspace({workspace_id,group_id?,before_workspace_id?})` 将工作区放到同组目标之前，省略目标或传 null 时追加到组尾。省略 `group_id` 或传 null 表示顶层。`core.reorder_workspaces({group_id?,workspace_ids})` 和 `core.reorder_workspace_groups({group_ids})` 接受对应范围内全部 ID 的有序排列。重命名、删除、移动和排序成功时返回 `{ok:true}`。`core.workspace_changed` 同时携带 `workspaces` 和 `workspace_groups`。
 
 `core.list_runner_commands({runner_id,workspace_id,session_id?})` 查询指定工作区和可选现有会话的斜杠命令目录。每项包含 `name`（省略开头的 `/`）、`description`、`source` 及 `kind`（`command` 或 `skill`，默认 `command`）。
+
+`core.create_session` 接受 `managed: bool`，默认 false。传 true 时宿主取调用方插件 ID 固定为 `owner_plugin`，插件不能指定其他归属或事后认领。`origin` 保持原有语义。`host.init`、`core.session_updated` 与会话查询中的 `owner_plugin` 为字符串，缺省或 null 表示主会话。
+
+`core.list_sessions` 与 `core.list_session_changes` 支持 `workspace_id`、`scope`（`all` 全部、`main` 主会话、`plugin` 插件会话）及 `owner_plugin`。插件 RPC 默认 `all`。单传 `owner_plugin` 隐式筛选该插件，和 `main` 同传返回 `invalid_params`。变更按范围筛选后分页，删除墓碑沿用删除前的归属。Bot MCP 的 `list_sessions` 和 `list_session_changes` 默认 `main`，会话元数据始终带 `owner_plugin` 和 `unread`。已知 `session_id` 时仍可调用 `get_session_history`、`send_message` 和 `cancel_request`。
+
+首次升级在 SQLite 事务内按事件顺序取首个符合 `plugin:<id>` 或 `plugin:<id>:…` 的 Prompt 发送者，回填历史会话与变更行。迁移后不再从 sender 推断归属。迁移前已删除且无事件的墓碑无法推断归属。升级后请清空旧列表缓存，从游标 0 重同步，按 `workspace_id + scope + owner_plugin` 独立保存游标。
 
 `list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`、`service_tier`。更新时将 `title`、`model`、`thinking_level`、`service_tier`、`unread` 中需要修改的字段与 `session_id` 平铺。省略模型或档位字段时沿用现值，传 null 或空白字符串时清除。运行中的会话禁止更新模型和档位。会话摘要和 `core.session_updated` 携带可空的 `service_tier`。会话来源 `origin` 为 `{"type":"local"}` 或 `{"type":"bot","bot_id":"dot"}`。由 Bot 创建或已收到 Bot 指令的会话，其 `has_bot_prompt` 为 true。
 
@@ -261,7 +269,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 ```
 
 - 请求按接收顺序全量替换本插件路由，返回 `{"ok":true}`。传入 `{"items":[]}` 清空。session_id、action_id 必填，subtitle 可省略，三者均为去除首尾空白后非空的字符串。payload 可为任意 JSON。参数或条目含未知字段、字段无效或同批 session_id 重复时返回 `invalid_params`，保留原表。
-- 路由只在进程内存中有效，停止、崩溃或重启时清空，启动后需重新上报。仅保存停用偏好即暂停匹配，同一进程重新启用恢复匹配。远程摘要 entries 仅公开能力声明，更新路由不会触发 `plugins.changed`，也不会广播明细。
+- 路由只在进程内存中有效，停止、崩溃或重启时清空，启动后需重新上报。桌面停用时立即停止匹配，重启进程后需要重新上报。远程摘要 entries 仅公开能力声明，更新路由不会触发 `plugins.changed`，也不会广播明细。
 - 会话完成、失败、等待回答、等待确认仍遵循原有提醒开关与可见性规则。发送时按插件 ID 字典序选择第一个已启用、运行中且声明能力并匹配该会话的插件。提供 subtitle 时替换副标题，其余文案不变。未命中时点击打开原会话。
 - 点击使用发送时保存的插件、动作和 payload，冷启动等待首次目录同步。目标仍启用、运行且声明能力时按上述 notification 来源派发，无需等待路由重新上报。插件缺失、停用、退出、撤销声明、后台不可用或派发失败时打开原会话，原会话已删除时显示提示。派发成功仅表示动作已入队。
 
@@ -275,7 +283,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 ## MCP 工具与资源
 
-`mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出时宿主撤销注册。
+`mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出或停用时宿主撤销注册并通知客户端刷新工具与资源列表。`mcp.call_tool` 和 `mcp.read_resource` 的 `caller_target` 由宿主按实际 MCP 端点绑定，值为 `bots` 或 `runners`，不能从 `caller` 名称或工具参数推断。
 
 `mcp.register_tools` 中的每项工具声明（`ToolSpec`）包含 `name`、`description`、对象类型的 `input_schema`，可选 `targets`、`timeout_ms`（1000 至 600000，默认 30000）和行为提示对象 `annotations`。外部名称为 `<插件 ID>.<name>`。
 
@@ -288,9 +296,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `idempotent_hint` | `idempotentHint` | 以相同参数重复执行写操作不会产生额外影响 |
 | `open_world_hint` | `openWorldHint` | 工具可能与外部系统交互 |
 
-宿主校验参数后发送 `mcp.call_tool`，携带 `call_id`、`caller`、局部 `tool_name`、`arguments`。插件返回 `content` 和可选 `structured_content`。调用被放弃时宿主通过 `mcp.cancel_tool({call_id})` 通知插件，可用 `mcp.tool_progress` 回报进度。
+宿主校验参数后发送 `mcp.call_tool`，携带 `call_id`、`caller`、`caller_target`、局部 `tool_name`、`arguments`。插件返回 `content` 和可选 `structured_content`。调用被放弃时宿主通过 `mcp.cancel_tool({call_id})` 通知插件，可用 `mcp.tool_progress` 回报进度。
 
-资源按 URI 定位，声明包含 `uri`、`name` 和可选的说明、MIME 类型、目标。宿主请求 `mcp.read_resource({caller,uri})`，响应包含 `contents` 数组，内容项提供 `uri` 及可选 `mime_type`、`text` 或 `blob`。资源读取超时为 15 秒。
+资源按 URI 定位，声明包含 `uri`、`name` 和可选的说明、MIME 类型、目标。宿主请求 `mcp.read_resource({caller,caller_target,uri})`，响应包含 `contents` 数组，内容项提供 `uri` 及可选 `mime_type`、`text` 或 `blob`。资源读取超时为 15 秒。
 
 ## GPUI 视图与微型入口
 

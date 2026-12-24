@@ -28,6 +28,7 @@ impl PluginOperation {
             Self::SetEnabled(_, true) => "启用",
             Self::SetEnabled(_, false) => "停用",
             Self::Install(_) => "导入插件",
+            Self::Uninstall(_) => "卸载",
         }
     }
 }
@@ -225,6 +226,13 @@ impl TetherWindow {
                     ("主视图网页 · 已停用", theme.muted_foreground, None)
                 }
             }
+            _ if card.declarative_bot_only() => {
+                if card.startup_enabled {
+                    ("网页 Bot · 已启用", theme.success, None)
+                } else {
+                    ("网页 Bot · 已停用", theme.muted_foreground, None)
+                }
+            }
             PluginState::Running => ("运行中", theme.success, None),
             PluginState::Stopped => ("已停止", theme.muted_foreground, None),
         };
@@ -309,8 +317,37 @@ impl TetherWindow {
                                         view.manage_plugin(operation.clone(), cx)
                                     })),
                             )
+                            .when(snapshot.removable, |row| {
+                                let id = id.clone();
+                                let title = format!("卸载「{}」？", manifest.name);
+                                row.child(
+                                    Button::new("plugin-uninstall")
+                                        .debug_selector(|| format!("plugin-uninstall:{}", manifest.id))
+                                        .ghost()
+                                        .small()
+                                        .label("卸载")
+                                        .disabled(pending.is_some())
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            let decision = window.prompt(
+                                                PromptLevel::Warning,
+                                                &title,
+                                                Some("将停止插件并删除安装目录和设置，保留独立数据目录。"),
+                                                &[PromptButton::cancel("取消"), PromptButton::new("卸载")],
+                                                cx,
+                                            );
+                                            let id = id.clone();
+                                            cx.spawn(async move |view, cx| {
+                                                if decision.await == Ok(1) {
+                                                    let _ = view.update(cx, |view, cx| {
+                                                        view.manage_plugin(PluginOperation::Uninstall(id), cx)
+                                                    });
+                                                }
+                                            }).detach();
+                                        })),
+                                )
+                            })
                             .when(
-                                (!card.frontend_only() || !manifest.bots.is_empty())
+                                !manifest.bots.is_empty()
                                     && snapshot.enabled != card.startup_enabled,
                                 |row| {
                                     row.child(
@@ -491,6 +528,14 @@ impl TetherWindow {
             self.toast(ToastKind::Warning, "插件后台不可用", cx);
             return;
         };
+        let has_bots = match &operation {
+            PluginOperation::SetEnabled(id, _) | PluginOperation::Uninstall(id) => self
+                .plugins
+                .cards
+                .get(id)
+                .is_some_and(|c| !c.snapshot.manifest.bots.is_empty()),
+            PluginOperation::Install(_) => false,
+        };
         self.plugins.pending = Some(operation.clone());
         cx.spawn(async move |view, cx| {
             let result = result.await;
@@ -499,8 +544,16 @@ impl TetherWindow {
                 match result {
                     Ok(Ok(())) => {
                         let label = match operation {
-                            PluginOperation::SetEnabled(..) => "已更新启用状态，重启 Tether 后生效",
-                            PluginOperation::Install(_) => "插件已安装，可启用后重启 Tether",
+                            PluginOperation::SetEnabled(..) if has_bots => {
+                                "已更新启用状态，Bot 变更将在重启 Tether 后生效"
+                            }
+                            PluginOperation::SetEnabled(_, true) => "插件已启用",
+                            PluginOperation::SetEnabled(_, false) => "插件已停用",
+                            PluginOperation::Install(_) => "插件已安装，可在此启用",
+                            PluginOperation::Uninstall(_) if has_bots => {
+                                "插件已卸载，Bot 变更将在重启 Tether 后生效"
+                            }
+                            PluginOperation::Uninstall(_) => "插件已卸载",
                         };
                         view.toast(ToastKind::Success, label, cx);
                     }

@@ -64,6 +64,7 @@ for line in sys.stdin:
         send(id='tools', method='mcp.register_tools', params=dict(tools=tools))
         send(id='resources', method='mcp.register_resources', params=dict(resources=resources))
     elif msg.get('method') == 'mcp.call_tool':
+        assert params['caller_target']==('runners' if params['tool_name']=='local' else 'bots')
         mode = params['arguments']['mode']
         if mode in ['timeout','restart']:
             Path(mode).touch()
@@ -75,6 +76,7 @@ for line in sys.stdin:
              structured_content=dict(caller=params['caller'], name=params['tool_name'])))
     elif msg.get('method') == 'mcp.read_resource':
         uri = params['uri']
+        assert uri=='probe://'+params['caller_target']
         send(id=msg['id'], ok=True, result=dict(contents=[
             dict(uri=uri, mime_type='text/plain', text=params['caller']),
             dict(uri=uri, mime_type='application/octet-stream', blob='YQ==')]))
@@ -83,13 +85,15 @@ for line in sys.stdin:
     elif msg.get('event') == 'host.shutdown':
         break
 "#).unwrap();
-    let host = PluginHost::discover_in_with_settings(
+    let host = PluginHost::discover_with_trusted_root(
         runtime.clone(),
         [root.path()],
         PluginSettingsStore::new(
             root.path().join("settings.json"),
             Arc::new(PluginSecrets::default()),
         ),
+        Arc::new(tether_plugins::NoopHostBridge),
+        Some(root.path().into()),
     );
     (root, host)
 }
@@ -211,7 +215,59 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
         call("after-restart").await["content"][0]["text"],
         "after-restart"
     );
-    host.stop_plugin("probe").await.unwrap();
+    for uninstall in [false, true] {
+        tokio::time::timeout(WAIT, async {
+            while runtime
+                .bot_tools
+                .get_resource_for(ToolTarget::Bots, "probe://bots")
+                .is_none()
+                || runtime.bot_tools.get("probe.echo").is_none()
+            {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let mut stream = client.request(Method::GET).send().await.unwrap();
+        if uninstall {
+            host.uninstall_plugin("probe").await.unwrap();
+        } else {
+            host.set_plugin_enabled("probe", false).unwrap();
+        }
+        assert!(runtime
+            .bot_tools
+            .get_resource_for(ToolTarget::Bots, "probe://bots")
+            .is_none());
+        assert!(runtime.bot_tools.get("probe.echo").is_none());
+        tokio::time::timeout(WAIT, async {
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.chunk().await.unwrap() {
+                body.extend_from_slice(&chunk);
+                let text = String::from_utf8_lossy(&body);
+                if text.contains("notifications/tools/list_changed")
+                    && text.contains("notifications/resources/list_changed")
+                {
+                    return;
+                }
+            }
+            panic!("未收到工具与资源目录变更通知");
+        })
+        .await
+        .unwrap();
+        let denied = client
+            .rpc_envelope(
+                "tools/call",
+                json!({"name":"probe.echo","arguments":{"mode":"old"}}),
+            )
+            .await;
+        assert!(
+            denied["error"].is_object() || denied["result"]["isError"] == true,
+            "{denied}"
+        );
+        if !uninstall {
+            host.start_plugin("probe").await.unwrap();
+        }
+    }
     let list = client.rpc("tools/list", json!({})).await;
     assert!(!list["tools"]
         .as_array()
@@ -387,6 +443,7 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
         workspace_id: workspace_id.into(),
         runner_id: "synthetic".into(),
         has_bot_prompt: false,
+        owner_plugin: None,
         origin: SessionOrigin::Local,
         status: SessionStatus::Idle,
         external_session_id: None,
@@ -459,14 +516,45 @@ async fn idle_server_can_shut_down_with_runtime_alive() {
     assert!(runtime.list_sessions().unwrap().is_empty());
 }
 
-#[test]
-fn session_list_filters_only_for_nonempty_workspace_ids() {
-    let sessions = vec![
-        test_session("newest", "primary"),
-        test_session("other", "secondary"),
-        test_session("older", "primary"),
-    ];
+#[tokio::test]
+async fn session_list_filters_only_for_nonempty_workspace_ids() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for ws in ["primary", "secondary"] {
+        store
+            .create_workspace(&tether_core::Workspace {
+                id: ws.into(),
+                name: ws.into(),
+                path: format!("/{ws}").into(),
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+                group_id: None,
+                sort_order: 0,
+            })
+            .unwrap();
+    }
+    for (i, (id, ws, owner)) in [
+        ("older", "primary", None),
+        ("other", "secondary", None),
+        ("newest", "primary", None),
+        ("managed", "primary", Some("example")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = test_session(id, ws);
+        session.updated_at_ms = i as i64;
+        session.owner_plugin = owner.map(str::to_owned);
+        store.create_session(&session).unwrap();
+    }
+    let handler = TetherMcp::new(Arc::new(TetherRuntime::new(store).unwrap()), "bot");
     for (args, expected) in [
+        (
+            json!({"scope":"all"}),
+            vec!["managed", "newest", "other", "older"],
+        ),
+        (json!({"scope":"plugin"}), vec!["managed"]),
+        (json!({"owner_plugin":"example"}), vec!["managed"]),
+        (json!({"owner_plugin":"unknown"}), vec![]),
         (json!({}), vec!["newest", "other", "older"]),
         (
             json!({ "workspace_id": " \t" }),
@@ -480,7 +568,12 @@ fn session_list_filters_only_for_nonempty_workspace_ids() {
         (json!({ "workspace_id": "unknown" }), vec![]),
     ] {
         let args: ListSessions = serde_json::from_value(args).unwrap();
-        let result = session_list(sessions.clone(), args.workspace_id.as_deref());
+        let result = handler
+            .list_sessions(Parameters(args))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
         let ids: Vec<_> = result["sessions"]
             .as_array()
             .unwrap()
@@ -489,6 +582,45 @@ fn session_list_filters_only_for_nonempty_workspace_ids() {
             .collect();
         assert_eq!(ids, expected);
     }
+    for (args, n) in [
+        (json!({}), 3),
+        (json!({"scope":"all"}), 4),
+        (json!({"owner_plugin":"example"}), 1),
+        (json!({"scope":"plugin"}), 1),
+    ] {
+        let page = handler
+            .list_session_changes(Parameters(serde_json::from_value(args).unwrap()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(page["changes"].as_array().unwrap().len(), n);
+        if n == 1 {
+            assert_eq!(page["changes"][0]["session"]["owner_plugin"], "example");
+            assert!(page["changes"][0]["session"]["unread"].is_boolean());
+        }
+    }
+    let conflict = json!({"scope":"main","owner_plugin":"example"});
+    assert_eq!(
+        handler
+            .list_sessions(Parameters(
+                serde_json::from_value(conflict.clone()).unwrap()
+            ))
+            .await
+            .unwrap_err()
+            .code
+            .0,
+        -32602
+    );
+    assert_eq!(
+        handler
+            .list_session_changes(Parameters(serde_json::from_value(conflict).unwrap()))
+            .await
+            .unwrap_err()
+            .code
+            .0,
+        -32602
+    );
 }
 
 #[test]
@@ -1141,6 +1273,8 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
 
     let first_page = handler
         .list_session_changes(Parameters(ListSessionChanges {
+            scope: None,
+            owner_plugin: None,
             cursor: None,
             limit: Some(1),
             workspace_id: None,
@@ -1158,6 +1292,8 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
     let cursor1 = first_page["next_cursor"].as_u64().unwrap();
     let second_page = handler
         .list_session_changes(Parameters(ListSessionChanges {
+            scope: None,
+            owner_plugin: None,
             cursor: Some(cursor1),
             limit: Some(10),
             workspace_id: None,
@@ -1184,6 +1320,8 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
 
     let ws_a_delta = handler
         .list_session_changes(Parameters(ListSessionChanges {
+            scope: None,
+            owner_plugin: None,
             cursor: Some(cursor2),
             limit: Some(10),
             workspace_id: Some(ws_a.id.clone()),
@@ -1201,6 +1339,8 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
 
     let all_delta = handler
         .list_session_changes(Parameters(ListSessionChanges {
+            scope: None,
+            owner_plugin: None,
             cursor: Some(cursor2),
             limit: Some(10),
             workspace_id: None,
@@ -1216,6 +1356,8 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
 
     let caught_up = handler
         .list_session_changes(Parameters(ListSessionChanges {
+            scope: None,
+            owner_plugin: None,
             cursor: all_delta["next_cursor"].as_u64(),
             limit: Some(10),
             workspace_id: None,
@@ -1447,6 +1589,7 @@ async fn streamable_http_runs_a_bot_session_and_local_user_resumes_it() {
             "workspace_id": workspace.id,
             "runner_id": "preferred",
             "origin": expected_origin,
+            "owner_plugin":null,"unread":false,
             "status": "completed",
             "updated_at_ms": session.updated_at_ms,
         })
@@ -1695,4 +1838,218 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
         .await
         .expect_err("断开后监听端口不应接受新连接");
     assert!(error.is_connect(), "新客户端应在建立连接时失败：{error:?}");
+}
+
+#[tokio::test]
+async fn group_controls_reject_runner_calls_and_keep_secret_answers_out_of_mcp_audit() {
+    use tether_core::{RunnerControl, RunnerQuestionRequest, UserQuestion, UserQuestionResponse};
+    use tether_plugins::{
+        settings::{MemorySecretStore as PluginSecrets, PluginSettingsStore},
+        PluginHost,
+    };
+
+    const SECRET: &str = "synthetic-secret-62851";
+    struct QuestionRunner;
+    impl AgentRunner for QuestionRunner {
+        fn id(&self) -> &str {
+            "question-runner"
+        }
+        fn detect(&self) -> RunnerInfo {
+            RunnerInfo {
+                id: self.id().into(),
+                display_name: "问答执行器".into(),
+                available: true,
+                ..Default::default()
+            }
+        }
+        fn run(
+            &self,
+            _: RunnerRequest,
+            _: &tether_core::CancellationToken,
+            _: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+        ) -> Result<RunnerOutcome, RunnerError> {
+            unreachable!("交互请求应通过 run_with_control 交付")
+        }
+        fn run_with_control(
+            &self,
+            _: RunnerRequest,
+            control: &RunnerControl,
+            emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+        ) -> Result<RunnerOutcome, RunnerError> {
+            let answer = control.register_question("login");
+            emit(RunnerEvent::QuestionRequested(RunnerQuestionRequest {
+                question_id: "login".into(),
+                message: None,
+                questions: vec![UserQuestion {
+                    id: "password".into(),
+                    header: None,
+                    prompt: "测试口令".into(),
+                    options: vec![],
+                    multi_select: false,
+                    allow_custom: true,
+                    secret: true,
+                }],
+            }))?;
+            let reply = answer
+                .recv_timeout(WAIT)
+                .map_err(|e| RunnerError::Runtime(e.to_string()))?;
+            if !matches!(reply,UserQuestionResponse::Submitted(items) if items.len()==1 && items[0].custom_text.as_deref()==Some(SECRET))
+            {
+                return Err(RunnerError::Runtime("未收到预期口令".into()));
+            }
+            Ok(RunnerOutcome::Completed {
+                summary: "已确认".into(),
+                changed_files: vec![],
+            })
+        }
+        fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime.register_available_runner(Arc::new(QuestionRunner), QuestionRunner.detect());
+    let workspace = runtime
+        .add_workspace(temp.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let host = Arc::new(PluginHost::discover_in_with_settings(
+        runtime.clone(),
+        [concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")],
+        PluginSettingsStore::new(
+            temp.path().join("settings.json"),
+            Arc::new(PluginSecrets::default()),
+        ),
+    ));
+    let events = runtime.subscribe();
+    let weak = Arc::downgrade(&host);
+    thread::spawn(move || {
+        while let (Ok(event), Some(host)) = (events.recv(), weak.upgrade()) {
+            host.push_runtime_event(event);
+        }
+    });
+    let mut changes = runtime.bot_tools.subscribe();
+    host.start_plugin("agent-group").await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while runtime.bot_tools.get("agent-group.create_group").is_none() {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // 同名调用方连接不同端点。已知私有工具全名也不能从执行器调用。
+    let runner = McpServer::start(
+        runtime.clone(),
+        McpServerOptions::for_target("dot", 0, ToolTarget::Runners),
+    )
+    .await
+    .unwrap();
+    let mut client = TestClient::new(runner.endpoint(), None);
+    client.initialize().await;
+    for name in [
+        "list_pending_controls",
+        "respond_approval",
+        "answer_question",
+        "create_group",
+        "update_group",
+        "add_member",
+        "remove_member",
+        "rename_topic",
+        "mark_topic_read",
+    ] {
+        let name = format!("agent-group.{name}");
+        let denied = client
+            .rpc_envelope("tools/call", json!({"name":name,"arguments":{}}))
+            .await;
+        assert_eq!(denied["error"]["message"], format!("未找到工具: {name}"));
+    }
+    runner.shutdown().await.unwrap();
+
+    let server = McpServer::start(runtime.clone(), McpServerOptions::new("dot", 0))
+        .await
+        .unwrap();
+    let mut client = TestClient::new(server.endpoint(), None);
+    client.initialize().await;
+    let group = client
+        .call(
+            "agent-group.create_group",
+            json!({
+                "name":"审计验证","workspace_id":workspace.id,
+                "members":[{"display_name":"执行者","runner_id":"question-runner"}]
+            }),
+        )
+        .await;
+    let gid = &group["group"]["id"];
+    client
+        .call(
+            "agent-group.post_group_message",
+            json!({"group_id":gid,"content":"@执行者 请确认口令"}),
+        )
+        .await;
+    let card = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = client
+                .call("agent-group.list_pending_controls", json!({"group_id":gid}))
+                .await;
+            if let Some(card) = result["controls"].as_array().unwrap().first() {
+                break card.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(card["questions"][0]["secret"], true);
+    let sid = card["session_id"].as_str().unwrap();
+    assert_eq!(
+        client.call("list_sessions", json!({})).await["sessions"],
+        json!([])
+    );
+    let managed = client
+        .call("list_sessions", json!({"owner_plugin":"agent-group"}))
+        .await;
+    assert_eq!(managed["sessions"][0]["id"], sid);
+    assert_eq!(managed["sessions"][0]["owner_plugin"], "agent-group");
+    assert_eq!(
+        client.call("list_session_changes", json!({})).await["changes"],
+        json!([])
+    );
+    let changes = client
+        .call("list_session_changes", json!({"scope":"plugin"}))
+        .await;
+    assert_eq!(changes["changes"][0]["session_id"], sid);
+    let mut audit = runtime.bot_tools.subscribe_audit();
+    // 重放已失效的问答，成功和失败路径都不能回显原始参数。
+    for success in [true, false] {
+        let reply = client
+            .rpc(
+                "tools/call",
+                json!({"name":"agent-group.answer_question","arguments":{
+                    "group_id":gid,"session_id":sid,"question_id":card["question_id"],
+                    "answers":[{"id":"password","custom_text":SECRET}]
+                }}),
+            )
+            .await;
+        assert!(!reply.to_string().contains(SECRET));
+        assert_eq!(reply["isError"] != true, success);
+        let event = audit.try_recv().unwrap();
+        assert_eq!(event.tool_name, "agent-group.answer_question");
+        assert_eq!(event.ok, success);
+        assert!(!event.summary.contains(SECRET));
+    }
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let status = runtime.get_session(sid).unwrap().unwrap().status;
+            if status != SessionStatus::Running {
+                assert_eq!(status, SessionStatus::Completed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.shutdown().await.unwrap();
+    assert!(host.stop_all().await.is_empty());
 }

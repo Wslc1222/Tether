@@ -10,6 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use tether_core::bot_tools::ToolTarget;
+pub(crate) use tether_core::session::is_valid_plugin_id as valid_id;
 use tether_core::{RunnerSlashCommand, ServiceTierOption};
 use thiserror::Error;
 
@@ -519,13 +520,6 @@ pub(crate) enum ManifestError {
     Toml(String),
     #[error("{0}")]
     Invalid(&'static str),
-}
-
-pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 pub(crate) fn read_manifest(

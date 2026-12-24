@@ -533,11 +533,18 @@ impl TetherMcp {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ListSessions {
+    /// 默认 main，指定 owner_plugin 时默认 plugin
+    #[schemars(with = "Option<DiscoveryScope>")]
+    scope: Option<tether_core::SessionScope>,
+    owner_plugin: Option<String>,
     workspace_id: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ListSessionChanges {
+    #[schemars(with = "Option<DiscoveryScope>")]
+    scope: Option<tether_core::SessionScope>,
+    owner_plugin: Option<String>,
     /// 上次同步返回的游标序号；首次同步可省略或传 0
     #[serde(default)]
     cursor: Option<u64>,
@@ -677,6 +684,26 @@ impl Turn {
     }
 }
 
+#[derive(schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum DiscoveryScope {
+    Main,
+    Plugin,
+    All,
+}
+
+fn discovery_scope(
+    scope: Option<tether_core::SessionScope>,
+    owner: Option<&str>,
+) -> tether_core::SessionScope {
+    scope.unwrap_or(if owner.is_some() {
+        tether_core::SessionScope::Plugin
+    } else {
+        tether_core::SessionScope::Main
+    })
+}
+
 fn session_metadata(session: &Session) -> Value {
     json!({
         "id": session.id,
@@ -684,19 +711,11 @@ fn session_metadata(session: &Session) -> Value {
         "workspace_id": session.workspace_id,
         "runner_id": session.runner_id,
         "origin": session.origin,
+        "owner_plugin": session.owner_plugin,
+        "unread": session.unread,
         "status": session.status,
         "updated_at_ms": session.updated_at_ms,
     })
-}
-
-fn session_list(sessions: Vec<Session>, workspace_id: Option<&str>) -> Value {
-    let workspace_id = workspace_id.filter(|id| !id.trim().is_empty());
-    let sessions: Vec<_> = sessions
-        .iter()
-        .filter(|session| workspace_id.is_none_or(|id| session.workspace_id == id))
-        .map(session_metadata)
-        .collect();
-    json!({ "sessions": sessions })
 }
 
 fn session_changes_page(page: SessionChangesPage) -> Value {
@@ -801,7 +820,7 @@ impl TetherMcp {
     }
 
     #[tool(
-        description = "列出 Tether 会话及其来源、状态和更新时间，可按 workspace_id 过滤",
+        description = "列出 Tether 会话，默认仅主会话。可传 workspace_id、scope(main/plugin/all)、owner_plugin。已知 session_id 仍可 get_session_history、send_message、cancel_request",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -811,17 +830,26 @@ impl TetherMcp {
     )]
     async fn list_sessions(&self, Parameters(args): Parameters<ListSessions>) -> ToolResult {
         self.with_runtime(move |state| {
-            let sessions = state.runtime.list_sessions().map_err(runtime_error)?;
-            Ok(CallToolResult::structured(session_list(
-                sessions,
-                args.workspace_id.as_deref(),
-            )))
+            let owner = args.owner_plugin.as_deref();
+            let sessions = state
+                .runtime
+                .list_sessions_scoped(
+                    args.workspace_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty()),
+                    discovery_scope(args.scope, owner),
+                    owner,
+                )
+                .map_err(runtime_error)?;
+            Ok(CallToolResult::structured(
+                json!({"sessions":sessions.iter().map(session_metadata).collect::<Vec<_>>()}),
+            ))
         })
         .await
     }
 
     #[tool(
-        description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，支持按 workspace_id 过滤",
+        description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，默认仅主会话。按 workspace_id + scope(main/plugin/all) + owner_plugin 独立保存游标",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -836,10 +864,12 @@ impl TetherMcp {
         self.with_runtime(move |state| {
             let page = state
                 .runtime
-                .list_session_changes(
+                .list_session_changes_scoped(
                     args.cursor.unwrap_or(0),
                     args.limit.unwrap_or(50),
                     args.workspace_id.as_deref(),
+                    discovery_scope(args.scope, args.owner_plugin.as_deref()),
+                    args.owner_plugin.as_deref(),
                 )
                 .map_err(runtime_error)?;
             Ok(CallToolResult::structured(session_changes_page(page)))
@@ -934,6 +964,7 @@ impl TetherMcp {
                     model.or_else(|| runner.default_model.clone()),
                     thinking_level,
                     service_tier,
+                    None,
                     None,
                 )
                 .map_err(runtime_error)?;
@@ -1561,6 +1592,9 @@ fn accepted(session_id: String, request_id: String) -> CallToolResult {
 fn runtime_error(error: RuntimeError) -> ErrorData {
     let message = error.to_string();
     match error {
+        RuntimeError::Storage(tether_core::StoreError::InvalidSessionScope) => {
+            ErrorData::invalid_params(message, None)
+        }
         RuntimeError::Storage(_) | RuntimeError::Worker(_) => {
             ErrorData::internal_error(message, None)
         }

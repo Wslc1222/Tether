@@ -2155,6 +2155,7 @@ fn session_permission_overrides_the_global_mode_until_cleared() {
             None,
             None,
             Some(PermissionMode::FullAccess),
+            None,
         )
         .unwrap();
     for (update, expected) in [

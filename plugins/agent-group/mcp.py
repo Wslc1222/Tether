@@ -15,7 +15,7 @@ MIME_TYPE = "application/json"
 GROUP_ID = {"type": "string", "minLength": 1, "description": "群聊 ID"}
 TOPIC_ID = {"type": "string", "minLength": 1, "description": "话题 ID"}
 TOPIC_TITLE = {"type": "string", "minLength": 1, "maxLength": 80, "description": "话题标题"}
-TOPIC_WRITES = {"post_group_message", "stop_member", "stop_group_relay"}
+TOPIC_WRITES = {"post_group_message", "stop_member", "stop_group_relay", "mark_topic_read", "answer_question", "respond_approval"}
 HISTORY_TOOLS = {"read_group_messages", "search_group_messages"}
 TOPIC_TOOLS = TOPIC_WRITES | HISTORY_TOOLS | {"get_group"}
 ALL_TOPICS = {
@@ -25,9 +25,40 @@ ALL_TOPICS = {
 STATUS_FIELDS = ("status", "status_hint", "running_seconds", "idle_seconds", "queued_count")
 
 
+BOT_ONLY = {
+    "list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
+    "add_member", "remove_member", "rename_topic", "mark_topic_read",
+}
+READ_ONLY = HISTORY_TOOLS | {"list_groups", "list_topics", "list_runners", "get_group", "list_pending_controls"}
+OPEN_WORLD = {"post_group_message", "respond_approval"}
+DESTRUCTIVE = OPEN_WORLD | {
+    "update_member", "update_group", "remove_member", "archive_topic", "stop_member", "stop_group_relay",
+}
+ID = {"type": "string", "minLength": 1}
+MEMBER_FIELDS = {
+    "display_name": {"type": "string", "minLength": 1, "maxLength": 32},
+    "runner_id": {"type": "string", "minLength": 1},
+    "model": {"type": ["string", "null"], "minLength": 1, "description": "null 跟随执行器默认模型"},
+    "thinking_level": {"type": ["string", "null"], "minLength": 1, "description": "最大思考程度"},
+    "service_tier": {"type": ["string", "null"], "minLength": 1, "description": "null 跟随默认速度"},
+    "role_prompt": {"type": "string"},
+    "is_lead": {"type": "boolean"},
+    "permission_mode": {"enum": list(MEMBER_PERMISSION_MODES)},
+    "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 5},
+}
+CONTROL_TARGET = {"group_id": GROUP_ID, "topic_id": TOPIC_ID, "session_id": ID, "member_name": ID}
+
+
 def _tool(name, description, properties, required=()):
     return {
         "name": name,
+        **({"targets": ["bots"]} if name in BOT_ONLY else {}),
+        "annotations": {
+            "read_only_hint": name in READ_ONLY,
+            "destructive_hint": name in DESTRUCTIVE,
+            "idempotent_hint": name in READ_ONLY or name == "mark_topic_read",
+            "open_world_hint": name in OPEN_WORLD,
+        },
         "description": description,
         "input_schema": {
             "type": "object",
@@ -40,6 +71,10 @@ def _tool(name, description, properties, required=()):
 
 TOOLS = [
     _tool("list_groups", "列出群聊。", {
+        "only_unread": {"type": "boolean"},
+        "only_attention": {"type": "boolean", "description": "仅含未读、待处理控制卡或停滞的群聊"},
+        "only_active": {"type": "boolean", "description": "仅含运行中或排队任务的群聊"},
+        "updated_after_ms": {"type": "integer", "description": "仅返回 last_activity_at_ms 大于该值的群聊"},
         "include_archived": {"type": "boolean", "default": False},
     }),
     _tool("list_runners", "列出执行器、模型及各模型支持的思考和速度档位。", {
@@ -50,15 +85,7 @@ TOOLS = [
         "group_id": GROUP_ID,
         "member_id": {"type": "string", "minLength": 1},
         "member_name": {"type": "string", "minLength": 1, "description": "当前显示名，不含槽位后缀"},
-        "display_name": {"type": "string", "minLength": 1, "maxLength": 32},
-        "runner_id": {"type": "string", "minLength": 1},
-        "model": {"type": ["string", "null"], "minLength": 1, "description": "null 跟随执行器默认模型"},
-        "thinking_level": {"type": ["string", "null"], "minLength": 1, "description": "最大思考程度"},
-        "service_tier": {"type": ["string", "null"], "minLength": 1, "description": "null 跟随默认速度"},
-        "role_prompt": {"type": "string"},
-        "is_lead": {"type": "boolean"},
-        "permission_mode": {"enum": list(MEMBER_PERMISSION_MODES)},
-        "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 5},
+        **MEMBER_FIELDS,
     }, ("group_id",)),
     _tool("get_group", "查看群聊配置、成员和接力状态。", {
         "group_id": GROUP_ID, "topic_id": TOPIC_ID,
@@ -102,7 +129,7 @@ TOOLS = [
         "delivery_mode": {"type": "string", "enum": ["queue", "steer"], "default": "queue",
                           "description": "成员忙碌时排队或插话"},
     }, ("group_id",)),
-    _tool("start_new_topic", "在群聊中开启并行话题，其他话题继续运行。", {
+    _tool("start_new_topic", "在群聊中开启并行话题，其他话题继续运行。推荐使用 create_topic。", {
         "group_id": GROUP_ID,
     }, ("group_id",)),
     _tool("stop_group_relay", "停止话题内的接力。省略 run_id 时停止该话题全部接力。", {
@@ -125,6 +152,46 @@ TOOLS = [
     _tool("reopen_topic", "恢复指定话题以继续协作。", {
         "group_id": GROUP_ID, "topic_id": TOPIC_ID,
     }, ("group_id", "topic_id")),
+    _tool("list_pending_controls", "列出待审批和待回答卡片，默认跨全部未归档群聊。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
+    }),
+    _tool("respond_approval", "按 session_id 或唯一成员名处理审批，option_id 为 null 时拒绝。", {
+        **CONTROL_TARGET, "approval_id": ID, "option_id": {"type": ["string", "null"]},
+    }, ("group_id", "approval_id", "option_id")),
+    _tool("answer_question", "按 session_id 或唯一成员名回答整张提问卡，answers 为 null 时跳过。", {
+        **CONTROL_TARGET, "question_id": ID,
+        "answers": {"type": ["array", "null"], "items": {
+            "type": "object", "additionalProperties": False, "required": ["id"],
+            "properties": {
+                "id": ID, "selected": {"type": "array", "items": {"type": "string"}},
+                "custom_text": {"type": ["string", "null"]},
+                "custom": {"type": ["string", "null"], "description": "custom_text 的别名，二者仅传一个"},
+            },
+        }},
+    }, ("group_id", "question_id", "answers")),
+    _tool("create_group", "创建群聊和初始话题，可同时添加成员。", {
+        "name": ID, "workspace_id": ID, "description": {"type": "string"},
+        "members": {"type": "array", "items": {
+            "type": "object", "properties": MEMBER_FIELDS, "additionalProperties": False,
+            "required": ["display_name", "runner_id"],
+        }},
+    }, ("name", "workspace_id")),
+    _tool("update_group", "修改群聊，归档会停止全部话题接力。lead_member_id 为 null 时清除 Lead。", {
+        "group_id": GROUP_ID, "name": ID, "description": {"type": "string"},
+        "archived": {"type": "boolean"}, "lead_member_id": {"type": ["string", "null"]},
+    }, ("group_id",)),
+    _tool("add_member", "添加群成员，可通过 list_runners 查询可选配置。", {
+        "group_id": GROUP_ID, **MEMBER_FIELDS,
+    }, ("group_id", "display_name", "runner_id")),
+    _tool("remove_member", "按 member_id 或 member_name 移除空闲成员。force 会先停止所有话题中的该成员。", {
+        "group_id": GROUP_ID, "member_id": ID, "member_name": ID, "force": {"type": "boolean", "default": False},
+    }, ("group_id",)),
+    _tool("rename_topic", "重命名指定话题。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID, "title": TOPIC_TITLE,
+    }, ("group_id", "topic_id", "title")),
+    _tool("mark_topic_read", "清零话题未读。多个并行话题时必须指定 topic_id。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
+    }, ("group_id",)),
 ]
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
 
@@ -226,7 +293,7 @@ def _runner_info(runner):
     return info
 
 
-def _update_member(app, group, args):
+def _resolve_member(app, group, args):
     if group["archived"]:
         raise ValueError("已归档群聊不能修改成员配置")
     member_id = args.get("member_id")
@@ -240,13 +307,167 @@ def _update_member(app, group, args):
         raise KeyError("在群聊中未找到该成员")
     if by_id and by_name and by_id is not by_name:
         raise ValueError("member_id 与 member_name 必须指向同一成员")
+    return by_id or by_name
+
+
+def _update_member(app, group, args):
+    member = _resolve_member(app, group, args)
     patch = {key: args[key] for key in args.keys() & (MEMBER_CONFIG_FIELDS | {"display_name"})}
     if not patch:
         raise ValueError("请至少指定一个要修改的成员字段")
     if "max_concurrency" in patch:
         # JSON Schema integer 也接受 2.0 这样的整数值。
         patch["max_concurrency"] = int(patch["max_concurrency"])
-    return app.apply_member_changes(group["id"], by_id or by_name, patch, strict_idle=True)
+    return app.apply_member_changes(group["id"], member, patch, strict_idle=True)
+
+
+def _new_member(app, args):
+    runner = app.runners.get(args["runner_id"], {})
+    model = args.get("model", app.default_member_model(runner))
+    config = {
+        "model": model, "thinking_level": ui.member_max_thinking_level(runner, model, None),
+        "service_tier": None, "permission_mode": None, "role_prompt": "", "is_lead": False,
+        "max_concurrency": 1, **{key: args[key] for key in args.keys() & MEMBER_FIELDS.keys()},
+    }
+    maximum = config["max_concurrency"]
+    if isinstance(maximum, float) and maximum.is_integer():
+        config["max_concurrency"] = int(maximum)
+    return app.validate_member_selection(None, config)
+
+
+def _groups(app, args):
+    groups = []
+    for group in app.store.list_groups(args.get("include_archived", False)):
+        if args.get("only_unread") and not group["unread_count"]:
+            continue
+        topics = [topic for topic in app.store.topic_messages_summary(group["id"]) if topic["status"] == "active"]
+        activity = max([group["updated_at_ms"], *(topic["updated_at_ms"] for topic in topics)])
+        if "updated_after_ms" in args and activity <= args["updated_after_ms"]:
+            continue
+        latest = max(topics, key=lambda topic: topic["latest_message_id"] or 0, default={})
+        for field in ("latest_message_id", "last_message_sender", "last_message_preview", "last_message_at_ms"):
+            group[field] = latest.get(field)
+        group.update(last_activity_at_ms=activity, active_topic_count=len(topics),
+                     running_count=0, queued_count=0, waiting_count=0, stalled_count=0)
+        for topic in topics:
+            for key, value in app.orchestrator.topic_counts(group["id"], topic["id"]).items():
+                group[key] += value
+        group["has_attention"] = any(group[key] > 0 for key in ("unread_count", "waiting_count", "stalled_count"))
+        if args.get("only_attention") and not group["has_attention"]:
+            continue
+        if args.get("only_active") and not (group["running_count"] or group["queued_count"]):
+            continue
+        groups.append(group)
+    return groups
+
+
+def _controls(app, args):
+    store = app.store
+    if "group_id" in args:
+        group = store.get_group(args["group_id"])
+        if not group:
+            raise KeyError("未找到群聊")
+        groups = [group]
+    else:
+        groups = store.list_groups()
+    if "topic_id" in args:
+        topic = store.get_topic(args["topic_id"])
+        if not topic or topic["group_id"] not in {group["id"] for group in groups}:
+            raise ValueError("未找到群聊话题")
+    controls = []
+    for group in groups:
+        topics = [topic] if "topic_id" in args else store.list_topics(group["id"], status="active")
+        for current in topics:
+            if current["group_id"] != group["id"]:
+                continue
+            for card in app.orchestrator.controls_for_topic(group["id"], current["id"]):
+                member = card["member"]
+                kind = "approval" if card["approval"] else "question"
+                data = card[kind]
+                controls.append({
+                    **data, "title": data.get("title") or data.get("message") or ("待审批" if kind == "approval" else "待回答"),
+                    "control_type": kind, "control_id": data[f"{kind}_id"],
+                    "group_id": group["id"], "group_name": group["name"],
+                    "topic_id": current["id"], "topic_title": current["title"],
+                    "session_id": member["session_id"], "member_id": member["id"],
+                    "member_name": member["display_name"], "instance_slot": member.get("instance_slot"),
+                })
+    return controls
+
+
+def _validate_answers(questions, answers):
+    remaining = {question["id"]: question for question in questions}
+    if not isinstance(answers, list) or not answers or len(answers) != len(questions):
+        raise ValueError("必须回答所有问题，或传入 null 跳过")
+    normalized = []
+    for answer in answers:
+        question = remaining.pop(answer.get("id"), None)
+        if not question:
+            raise ValueError("问题 ID 无效或重复")
+        selected = answer.get("selected", [])
+        options = {option["value"] for option in question.get("options", [])}
+        if len(set(selected)) != len(selected) or not set(selected) <= options:
+            raise ValueError("答案选项无效或重复")
+        if "custom" in answer:
+            if "custom_text" in answer:
+                raise ValueError("请仅指定一种自定义回答")
+            answer = dict(answer)
+            answer["custom_text"] = answer.pop("custom")
+        custom = answer.get("custom_text")
+        if custom is not None and (not custom.strip() or (options and not (
+            question.get("allow_custom") or question.get("allow_other") or question.get("custom")
+        ))):
+            raise ValueError("不允许该自定义回答")
+        count = len(selected) + bool(custom)
+        if not count or (count > 1 and not question.get("multi_select")):
+            raise ValueError("回答数量不符合题目要求")
+        normalized.append(answer)
+    return normalized
+
+
+def _respond(app, group, tool, args, reply):
+    relay = app.orchestrator
+    name = args.get("member_name", "").strip().casefold()
+    if "session_id" in args:
+        member = app.store.member_for_session(args["session_id"])
+        if not member or member["group_id"] != group["id"] or args.get("topic_id", member["topic_id"]) != member["topic_id"]:
+            raise ValueError("会话不属于指定群聊或话题")
+        if "member_name" in args and name not in (
+            member["display_name"].casefold(), execution_name(member, member.get("instance_slot")).casefold(),
+        ):
+            raise ValueError("session_id 与 member_name 必须指向同一成员及槽位")
+    else:
+        topic_id = _resolve_topic(app.store, group, tool, args, None, is_bot=True)
+        matches = [
+            item for item in relay.group_executions(group["id"], topic_id=topic_id, include_unused=True)
+            if name in (item["display_name"].casefold(), execution_name(item, item.get("instance_slot")).casefold())
+        ]
+        if len(matches) != 1:
+            raise ValueError("请提供 session_id 或唯一的 member_name（可含槽位后缀）")
+        member = matches[0]
+    sid = member["session_id"]
+    approval = tool == "respond_approval"
+    kind, field = ("approval", "option_id") if approval else ("question", "answers")
+    control = (relay.approvals if approval else relay.questions).get(sid)
+    id_field = f"{kind}_id"
+    if not control or control[id_field] != args[id_field] or control.get("session_id", sid) != sid:
+        raise ValueError("会话没有匹配的待处理控制卡")
+    if field not in args:
+        raise ValueError(f"必须显式传入 {field}")
+    value = args[field]
+    summary = {"session_id": sid, id_field: args[id_field]}
+    if approval:
+        if value is not None and not any(option["id"] == value for option in control["options"]):
+            raise ValueError("审批选项无效")
+        summary.update(responded=True, denied=value is None)
+    else:
+        if value is not None:
+            value = _validate_answers(control["questions"], value)
+        summary.update(answered=True, skipped=value is None, answered_count=len(value or []))
+    if reply is None:
+        raise ValueError("控制卡需要异步回执")
+    relay.respond_control(kind, sid, args[id_field], {field: value},
+                          lambda ok: reply(_tool_result(summary) if ok else None))
 
 
 def call_tool(app, params, reply=None):
@@ -255,13 +476,30 @@ def call_tool(app, params, reply=None):
         raise KeyError("未找到群聊工具")
     args = params["arguments"]
     store = app.store
-    if tool == "list_runners":
+    caller = params.get("caller")
+    if "caller_target" in params:
+        is_bot = params["caller_target"] == "bots"
+    else:
+        is_bot = caller in app.bots and caller not in app.runners
+    if not is_bot and (tool in BOT_ONLY or (tool == "update_member" and "permission_mode" in args)):
+        raise ValueError("仅 Bot 可执行该操作或修改 permission_mode")
+    if tool == "create_group":
+        if args["workspace_id"] not in app.workspaces:
+            raise ValueError("请选择可用的工作区")
+        members = [_new_member(app, item) for item in args.get("members", ())]
+        group = store.create_group(args["name"], args["workspace_id"], args.get("description", ""), members=members)
+        app.group_changed(group["id"])
+        register_resources(app)
+        result = {"group": group, "members": store.list_members(group["id"]), "topic_id": group["topic_id"]}
+    elif tool == "list_pending_controls":
+        result = {"controls": _controls(app, args)}
+    elif tool == "list_runners":
         result = {"runners": [
             _runner_info(runner) for runner in app.runners.values()
             if runner["available"] or args.get("include_unavailable")
         ]}
     elif tool == "list_groups":
-        result = {"groups": store.list_groups(args.get("include_archived", False))}
+        result = {"groups": _groups(app, args)}
     else:
         group = store.get_group(args["group_id"])
         if group is None:
@@ -269,17 +507,61 @@ def call_tool(app, params, reply=None):
         if tool == "update_member":
             return _tool_result(_update_member(app, group, args))
         group_id = group["id"]
-        caller = params.get("caller")
-        is_bot = caller in app.bots and caller not in app.runners
-        member = store.member_for_session(caller)
+        if tool in {"respond_approval", "answer_question"}:
+            return _respond(app, group, tool, args, reply)
+        member = None if is_bot else store.member_for_session(caller)
         caller_topic = member["topic_id"] if member and member["group_id"] == group_id else None
         topic_id = group["topic_id"]
-        if tool in TOPIC_TOOLS or tool in {"archive_topic", "reopen_topic"}:
+        if tool in TOPIC_TOOLS or tool in {"archive_topic", "reopen_topic", "rename_topic"}:
             topic_id = _resolve_topic(store, group, tool, args, caller_topic, is_bot=is_bot)
         if topic_id and topic_id != group["topic_id"]:
             group = store.get_group(group_id, topic_id)
         if tool == "list_topics":
-            result = {"topics": store.list_topics(group_id), "active_topic_id": group["active_topic_id"]}
+            topics = store.topic_messages_summary(group_id)
+            for topic in topics:
+                topic.update(app.orchestrator.topic_counts(group_id, topic["id"]))
+            result = {"topics": topics, "active_topic_id": group["active_topic_id"]}
+        elif tool == "mark_topic_read":
+            store.mark_topic_read(topic_id)
+            app.clear_session_unread(group_id, topic_id=topic_id)
+            app.group_changed(group_id)
+            result = {"topic_id": topic_id, "unread_count": 0}
+        elif tool == "rename_topic":
+            result = {"topic": store.update_topic(topic_id, title=args["title"])}
+            app.sync_session_tags()
+            app.group_changed(group_id)
+        elif tool == "update_group":
+            changes = {key: args[key] for key in args.keys() & {"name", "description", "archived", "lead_member_id"}}
+            if not changes:
+                raise ValueError("请指定群聊修改项")
+
+            def before_archive():
+                for topic in store.list_topics(group_id):
+                    app.orchestrator.stop(group_id, topic_id=topic["id"])
+                    app.dirty_unread_sessions.pop(topic["id"], None)
+
+            updated = store.update_group(group_id, before_archive=before_archive, **changes)
+            if updated["archived"] and app.group_id == group_id:
+                groups = store.list_groups()
+                app.select_group(groups[0]["id"] if groups else None)
+            app.sync_session_tags()
+            app.group_changed(group_id)
+            register_resources(app)
+            result = {"group": updated}
+        elif tool == "add_member":
+            if group["archived"]:
+                raise ValueError("已归档群聊不能添加成员")
+            result = {"member": store.add_member(group_id, **_new_member(app, args))}
+            app.sync_session_tags()
+            app.group_changed(group_id)
+        elif tool == "remove_member":
+            target = _resolve_member(app, group, args)
+            response = _tool_result({"removed": True, "member_id": target["id"]})
+            force = args.get("force", False)
+            if force and reply is None:
+                raise ValueError("强制移除需要异步回执")
+            app.orchestrator.remove_member(group_id, target, force, lambda ok: reply(response if ok else None) if force else None)
+            return None if force else response
         elif tool in {"create_topic", "start_new_topic"}:
             result = app.orchestrator.start_new_topic(group_id, args.get("title"))
             if app.group_id == group_id:
@@ -401,7 +683,7 @@ def call_tool(app, params, reply=None):
                 instance_slot = member.get("instance_slot")
                 sender_type, sender_id, sender_name = "member", member["id"], execution_name(member, instance_slot)
             elif is_bot:
-                sender_type, sender_id, sender_name = "bot", caller, app.bots[caller]
+                sender_type, sender_id, sender_name = "bot", caller, app.bots.get(caller, caller)
             else:
                 sender_type, sender_id, sender_name = "member", caller, f"执行器 · {caller}"
             posted = app.orchestrator.post_message(

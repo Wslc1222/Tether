@@ -491,6 +491,7 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
         runner_id: "test-runner".into(),
         title_customized: false,
         has_bot_prompt: false,
+        owner_plugin: None,
         origin: SessionOrigin::Local,
         status: SessionStatus::Completed,
         external_session_id: None,

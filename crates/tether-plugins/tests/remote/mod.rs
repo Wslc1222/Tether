@@ -843,3 +843,76 @@ extensions=["*"]
     assert_eq!(events(&after, "plugins.surface_event").count(), 0);
     assert!(host.stop_all().await.is_empty());
 }
+
+#[tokio::test]
+async fn managed_sessions_and_uninstall_are_visible_to_subscribed_surfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    probe(root, "bridge", BRIDGE);
+    let frontend = root.join("frontend");
+    fs::create_dir_all(frontend.join("dist")).unwrap();
+    fs::write(frontend.join("dist/index.HTmL"), "").unwrap();
+    fs::write(
+        frontend.join("plugin.toml"),
+        super::webview::FRONTEND_MANIFEST.replace("[\"sessions\"]", "[\"sessions\",\"plugins\"]"),
+    )
+    .unwrap();
+    write_plugin(root, "owner", PROBE);
+    let runtime = Arc::new(
+        TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap(),
+    );
+    let workspace = runtime
+        .add_workspace(root, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let host = PluginHost::discover_with_trusted_root(
+        runtime.clone(),
+        [root],
+        PluginSettingsStore::new(
+            root.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(tether_plugins::NoopHostBridge),
+        Some(root.into()),
+    );
+    host.start_plugin("bridge").await.unwrap();
+    host.set_active_webview(Some("frontend")).unwrap();
+    let mut web = host.subscribe_webview_events();
+    let created = host
+        .call_webview_rpc(
+            "frontend",
+            "core.create_session",
+            json!({"workspace_id":workspace.id,"runner_id":"codex","title":"托管","managed":true}),
+        )
+        .await
+        .unwrap();
+    let session = runtime
+        .get_session(created["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        host.webview_init_payload("frontend").unwrap()["snapshot"]["sessions"][0]["owner_plugin"],
+        "frontend"
+    );
+    host.push_runtime_event(RuntimeEvent::SessionUpserted(session));
+    let update = web.try_recv().unwrap();
+    assert_eq!(update.event, "core.session_updated");
+    assert_eq!(update.params["session"]["owner_plugin"], "frontend");
+    host.uninstall_plugin("owner").await.unwrap();
+    let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert!(!reply["result"]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "owner"));
+    let removed = events(&reply, "plugins.changed")
+        .find(|event| event["change"] == "removed")
+        .unwrap();
+    assert_eq!(removed["plugin_id"], "owner");
+    let mut last = web.try_recv().unwrap();
+    while let Ok(event) = web.try_recv() {
+        last = event;
+    }
+    assert_eq!(last.event, "plugins.changed");
+    assert_eq!(&last.params, removed);
+    assert!(host.stop_all().await.is_empty());
+}

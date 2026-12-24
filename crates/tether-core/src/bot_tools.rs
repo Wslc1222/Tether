@@ -110,23 +110,23 @@ fn deserialize_hint<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Clone)]
-pub struct BotTool {
+pub struct BotTool<C = String> {
     pub name: String,
     pub description: String,
     pub input_schema: Arc<Arguments>,
     pub annotations: Option<BotToolAnnotations>,
     pub targets: Vec<ToolTarget>,
-    pub call: Arc<dyn Fn(String, Arguments) -> ToolFuture + Send + Sync>,
+    pub call: Arc<dyn Fn(C, Arguments) -> ToolFuture + Send + Sync>,
 }
 
 #[derive(Clone)]
-pub struct BotResource {
+pub struct BotResource<C = String> {
     pub uri: String,
     pub name: String,
     pub description: Option<String>,
     pub mime_type: Option<String>,
     pub targets: Vec<ToolTarget>,
-    pub read: Arc<dyn Fn(String, String) -> ResourceFuture + Send + Sync>,
+    pub read: Arc<dyn Fn(C, String) -> ResourceFuture + Send + Sync>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,9 +139,46 @@ pub struct BotAuditEvent {
     pub timestamp_ms: i64,
 }
 
+type Caller = (ToolTarget, String);
+
+impl<C: 'static> BotTool<C> {
+    fn map_caller<D>(&self, map: impl Fn(D) -> C + Send + Sync + 'static) -> BotTool<D> {
+        let call = self.call.clone();
+        BotTool {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            targets: self.targets.clone(),
+            input_schema: self.input_schema.clone(),
+            annotations: self.annotations,
+            call: Arc::new(move |id, args| call(map(id), args)),
+        }
+    }
+}
+
+impl<C: 'static> BotResource<C> {
+    fn map_caller<D>(&self, map: impl Fn(D) -> C + Send + Sync + 'static) -> BotResource<D> {
+        let read = self.read.clone();
+        BotResource {
+            uri: self.uri.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            targets: self.targets.clone(),
+            mime_type: self.mime_type.clone(),
+            read: Arc::new(move |id, uri| read(map(id), uri)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Directory {
+    instance_id: u64,
+    retired: bool,
+    tools: BTreeMap<String, BotTool<Caller>>,
+    resources: BTreeMap<String, BotResource<Caller>>,
+}
+
 pub struct BotTools {
-    plugins: Mutex<BTreeMap<String, BTreeMap<String, BotTool>>>,
-    resources: Mutex<BTreeMap<String, BTreeMap<String, BotResource>>>,
+    plugins: Mutex<BTreeMap<String, Directory>>,
     changed: watch::Sender<()>,
     audit: broadcast::Sender<BotAuditEvent>,
 }
@@ -152,7 +189,6 @@ impl Default for BotTools {
         let (audit, _) = broadcast::channel(128);
         Self {
             plugins: Mutex::default(),
-            resources: Mutex::default(),
             changed,
             audit,
         }
@@ -160,14 +196,53 @@ impl Default for BotTools {
 }
 
 impl BotTools {
-    pub fn replace(&self, plugin: &str, tools: Vec<BotTool>) {
+    fn update(&self, plugin: &str, instance_id: u64, apply: impl FnOnce(&mut Directory)) -> bool {
         let mut plugins = self.plugins.lock().unwrap();
-        if tools.is_empty() {
-            if plugins.remove(plugin).is_none() {
-                return;
-            }
-        } else {
-            let entries = tools
+        let dir = plugins.entry(plugin.to_owned()).or_default();
+        if instance_id < dir.instance_id || (instance_id == dir.instance_id && dir.retired) {
+            return false;
+        }
+        if instance_id > dir.instance_id {
+            *dir = Directory {
+                instance_id,
+                ..Default::default()
+            };
+        }
+        apply(dir);
+        self.changed.send_replace(());
+        true
+    }
+
+    pub fn replace(&self, plugin: &str, tools: Vec<BotTool>) {
+        self.replace_for_instance(
+            plugin,
+            0,
+            tools
+                .into_iter()
+                .map(|entry| entry.map_caller(|(_, id)| id))
+                .collect(),
+        );
+    }
+
+    pub fn replace_resources(&self, plugin: &str, items: Vec<BotResource>) {
+        self.replace_resources_for_instance(
+            plugin,
+            0,
+            items
+                .into_iter()
+                .map(|entry| entry.map_caller(|(_, id)| id))
+                .collect(),
+        );
+    }
+
+    pub fn replace_for_instance(
+        &self,
+        plugin: &str,
+        instance_id: u64,
+        tools: Vec<BotTool<Caller>>,
+    ) -> bool {
+        self.update(plugin, instance_id, |dir| {
+            dir.tools = tools
                 .into_iter()
                 .map(|mut tool| {
                     let name = tool.name.clone();
@@ -175,25 +250,45 @@ impl BotTools {
                     (name, tool)
                 })
                 .collect();
-            plugins.insert(plugin.to_owned(), entries);
-        }
-        self.changed.send_replace(());
+        })
     }
 
-    pub fn replace_resources(&self, plugin: &str, items: Vec<BotResource>) {
-        let mut resources = self.resources.lock().unwrap();
-        if items.is_empty() {
-            if resources.remove(plugin).is_none() {
-                return;
-            }
-        } else {
-            let entries = items
+    pub fn replace_resources_for_instance(
+        &self,
+        plugin: &str,
+        instance_id: u64,
+        items: Vec<BotResource<Caller>>,
+    ) -> bool {
+        self.update(plugin, instance_id, |dir| {
+            dir.resources = items
                 .into_iter()
                 .map(|item| (item.uri.clone(), item))
                 .collect();
-            resources.insert(plugin.to_owned(), entries);
+        })
+    }
+
+    pub fn clear_for_instance(&self, plugin: &str, instance_id: u64) {
+        self.clear(plugin, Some(instance_id));
+    }
+
+    pub fn clear_plugin(&self, plugin: &str) {
+        self.clear(plugin, None);
+    }
+
+    fn clear(&self, plugin: &str, instance: Option<u64>) {
+        let mut plugins = self.plugins.lock().unwrap();
+        let Some(dir) = plugins.get_mut(plugin) else {
+            return;
+        };
+        if instance.is_some_and(|id| id != dir.instance_id) {
+            return;
         }
-        self.changed.send_replace(());
+        dir.retired = dir.instance_id != 0;
+        if !dir.tools.is_empty() || !dir.resources.is_empty() {
+            dir.tools.clear();
+            dir.resources.clear();
+            self.changed.send_replace(());
+        }
     }
 
     pub fn list(&self) -> Vec<BotTool> {
@@ -205,9 +300,9 @@ impl BotTools {
             .lock()
             .unwrap()
             .values()
-            .flat_map(|tools| tools.values())
+            .flat_map(|dir| dir.tools.values())
             .filter(|tool| tool.targets.is_empty() || tool.targets.contains(&target))
-            .cloned()
+            .map(|entry| entry.map_caller(move |id| (target, id)))
             .collect()
     }
 
@@ -221,30 +316,31 @@ impl BotTools {
             .lock()
             .unwrap()
             .get(plugin)?
+            .tools
             .get(local_name)
             .filter(|tool| tool.targets.is_empty() || tool.targets.contains(&target))
-            .cloned()
+            .map(|entry| entry.map_caller(move |id| (target, id)))
     }
 
     pub fn list_resources_for(&self, target: ToolTarget) -> Vec<BotResource> {
-        self.resources
+        self.plugins
             .lock()
             .unwrap()
             .values()
-            .flat_map(|items| items.values())
+            .flat_map(|dir| dir.resources.values())
             .filter(|item| item.targets.is_empty() || item.targets.contains(&target))
-            .cloned()
+            .map(|entry| entry.map_caller(move |id| (target, id)))
             .collect()
     }
 
     pub fn get_resource_for(&self, target: ToolTarget, uri: &str) -> Option<BotResource> {
-        self.resources
+        self.plugins
             .lock()
             .unwrap()
             .values()
-            .find_map(|items| items.get(uri))
-            .filter(|item| item.targets.is_empty() || item.targets.contains(&target))
-            .cloned()
+            .filter_map(|dir| dir.resources.get(uri))
+            .find(|item| item.targets.is_empty() || item.targets.contains(&target))
+            .map(|entry| entry.map_caller(move |id| (target, id)))
     }
 
     pub fn record_audit(&self, event: BotAuditEvent) {
@@ -257,5 +353,44 @@ impl BotTools {
 
     pub fn subscribe_audit(&self) -> broadcast::Receiver<BotAuditEvent> {
         self.audit.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_instance_replaces_the_entire_directory_and_rejects_late_writes() {
+        let directory = BotTools::default();
+        let tool = || BotTool {
+            name: "echo".into(),
+            description: "echo".into(),
+            input_schema: Default::default(),
+            annotations: None,
+            targets: vec![],
+            call: Arc::new(|_, _| Box::pin(async { Ok(ToolReply::default()) })),
+        };
+        let resource = || BotResource {
+            uri: "test://status".into(),
+            name: "status".into(),
+            description: None,
+            mime_type: None,
+            targets: vec![],
+            read: Arc::new(|_, _| Box::pin(async { Ok(vec![]) })),
+        };
+        assert!(directory.replace_for_instance("test", 1, vec![tool()]));
+        assert!(directory.replace_resources_for_instance("test", 2, vec![resource()]));
+        assert!(directory.get("test.echo").is_none());
+        assert!(!directory.replace_for_instance("test", 1, vec![tool()]));
+        directory.clear_for_instance("test", 1);
+        assert!(directory
+            .get_resource_for(ToolTarget::Bots, "test://status")
+            .is_some());
+        directory.clear_plugin("test");
+        assert!(!directory.replace_resources_for_instance("test", 2, vec![resource()]));
+        assert!(directory.list_resources_for(ToolTarget::Bots).is_empty());
+        assert!(directory.replace_for_instance("test", 3, vec![tool()]));
+        assert!(directory.get("test.echo").is_some());
     }
 }

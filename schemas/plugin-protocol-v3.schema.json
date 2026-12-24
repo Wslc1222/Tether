@@ -164,7 +164,7 @@
       "if": {"required": ["event"], "properties": {"event": {"const": "plugins.changed"}}},
       "then": {
         "required": ["params"],
-        "properties": {"params": {"type": "object", "properties": {"plugin_id": {"type": "string"}, "change": {"enum": ["enabled", "state", "badge", "status_items", "session_tags", "view_context"]}, "plugin": {"$ref": "#/$defs/PluginRemoteSummary"}}, "required": ["plugin_id", "change", "plugin"], "additionalProperties": false}}
+        "properties": {"params": {"type": "object", "properties": {"plugin_id": {"type": "string"}, "change": {"enum": ["enabled", "state", "badge", "status_items", "session_tags", "view_context", "removed"]}, "plugin": {"$ref": "#/$defs/PluginRemoteSummary"}}, "required": ["plugin_id", "change", "plugin"], "additionalProperties": false}}
       }
     },
     {
@@ -924,8 +924,8 @@
     {
       "if": {
         "anyOf": [
-          {"required": ["method"], "properties": {"method": {"const": "core.list_session_changes"}}},
-          {"required": ["event"], "properties": {"event": {"const": "core.list_session_changes"}}}
+          {"required": ["method"], "properties": {"method": {"enum": ["core.list_sessions", "core.list_session_changes"]}}},
+          {"required": ["event"], "properties": {"event": {"enum": ["core.list_sessions", "core.list_session_changes"]}}}
         ]
       },
       "then": {
@@ -933,10 +933,13 @@
           "params": {
             "type": ["object", "null"],
             "properties": {
+              "scope": {"enum": ["all", "main", "plugin", null], "default": "all"},
+              "owner_plugin": {"type": ["string", "null"], "description": "单独指定时按 plugin 过滤。各范围独立保存游标。"},
               "cursor": {"type": ["integer", "null"], "minimum": 0},
               "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
               "workspace_id": {"type": ["string", "null"]}
-            }
+            },
+            "not": {"type": "object", "required": ["scope", "owner_plugin"], "properties": {"scope": {"const": "main"}, "owner_plugin": {"type": "string"}}}
           }
         }
       }
@@ -975,6 +978,7 @@
               "workspace_id": {"type": "string"},
               "runner_id": {"type": "string"},
               "origin": {"$ref": "#/$defs/Origin"},
+              "managed": {"type": "boolean", "default": false, "description": "由宿主将会话归属固定为调用插件 ID。"},
               "title": {"type": "string"},
               "external_session_id": {"type": ["string", "null"]},
               "model": {"type": ["string", "null"]},
@@ -1649,11 +1653,11 @@
             "type": "object",
             "properties": {
               "call_id": {"type": "string"},
-              "caller": {"type": "string"},
+              "caller": {"type": "string"}, "caller_target": {"enum": ["bots", "runners"]},
               "tool_name": {"type": "string"},
               "arguments": {"type": "object"}
             },
-            "required": ["call_id", "caller", "tool_name", "arguments"]
+            "required": ["call_id", "caller", "caller_target", "tool_name", "arguments"]
           }
         }
       }
@@ -1684,8 +1688,8 @@
         "properties": {
           "params": {
             "type": "object",
-            "properties": {"caller": {"type": "string"}, "uri": {"type": "string"}},
-            "required": ["caller", "uri"]
+            "properties": {"caller": {"type": "string"}, "caller_target": {"enum": ["bots", "runners"]}, "uri": {"type": "string"}},
+            "required": ["caller", "caller_target", "uri"]
           }
         }
       }
@@ -3495,6 +3499,7 @@
         "workspace_id": {"type": "string"},
         "runner_id": {"type": "string"},
         "origin": {"$ref": "#/$defs/Origin"},
+        "owner_plugin": {"type": ["string", "null"]},
         "has_bot_prompt": {"type": "boolean"},
         "status": {"enum": ["idle", "running", "completed", "failed", "cancelled"]},
         "unread": {"type": "boolean"},

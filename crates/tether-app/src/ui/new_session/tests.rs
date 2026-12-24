@@ -682,6 +682,7 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
                 runner_id: runner.id.clone(),
                 title_customized: false,
                 has_bot_prompt: matches!(origin, SessionOrigin::Bot { .. }),
+                owner_plugin: None,
                 origin,
                 status: SessionStatus::Idle,
                 external_session_id: None,
