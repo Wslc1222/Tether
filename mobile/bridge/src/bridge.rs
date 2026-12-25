@@ -1,8 +1,12 @@
 mod legacy;
+mod local;
+pub(crate) mod pairing;
+use local::Local;
+use pairing::DeviceWrite;
 mod surface;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::Command,
     time::Duration,
@@ -19,8 +23,10 @@ use url::Url;
 
 use crate::{
     auth::{self, Device, Identity, PairCode},
+    bonjour,
     feed::Feed,
-    relay,
+    lan,
+    relay::{self, ConnKey},
     snapshot::{SessionListParams, Snapshot, SnapshotMode, QUERIES},
     ui::{self, Status},
     upload::Upload,
@@ -39,6 +45,7 @@ struct Settings {
     relay_access_token: String,
     host_name: String,
     auto_connect: Option<bool>,
+    lan_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +75,14 @@ struct SlotState {
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum MobileFrame {
+    #[serde(rename = "auth.lan_request")]
+    LanRequest {
+        device_id: String,
+        device_name: String,
+        nonce: String,
+        #[serde(default)]
+        initiated_by: pairing::Initiator,
+    },
     #[serde(rename = "auth.pair")]
     Pair {
         pair_code: String,
@@ -103,23 +118,9 @@ enum MobileFrame {
 
 #[derive(Clone)]
 pub(crate) struct Target {
-    conn_id: String,
+    conn_id: ConnKey,
     socket: u64,
     session_gen: u64,
-}
-
-enum DeviceWrite {
-    Pair { target: Target, device: Device },
-    Revoke { id: String },
-}
-
-impl DeviceWrite {
-    fn id(&self) -> &str {
-        match self {
-            Self::Pair { device, .. } => &device.id,
-            Self::Revoke { id } => id,
-        }
-    }
 }
 
 enum SnapshotReply {
@@ -156,7 +157,11 @@ enum Call {
     LoadIdentity,
     SaveIdentity(Identity),
     LoadDevices,
-    SaveDevices(DeviceWrite),
+    SaveDevices,
+    LoadTls,
+    SaveTls(lan::Identity),
+    RecordRelay,
+    Notify,
     Snapshot {
         method: &'static str,
         after: u64,
@@ -174,6 +179,9 @@ pub(crate) struct Bridge {
     pub outbox: Vec<Frame>,
     pub relay_events: mpsc::Receiver<relay::Event>,
     pub uploads: Uploads,
+    pub lan_events: mpsc::Receiver<relay::Event>,
+    pub invites: JoinSet<bool>,
+    local: Local,
     settings: Settings,
     data_dir: PathBuf,
     host_version: String,
@@ -188,7 +196,7 @@ pub(crate) struct Bridge {
     pending: BTreeMap<u64, (Instant, Call)>,
     identity: Option<Identity>,
     devices: Option<Vec<Device>>,
-    saving_device: Option<String>,
+    writes: VecDeque<DeviceWrite>,
     pair: Option<PairCode>,
     pairing_open: bool,
     confirming: Option<String>,
@@ -199,8 +207,8 @@ pub(crate) struct Bridge {
     outgoing: Option<mpsc::Sender<Value>>,
     socket: u64,
     session_gen: u64,
-    authenticated: HashMap<String, String>,
-    surfaces: HashMap<String, surface::Surface>,
+    authenticated: HashMap<ConnKey, String>,
+    surfaces: HashMap<ConnKey, surface::Surface>,
 }
 
 impl Default for Bridge {
@@ -216,6 +224,9 @@ impl Default for Bridge {
             outbox: Vec::new(),
             relay_events: mpsc::channel(1).1,
             uploads: JoinSet::new(),
+            lan_events: mpsc::channel(1).1,
+            invites: JoinSet::new(),
+            local: Local::default(),
             settings: Settings::default(),
             data_dir: PathBuf::new(),
             host_version: env!("CARGO_PKG_VERSION").into(),
@@ -233,7 +244,7 @@ impl Default for Bridge {
             pending: BTreeMap::new(),
             identity: None,
             devices: None,
-            saving_device: None,
+            writes: VecDeque::new(),
             pair: None,
             pairing_open: false,
             confirming: None,
@@ -318,6 +329,7 @@ impl Bridge {
                     self.snapshot.initialize(init.snapshot);
                     self.load_secret(IDENTITY_KEY, Call::LoadIdentity);
                     self.load_secret(DEVICES_KEY, Call::LoadDevices);
+                    self.update_lan();
                     self.refresh_snapshot(None);
                     self.render();
                 }
@@ -328,7 +340,7 @@ impl Bridge {
                         self.paused = !update.settings.auto_connect.unwrap_or(true);
                     }
                     self.settings = update.settings;
-                    self.update_relay();
+                    self.update_transports();
                     self.render();
                 }
             }
@@ -339,6 +351,14 @@ impl Bridge {
             }
             "ui.slot_state" => {
                 if let Ok(state) = serde_json::from_value::<SlotState>(params) {
+                    if SLOTS.contains(&state.slot.as_str()) {
+                        if state.visible {
+                            self.local.visible.insert(state.slot.clone());
+                        } else {
+                            self.local.visible.remove(&state.slot);
+                        }
+                        self.update_browser();
+                    }
                     if !state.visible {
                         match state.slot.as_str() {
                             "popover" => self.pairing_open = false,
@@ -376,24 +396,47 @@ impl Bridge {
 
     fn publish_event(&mut self, event: String, data: Value) {
         let event = self.feed.push(event, data);
-        // 正文增量等通用事件仍只广播一次。两种协议共用同一个 Feed 序号。
-        let convert = event.event.starts_with("bots.") || event.data.get("session").is_some();
-        let (legacy_ids, current_ids) = self
-            .authenticated
-            .keys()
-            .partition(|id| convert && !self.surfaces[*id].supports_bots);
-        let broadcast = |ids: Vec<&String>| {
-            (!ids.is_empty())
-                .then(|| json!({"type":"relay.broadcast","conn_ids":ids,"payload":event}))
-        };
-        let current = broadcast(current_ids);
-        let legacy = broadcast(legacy_ids);
-        if let Some(frame) = current {
-            self.send(frame);
+        if self.authenticated.is_empty() {
+            return;
         }
-        if let Some(mut frame) = legacy {
-            legacy::event(&mut frame["payload"]);
-            self.send(frame);
+        let convert = event.event.starts_with("bots.") || event.data.get("session").is_some();
+        let payload = json!(event);
+        self.broadcast(payload, convert, |_| true);
+    }
+
+    fn broadcast(
+        &mut self,
+        payload: Value,
+        convert: bool,
+        visible: impl Fn(&surface::Surface) -> bool,
+    ) {
+        let mut groups = [Vec::new(), Vec::new()];
+        for key in self.authenticated.keys() {
+            let surface = &self.surfaces[key];
+            if visible(surface) {
+                groups[usize::from(convert && !surface.supports_bots)].push(key.clone());
+            }
+        }
+        for (legacy, keys) in groups.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            let mut message = payload.clone();
+            if legacy == 1 {
+                legacy::event(&mut message);
+            }
+            let mut relay_ids = Vec::new();
+            for key in keys {
+                match key {
+                    ConnKey::Relay(id) => relay_ids.push(id),
+                    ConnKey::Lan(_) => {
+                        self.forward(&self.target(key), message.clone());
+                    }
+                }
+            }
+            if !relay_ids.is_empty() {
+                self.send(json!({"type":"relay.broadcast","conn_ids":relay_ids,"payload":message}));
+            }
         }
     }
 
@@ -417,7 +460,7 @@ impl Bridge {
             Call::LoadIdentity => match read_secret(reply) {
                 Ok(Some(identity)) => {
                     self.identity = Some(identity);
-                    self.update_relay();
+                    self.update_transports();
                     self.render();
                 }
                 Ok(None) => match Identity::generate() {
@@ -433,7 +476,7 @@ impl Bridge {
             Call::SaveIdentity(identity) => {
                 if reply.is_ok() {
                     self.identity = Some(identity);
-                    self.update_relay();
+                    self.update_transports();
                     self.render();
                 } else {
                     self.show_notice("无法将主机身份保存到钥匙串。");
@@ -442,37 +485,19 @@ impl Bridge {
             Call::LoadDevices => match read_secret::<Vec<Device>>(reply) {
                 Ok(devices) => {
                     self.devices = Some(devices.unwrap_or_default());
-                    self.update_relay();
+                    self.update_transports();
                     self.render();
                 }
                 Err(()) => self.show_notice("无法从钥匙串读取已配对手机。"),
             },
-            Call::SaveDevices(change) => {
-                self.saving_device = None;
-                if reply.is_ok() {
-                    self.revoke_live_connections(change.id());
-                    let devices = self
-                        .devices
-                        .as_mut()
-                        .expect("devices loaded before pairing");
-                    devices.retain(|device| device.id != change.id());
-                    if let DeviceWrite::Pair { target, device } = change {
-                        self.forward(
-                            &target,
-                            json!({
-                                "type":"auth.paired", "device_id": device.id,
-                                "device_token": device.token, "host_info": self.host_info()
-                            }),
-                        );
-                        self.devices.as_mut().unwrap().push(device);
-                    }
-                } else {
-                    if let DeviceWrite::Pair { target, .. } = change {
-                        self.auth_error(&target, "unavailable", "无法保存配对记录");
-                    }
-                    self.notice = Some("无法将已配对手机保存到钥匙串。");
+            Call::SaveDevices => self.device_written(reply.is_ok()),
+            Call::LoadTls => self.tls_loaded(read_secret(reply)),
+            Call::SaveTls(identity) => self.tls_saved(reply.is_ok().then_some(identity)),
+            Call::Notify => {}
+            Call::RecordRelay => {
+                if reply.is_err() {
+                    self.show_notice("无法保存中继配置历史。");
                 }
-                self.render();
             }
             Call::Snapshot { method, after } => {
                 if let Ok(value) = reply {
@@ -527,24 +552,26 @@ impl Bridge {
                 supports_bots,
                 mode,
             } => {
-                if self.outgoing.is_none()
-                    || target.socket != self.socket
-                    || !self
-                        .devices
-                        .as_ref()
-                        .is_some_and(|devices| devices.iter().any(|device| device.id == device_id))
-                    || self.saving_device.as_deref() == Some(device_id.as_str())
+                if !self.connected(&target) {
+                    return;
+                }
+                if !self
+                    .devices
+                    .as_ref()
+                    .is_some_and(|devices| devices.iter().any(|device| device.id == device_id))
                 {
+                    self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
                     return;
                 }
                 let mut response = json!({
                     "type": "auth.ok",
-                    "host_info": self.host_info(),
+                    "host_info": self.host_info(&target.conn_id),
                     "latest_seq": self.feed.latest(),
                     "stream_id": self.feed.stream_id(),
                     "snapshot": self.snapshot.value(mode),
                     "missed_events": self.feed.missed(since_seq, stream_id.as_deref())
                 });
+                self.attach_relay(&target, &mut response);
                 if !supports_bots {
                     legacy::result("mobile.get_snapshot", &mut response["snapshot"]);
                     for frame in response["missed_events"].as_array_mut().unwrap() {
@@ -559,13 +586,27 @@ impl Bridge {
             SnapshotReply::Rpc { target, id, mode } => {
                 if self.is_authenticated(&target) {
                     let mut snapshot = self.snapshot.value(mode);
-                    snapshot["host_info"] = self.host_info();
+                    snapshot["host_info"] = self.host_info(&target.conn_id);
                     snapshot["latest_seq"] = json!(self.feed.latest());
                     snapshot["stream_id"] = json!(self.feed.stream_id());
                     self.mobile_result(&target, id, "mobile.get_snapshot", Ok(snapshot));
                 }
             }
         }
+    }
+
+    fn update_transports(&mut self) {
+        self.update_lan();
+        if let Some(identity) = &mut self.identity {
+            if !identity.had_secure_relay
+                && relay::parse_url(&self.settings.relay_url).is_some_and(|u| u.scheme() == "wss")
+            {
+                identity.had_secure_relay = true;
+                let record = identity.clone();
+                self.save_secret(IDENTITY_KEY, &record, Call::RecordRelay);
+            }
+        }
+        self.update_relay();
     }
 
     fn update_relay(&mut self) {
@@ -603,15 +644,24 @@ impl Bridge {
     fn clear_socket(&mut self) {
         self.outgoing = None;
         self.pairing_open = false;
-        for conn in self.surfaces.keys().cloned().collect::<Vec<_>>() {
+        for conn in self
+            .surfaces
+            .keys()
+            .filter(|k| matches!(k, ConnKey::Relay(_)))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
             self.disconnect(&conn);
         }
-        self.authenticated.clear();
-        self.snapshot_waiters.clear();
+        self.snapshot_waiters
+            .retain(|r| matches!(r.target().conn_id, ConnKey::Lan(_)));
     }
 
     pub(crate) fn relay_event(&mut self, event: relay::Event) {
         match event {
+            relay::Event::LanReady { id, outgoing } => {
+                self.local.outgoing.insert(id, outgoing);
+            }
             relay::Event::Ready { outgoing } => {
                 self.clear_socket();
                 self.socket += 1;
@@ -623,15 +673,11 @@ impl Bridge {
                 self.render();
             }
             relay::Event::ClientDisconnected { conn_id } => {
-                self.snapshot_waiters
-                    .retain(|reply| reply.target().conn_id != conn_id);
-                if self.disconnect(&conn_id) {
-                    self.render();
-                }
+                self.connection_closed(&conn_id);
             }
             relay::Event::Forward { conn_id, payload } => {
-                if self.outgoing.is_some() {
-                    let target = self.target(conn_id);
+                let target = self.target(conn_id);
+                if self.connected(&target) {
                     self.mobile_frame(target, payload);
                 }
             }
@@ -639,13 +685,33 @@ impl Bridge {
     }
 
     fn mobile_frame(&mut self, target: Target, payload: Value) {
+        if payload["type"] == "auth.lan_request" && matches!(target.conn_id, ConnKey::Relay(_)) {
+            self.auth_error(&target, "forbidden", "请在局域网内发起配对");
+            return;
+        }
         match serde_json::from_value::<MobileFrame>(payload) {
+            Ok(MobileFrame::LanRequest {
+                device_id,
+                device_name,
+                nonce,
+                initiated_by,
+            }) => {
+                self.request_lan(target, device_id, device_name, nonce, initiated_by);
+            }
             Ok(MobileFrame::Pair {
                 pair_code,
                 device_id,
                 device_name,
             }) => {
-                self.pair_device(target, &pair_code, device_id, device_name);
+                if matches!(target.conn_id, ConnKey::Lan(_)) {
+                    self.auth_error(&target, "forbidden", "局域网配对需要核对确认码");
+                } else if !auth::valid_device(&device_id, &device_name) {
+                    self.auth_error(&target, "invalid_params", "手机 ID 或名称无效");
+                } else if PairCode::consume(&mut self.pair, &pair_code, Instant::now()) {
+                    self.pair_device(target, device_id, device_name);
+                } else {
+                    self.auth_error(&target, "invalid_pair_code", "配对码无效或已过期");
+                }
             }
             Ok(MobileFrame::Hello {
                 device_id,
@@ -655,6 +721,10 @@ impl Bridge {
                 snapshot_mode,
                 capabilities,
             }) => {
+                self.cancel_requests(
+                    |r| r.target.conn_id == target.conn_id,
+                    "lan_request_superseded",
+                );
                 self.snapshot_waiters.retain(|reply| {
                     !matches!(reply, SnapshotReply::Hello { target: queued, .. } if queued.conn_id == target.conn_id)
                 });
@@ -680,7 +750,10 @@ impl Bridge {
                 device_token,
             }) => {
                 if self.valid_device_token(&device_id, &device_token) {
-                    self.forward(&target, self.snapshot.probe(self.host_info()));
+                    self.forward(
+                        &target,
+                        self.snapshot.probe(self.host_info(&target.conn_id)),
+                    );
                 } else {
                     self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
                 }
@@ -693,64 +766,20 @@ impl Bridge {
     }
 
     fn valid_device_token(&self, device_id: &str, device_token: &str) -> bool {
-        self.saving_device.as_deref() != Some(device_id)
-            && self.devices.as_ref().is_some_and(|devices| {
-                devices
-                    .iter()
-                    .any(|device| device.authenticates(device_id, device_token))
-            })
-    }
-
-    fn pair_device(&mut self, target: Target, code: &str, id: String, name: String) {
-        if id.is_empty()
-            || id.len() > 128
-            || id.chars().any(char::is_control)
-            || name.trim().is_empty()
-            || name.len() > 256
-            || name.chars().any(char::is_control)
-        {
-            self.auth_error(&target, "invalid_params", "手机 ID 或名称无效");
-            return;
-        }
-        if self.saving_device.is_some() {
-            self.auth_error(&target, "unavailable", "手机配对记录正在更新");
-            return;
-        }
-        if !PairCode::consume(&mut self.pair, code, Instant::now()) {
-            self.auth_error(&target, "invalid_pair_code", "配对码无效或已过期");
-            return;
-        }
-        let Ok(token) = auth::token() else {
-            self.auth_error(&target, "unavailable", "无法生成手机令牌");
-            self.render();
-            return;
-        };
-        self.apply_device_change(DeviceWrite::Pair {
-            target,
-            device: Device { id, name, token },
-        });
-    }
-
-    fn apply_device_change(&mut self, change: DeviceWrite) {
-        let Some(mut updated) = self.devices.clone() else {
-            return;
-        };
-        updated.retain(|device| device.id != change.id());
-        if let DeviceWrite::Pair { device, .. } = &change {
-            updated.push(device.clone());
-        }
-        self.pairing_open = false;
-        self.confirming = None;
-        self.notice = None;
-        self.saving_device = Some(change.id().into());
-        self.save_secret(DEVICES_KEY, &updated, Call::SaveDevices(change));
-        self.render();
+        self.devices.as_ref().is_some_and(|devices| {
+            devices
+                .iter()
+                .any(|device| device.authenticates(device_id, device_token))
+        })
     }
 
     fn revoke_live_connections(&mut self, device_id: &str) {
-        self.snapshot_waiters.retain(
-            |reply| !matches!(reply, SnapshotReply::Hello { device_id: id, .. } if id == device_id),
-        );
+        let waiting=self.snapshot_waiters.extract_if(..,
+            |reply| matches!(reply, SnapshotReply::Hello { device_id: id, .. } if id == device_id),
+        ).collect::<Vec<_>>();
+        for reply in waiting {
+            self.auth_error(reply.target(), "invalid_device_token", "手机令牌已被吊销");
+        }
         let connections = self
             .authenticated
             .iter()
@@ -821,6 +850,12 @@ impl Bridge {
                     Err(Error::new("invalid_params", "图片参数无效")),
                 ),
             },
+            _ if method.starts_with("plugins.") && params["plugin_id"] == "mobile-bridge" => self
+                .rpc_result(
+                    &target,
+                    id,
+                    Err(Error::new("forbidden", "手机远控配对与管理仅限 Mac 操作")),
+                ),
             _ if method.starts_with("plugins.") && !params.is_object() => self.rpc_result(
                 &target,
                 id,
@@ -887,16 +922,12 @@ impl Bridge {
     }
 
     fn is_authenticated(&self, target: &Target) -> bool {
-        self.outgoing.is_some()
-            && self.socket == target.socket
+        self.connected(target)
             && self
                 .surfaces
                 .get(&target.conn_id)
                 .is_some_and(|s| s.session_gen == target.session_gen)
-            && self
-                .authenticated
-                .get(&target.conn_id)
-                .is_some_and(|id| Some(id) != self.saving_device.as_ref())
+            && self.authenticated.contains_key(&target.conn_id)
     }
 
     fn send(&mut self, frame: Value) -> bool {
@@ -912,11 +943,42 @@ impl Bridge {
         }
     }
 
+    fn connected(&self, target: &Target) -> bool {
+        match &target.conn_id {
+            ConnKey::Relay(_) => {
+                self.socket == target.socket
+                    && self.outgoing.as_ref().is_some_and(|tx| !tx.is_closed())
+            }
+            ConnKey::Lan(id) => self
+                .local
+                .outgoing
+                .get(id)
+                .is_some_and(|tx| !tx.is_closed()),
+        }
+    }
+
     fn forward(&mut self, target: &Target, payload: Value) -> bool {
-        target.socket == self.socket
-            && self.send(json!({
-                "type": "relay.forward", "conn_id": target.conn_id, "payload": payload
-            }))
+        match &target.conn_id {
+            ConnKey::Relay(id) => {
+                target.socket == self.socket
+                    && self.send(json!({
+                        "type":"relay.forward","conn_id":id,"payload":payload
+                    }))
+            }
+            ConnKey::Lan(id) => {
+                let Some(tx) = self.local.outgoing.get(id) else {
+                    return false;
+                };
+                if tx
+                    .try_send(json!({"type":"relay.forward","payload":payload}))
+                    .is_err()
+                {
+                    self.connection_closed(&target.conn_id);
+                    return false;
+                }
+                true
+            }
+        }
     }
 
     fn mobile_result(
@@ -971,9 +1033,7 @@ impl Bridge {
                 self.update_relay();
                 self.render();
             }
-            ui::OPEN_ACTION | ui::GENERATE_ACTION
-                if self.outgoing.is_some() && self.saving_device.is_none() =>
-            {
+            ui::OPEN_ACTION | ui::GENERATE_ACTION if self.outgoing.is_some() => {
                 self.pairing_open = action == ui::OPEN_ACTION;
                 let now = Instant::now();
                 if !self.pairing_open
@@ -1013,8 +1073,14 @@ impl Bridge {
                 self.confirming = None;
                 self.render_slots(&["settings_section"]);
             }
-            _ if self.saving_device.is_none() => {
-                if let Some(id) = action.strip_prefix(ui::REVOKE_PREFIX) {
+            _ => {
+                if let Some(id) = action.strip_prefix("lan_invite:") {
+                    self.invite(id);
+                } else if let Some(id) = action.strip_prefix("lan_allow:") {
+                    self.decide(id, true);
+                } else if let Some(id) = action.strip_prefix("lan_deny:") {
+                    self.decide(id, false);
+                } else if let Some(id) = action.strip_prefix(ui::REVOKE_PREFIX) {
                     if self
                         .devices
                         .as_ref()
@@ -1029,7 +1095,6 @@ impl Bridge {
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -1062,18 +1127,25 @@ impl Bridge {
         }
     }
 
-    fn host_info(&self) -> Value {
+    fn host_info(&self, conn: &ConnKey) -> Value {
         json!({
             "host_id": self.identity.as_ref().map(|identity| &identity.host_id),
             "host_name": self.host_name(),
             "os_version": self.os_version,
             "tether_version": self.host_version,
-            "transport": "自建中继"
+            "transport": match conn {ConnKey::Lan(_)=>"局域网直连",ConnKey::Relay(_)=>"自建中继"}
         })
     }
 
     fn render_slots(&mut self, slots: &[&str]) {
-        let online: HashSet<_> = self.authenticated.values().map(String::as_str).collect();
+        let mut online = HashMap::new();
+        for (conn, id) in &self.authenticated {
+            let (lan, relay) = online.entry(id).or_insert((false, false));
+            match conn {
+                ConnKey::Lan(_) => *lan = true,
+                ConnKey::Relay(_) => *relay = true,
+            }
+        }
         let status = if self.outgoing.is_some() {
             Status::Online
         } else if self.settings.relay_url.trim().is_empty() {
@@ -1089,13 +1161,29 @@ impl Bridge {
         };
         let pair = self.pair_link();
         let mut panel = ui::Panel {
+            lan_status: if !self.settings.lan_enabled.unwrap_or(true) {
+                "局域网已关闭"
+            } else if self.local.error.is_some() {
+                "局域网不可用"
+            } else if self.local.port.is_some() {
+                "局域网直连可用"
+            } else {
+                "局域网初始化中"
+            },
+            lan_ready: self.local.port.is_some(),
+            lan_notice: self.local.error.or(self
+                .local
+                .dns_failed
+                .then_some("Bonjour 发现不可用，请检查本地网络权限。")),
+            approvals: &self.local.requests,
+            phones: &self.local.phones,
             status,
             host_id: self
                 .identity
                 .as_ref()
                 .map(|identity| identity.host_id.as_str()),
             online_count: online.len(),
-            can_pair: self.outgoing.is_some() && self.saving_device.is_none(),
+            can_pair: self.outgoing.is_some(),
             pairing_open: self.pairing_open,
             confirming: self.confirming.as_deref(),
             pair: pair.as_ref().map(|(code, link, seconds)| ui::Pair {
@@ -1109,11 +1197,16 @@ impl Bridge {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .map(|device| ui::Device {
-                    id: &device.id,
-                    name: &device.name,
-                    online: online.contains(device.id.as_str()),
-                    revoking: self.saving_device.as_deref() == Some(device.id.as_str()),
+                .map(|device| {
+                    let (lan, relay) = online.get(&device.id).copied().unwrap_or_default();
+                    ui::Device {
+                        id: &device.id,
+                        name: &device.name,
+                        online: lan || relay,
+                        lan,
+                        relay,
+                        updating: self.writing(&device.id),
+                    }
                 })
                 .collect(),
             notice: self.notice.or_else(|| {
@@ -1147,13 +1240,15 @@ impl Bridge {
 
     pub(crate) fn tick(&mut self) {
         let now = Instant::now();
+        self.expire_requests(now);
+        self.poll_bonjour();
         if let Some(pair) = &self.pair {
             let seconds = pair.remaining(now);
             if seconds == 0 {
                 self.pair = None;
                 self.pairing_open = false;
                 self.render();
-            } else if self.outgoing.is_some() && self.saving_device.is_none() {
+            } else if self.outgoing.is_some() {
                 for slot in SLOTS {
                     if slot == "popover" && !self.pairing_open {
                         continue;
@@ -1178,12 +1273,13 @@ impl Bridge {
 }
 
 fn read_secret<T: DeserializeOwned>(reply: Result<Value, Error>) -> Result<Option<T>, ()> {
-    #[derive(Deserialize)]
-    struct Secret {
-        value: Option<String>,
+    let result = reply.map_err(|_| ())?;
+    match result.get("value") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => serde_json::from_str(value).map(Some).map_err(|_| ()),
+        _ => Err(()),
     }
-    let Secret { value } = serde_json::from_value(reply.map_err(|_| ())?).map_err(|_| ())?;
-    value
-        .map(|value| serde_json::from_str(&value).map_err(|_| ()))
-        .transpose()
 }
+
+#[cfg(test)]
+mod tests;

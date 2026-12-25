@@ -1,4 +1,4 @@
-# Tether Mobile Relay & Client Protocol (v1)
+# Tether Mobile LAN, Relay & Client Protocol (v1)
 
 本协议是以下三个组件的唯一契约源：
 1. **自建中继服务器**：`mobile/relay`（`tether-relay`，部署在 VPS，Caddy/Nginx 提供 HTTPS/WSS 443）
@@ -10,10 +10,13 @@
 ## 1. 传输拓扑
 
 ```text
+Android App ──WSS──▶ Mac 插件 mobile-bridge (/ws/lan)
 Android App ──WSS──▶ tether-relay (/ws/client) ◀──WSS── Mac 插件 mobile-bridge (/ws/host)
 ```
 
-- 双方均**主动出站**建立 WebSocket 连接，无需公网 IP 或端口映射。
+- 手机优先尝试已固定证书的局域网直连。不可用时自动回退已配置的中继。中继模式双方均主动出站，无需公网 IP 或端口映射。
+- 同一台手机可以先建立 LAN，再关闭旧中继连接。两条通道共用设备令牌、快照、事件序号和重放缓冲。客户端以新连接的握手结果恢复游标，避免重复消费。Mac 暂停或未配置中继时，仍可使用局域网配对和直连。
+- `host_info.transport` 按当前连接填写 `局域网直连` 或 `自建中继`，适用于配对、握手、探测和快照。
 - 中继服务器仅按 `host_id` 与 `conn_id` 转发 JSON 帧，不存储业务会话或明文密钥。
 - 支持可选全局中继访问令牌 `RELAY_ACCESS_TOKEN`（查询参数 `?access=<token>` 或 `Authorization: Bearer <token>`）。
 
@@ -70,6 +73,48 @@ Android App ──WSS──▶ tether-relay (/ws/client) ◀──WSS── Mac 
 
 ---
 
+### 2.5 Bonjour / Android NSD
+
+Mac 的 `lan_enabled` 默认开启。Mac 首次启动直连时生成长期自签 ECDSA P-256 证书，证书及私钥经插件运行时密钥 `lan_tls_identity` 保存到 macOS Keychain。仅在条目不存在时创建，读取、解析或保存失败时停止 LAN 监听与广播，在插件界面告警，中继独立运行。关闭直连停止监听、广播、浏览及已有直连。
+
+| 发布方 | DNS-SD 类型 | 端口 | TXT 字段 |
+| --- | --- | --- | --- |
+| Mac | `_tether-mobile._tcp` | WSS 监听端口 | `v=1`、`host_id=<host_id>`、`name=<显示名>`、`fp=<证书指纹前16位>` |
+| 手机前台受邀页 | `_tether-phone._tcp` | HTTP 邀请端口 | `v=1`、`device_id=<device_id>`、`name=<显示名>` |
+
+两个 `name` 均沿 UTF-8 字符边界截断至最多 64 字节。证书指纹是服务端叶证书 DER 的 SHA-256 小写 hex。Mac 仅在 `popover` 或 `settings_section` 可见时浏览手机服务，最后一个槽位隐藏即停。按服务所属接口解析地址，排除回环、未指定地址和无效地址。TXT 和邀请中的指纹前缀仅供发现，不能据此信任证书或发送设备凭据。
+
+### 2.6 局域网直连
+
+手机主动连接 `wss://<ip>:<port>/ws/lan`，IPv6 地址加方括号。禁止明文回退。Mac 立即发送以下状态。
+
+```json
+{"type":"relay.host_status","host_id":"mac-test","online":true}
+```
+
+双方沿用 2.4 节的 `relay.ping`、`relay.pong` 和 `{"type":"relay.forward","payload":{...}}`。客户端无需发送 `conn_id`。每个 LAN 连接由 Mac 分配内部编号，客户端不能指定目标或上报其他客户端断开。LAN 消息及单帧同样按含信封的 UTF-8 字节数限制为 8 MiB，超限降级见文末。
+
+### 2.7 Mac 邀请手机
+
+方向 A 由手机发现 Mac 后直接发起配对。方向 B 由 Mac 发现手机后向解析出的 IP 和端口发送 HTTP `POST /tether/lan-invite`，超时 3 秒，`Content-Type: application/json`。请求不带授权头、设备令牌、中继凭据或私钥。
+
+```json
+{"v":1,"host_id":"mac-test","host_name":"工作室","lan_port":52401,"cert_fp_prefix":"abababababababab","os_version":"macOS 15.3","tether_version":"0.1.0"}
+```
+
+`lan_port` 是 Mac 的非零 u16 WSS 端口。Mac 只接受 HTTP/1.0 或 HTTP/1.1 的完整状态行，状态码必须恰为 `202`。其他状态码（包括其他 2xx）、格式错误或超时均视为邀请失败。
+
+| HTTP 响应 | 含义 |
+| --- | --- |
+| `202 Accepted` | 手机已受理邀请，等待用户确认，尚未配对。 |
+| `400 Bad Request` | 请求格式或参数无效，手机拒绝受理。 |
+| `409 Conflict` | 当前状态冲突，手机无法受理新邀请。 |
+| `429 Too Many Requests` | 邀请过于频繁，请稍后重试。 |
+
+HTTP 请求仅唤醒邀请界面。手机确认后向来源 Mac 主动拨号，按 4.1.1 节发起 `initiated_by="host"` 的请求。
+
+---
+
 ## 3. 扫码配对 URI 格式
 
 Mac 插件生成一次性 6–8 位配对码（有效期 5 分钟，使用后立即失效），拼接为 URI（供扫码或复制粘贴）：
@@ -118,6 +163,59 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
 ```json
 {"type": "auth.error", "code": "invalid_pair_code", "message": "配对码无效或已过期"}
 ```
+
+#### 4.1.1 首次局域网配对与老设备固定证书
+
+方向 A、方向 B 和已持有中继设备令牌但尚无 LAN Pin 的手机使用同一握手。首次连接不发送已有令牌。手机只在 LAN 的 `relay.forward.payload` 中发送以下请求，`initiated_by` 取 `phone`（默认）或 `host`，`nonce` 是新生成的 16 字节随机数编码为 32 位小写 hex。中继收到该请求时返回 `auth.error`，`code="forbidden"`。
+
+```json
+{"type":"auth.lan_request","device_id":"pixel","device_name":"Pixel","nonce":"00000000000000000000000000000003","initiated_by":"phone"}
+```
+
+Mac 返回待审状态并展示确认码。请求 ID 采用 `lan-req-<u64>`，绑定当前连接代次，单次有效。每个设备只保留最新请求，全局最多 5 条，满额返回 `unavailable`。断开即撤销。拒绝、超时和被新请求替换各返回 `auth.error`，错误码依次为 `lan_request_rejected`、`lan_request_expired`、`lan_request_superseded`。
+
+```json
+{"type":"auth.lan_pending","request_id":"lan-req-42","expires_in_sec":60}
+```
+
+**SAS 确认码**由双方独立计算。手机使用本次 TLS 握手实际收到的证书计算完整指纹。拼接以下五行，以单个 LF 分隔，末尾无换行，按 UTF-8 求 SHA-256。取摘要前四字节作大端无符号 u32，对 1,000,000 取余，左补零至六位，再以 `XXX-XXX` 显示。
+
+```text
+tether-lan-pair-v1
+{server_cert_sha256_lower_hex}
+{host_id}
+{device_id}
+{nonce_lower_hex}
+```
+
+固定向量使用 `ab` 重复 32 次作为指纹、`mac-test`、`pixel` 和上例 nonce。摘要前四字节为 `2b568865`，确认码为 `091-301`。两端显示一致且 Mac 用户同意后，写入设备记录并在原连接上回复。
+
+```json
+{
+  "type":"auth.paired",
+  "device_id":"pixel",
+  "device_token":"<32 字节随机令牌的 hex>",
+  "host_info":{"host_id":"mac-test","host_name":"工作室","os_version":"macOS 15.3","tether_version":"0.1.0","transport":"局域网直连"},
+  "cert_fingerprint":"abababababababababababababababababababababababababababababababab",
+  "relay_config":{"relay_url":"wss://relay.example.com","relay_access_token":null}
+}
+```
+
+手机核对 `cert_fingerprint` 与本次证书的 64 位小写 hex 指纹一致后保存完整 Pin 和新令牌。后续直连必须先校验完整 Pin 才能静默发出 `auth.hello` 或 `auth.probe`。不匹配时禁止向该连接发送旧凭据，重新固定须显式配对。
+
+扫码、LAN 同意、吊销串行更新设备记录。变更排队、写入和回滚期间，旧令牌继续有效，已认证连接照常接收事件和 RPC 回复。写入失败时保留旧记录。写入完成时若新配对连接已断开，Mac 先回滚到写入前的记录，再处理下一项变更。仅在吊销写入成功，或重配写入成功且新凭据已加入原配对连接的发送队列时，Mac 才撤销旧令牌，并向两条通道上的旧认证会话及等待握手的连接发送 `auth.error`（`invalid_device_token`）。
+
+#### 4.1.2 可选中继配置
+
+LAN 的 `auth.paired` 和已认证 TLS 连接的 `auth.ok`（LAN WSS 或 WSS 中继）可含 `relay_config`。明文 `ws://` 通道不下发配置，`ws://` 地址也绝不自动同步。
+
+| 值 | 手机处理 |
+| --- | --- |
+| `{"relay_url":"wss://relay.example.com","relay_access_token":"<token>"}` | 保存有效的 WSS 中继根地址及访问令牌。令牌为 `null` 表示该中继无需令牌。 |
+| 字段缺省或为 `null` | 保留已有配置。 |
+| `{"cleared":true}` | Mac 曾配置有效 WSS 中继且用户显式清空地址，删除本机保存的对应中继配置。 |
+
+`auth.ok` 不携带 `lan_cert_fingerprint` 或 `cert_fingerprint`，不得用它静默新增或替换证书 Pin。
 
 ### 4.2 令牌握手与断线补拉（`auth.hello`）
 - 手机 → Mac：
@@ -333,7 +431,9 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `plugins.webview_rpc({plugin_id,method,params?})` | 返回内层 WebView RPC 结果。events.subscribe 只替换当前连接的订阅。禁止转发 app.secrets_* 和 plugins.*。 |
 | `plugins.read_asset({plugin_id,path})` | `{mime_type,data_base64}`。仅 WebView 插件目录内不超过 4 MiB 的常规文件。拒绝绝对路径、父目录、NUL 和越界链接。 |
 
-每次认证成功分配递增的 `session_gen`。桥接在 `set_slot_visible`、`webview_activate`、`webview_rpc`、`dispatch_action`、`respond_dialog` 上强制注入内部 `surface_id = "{conn_id}:{session_gen}"`，忽略手机自填的同名字段。收到 `relay.client_disconnected`、设备被吊销或重新配对、同一连接重新握手、中继断开或更换时，桥接只释放旧代次的槽位、活跃 WebView、动作来源、面板状态及待处理表单。迟到的回复不能修改新代次。内部 `plugins.release_surface` 由桥接发送，手机无权调用。桥接进程退出由宿主统一回收。
+手机不可通过 `plugins.*` 操作 `mobile-bridge` 自身的配对管理界面。Mac 按挂载可见范围、传输通道和需要转换的 `bots` 能力分组，跳过空集合。仅中继使用 `relay.broadcast`，其中 `conn_ids` 及定向回复的 `conn_id` 均保留中继原始 UUID。LAN 为每个目标单独发出 `relay.forward`。中继断线或更换不清理 LAN，单个 LAN 断开不清理其他连接。
+
+每次认证成功分配递增的 `session_gen`。桥接在 `set_slot_visible`、`webview_activate`、`webview_rpc`、`dispatch_action`、`respond_dialog` 上强制注入内部 `surface_id`（`relay:{conn_id}:{session_gen}` 或 `lan:{编号}:{session_gen}`），忽略手机自填的同名字段。收到 `relay.client_disconnected`、设备被吊销或重新配对、同一连接重新握手、中继断开或更换时，桥接只释放旧代次的槽位、活跃 WebView、动作来源、面板状态及待处理表单。迟到的回复不能修改新代次。内部 `plugins.release_surface` 由桥接发送，手机无权调用。桥接进程退出由宿主统一回收。
 
 #### 事件和游标
 
@@ -365,6 +465,6 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 
 #### 传输边界
 
-含图片的 `plugins.dispatch_action` 在宿主 NDJSON 通道可使用 162 MiB 大帧。手机仍须遵守中继 8 MiB 单帧上限。
+含图片的 `plugins.dispatch_action` 在宿主 NDJSON 通道可使用 162 MiB 大帧。手机仍须遵守直连和中继的 8 MiB 单帧上限。
 
 Base64 编码前恰好 6 MiB 的图片会在编码后占满 8 MiB，无法再容纳 JSON 信封。桥接按实际序列化大小检查，超限 RPC 返回同一请求 ID 和 `payload_too_large`，连接保持可用。超限的临时事件改为向原接收方发送 toast。若认证回复因重放记录超限，桥接清空 missed_events，客户端按第 4.2 节从快照恢复。单独的快照也必须能装入一帧。

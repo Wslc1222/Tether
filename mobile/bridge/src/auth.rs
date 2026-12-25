@@ -19,6 +19,8 @@ pub(crate) fn token() -> Result<String, getrandom::Error> {
 pub(crate) struct Identity {
     pub host_id: String,
     pub host_key: String,
+    #[serde(default)]
+    pub had_secure_relay: bool,
 }
 
 impl Identity {
@@ -28,6 +30,7 @@ impl Identity {
         Ok(Self {
             host_id: format!("mac-{}", hex::encode(id)),
             host_key: token()?,
+            had_secure_relay: false,
         })
     }
 }
@@ -37,6 +40,15 @@ pub(crate) struct Device {
     pub id: String,
     pub name: String,
     pub token: String,
+}
+
+pub(crate) fn valid_device(id: &str, name: &str) -> bool {
+    !id.trim().is_empty()
+        && id.len() <= 128
+        && !id.chars().any(char::is_control)
+        && !name.trim().is_empty()
+        && name.len() <= 256
+        && !name.chars().any(char::is_control)
 }
 
 impl Device {

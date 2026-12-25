@@ -1,5 +1,6 @@
 package xyz.tether.mobile
 
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -394,4 +395,53 @@ fun decodeTimelineWindow(
     val start = (end - size).coerceAtLeast(0)
     val events = (start until end).map { WireJson.decodeFromJsonElement<SessionEvent>(array[it]) }
     return TimelineWindow(sessionId, events, hasOlder = start > 0, hasNewer = end < array.size)
+}
+
+/**
+ * 候选连接的 hello 游标在发送时冻结，中继仍可继续前进。
+ * 只有候选独立证明每一段连续，才可以把当前中继尚未处理的尾部应用一次。
+ */
+internal class LanCatchUp(private val stream: String?, since: Long, private val auth: AppFrame.Ok) {
+    private var cursor = minOf(since, auth.latestSeq)
+
+    init {
+        require(auth.latestSeq >= 0 && !stream.isNullOrBlank() && auth.streamId == stream) { "事件流已变更，保留中继，重连时从快照恢复" }
+        auth.missedEvents.forEach { advance(it) }
+        require(cursor == auth.latestSeq) { "局域网重放不完整" }
+    }
+
+    suspend fun awaitPromotion(
+        current: () -> EndpointState,
+        receive: suspend () -> AppFrame,
+    ): EndpointState? = withTimeoutOrNull(2_000) {
+        var result = promote(current())
+        while (result == null) {
+            val event = receive() as? AppFrame.Event ?: continue
+            if (!event.isLivePluginEvent) advance(event)
+            result = promote(current())
+        }
+        result
+    }
+
+    private fun advance(event: AppFrame.Event) {
+        require(event.seq == cursor + 1) { "局域网事件序号不连续" }
+        cursor = event.seq
+    }
+
+    private fun promote(current: EndpointState): EndpointState? {
+        val state = current.sessionState
+        require(state.streamId == stream && current.phase == ConnectionPhase.CONNECTED)
+        if (cursor < state.latestSeq) return null
+        // 追平阶段每帧后立即判断，额外的实时帧只可能与中继重叠。
+        val tail = auth.missedEvents.filter { it.seq > state.latestSeq }
+        val merged = tail.fold(state, SessionReducer::apply)
+        require(merged.latestSeq == cursor)
+        return current.copy(
+            authentication = current.authentication + 1,
+            hostInfo = auth.hostInfo.copy(transport = LAN_TRANSPORT),
+            rttMs = null,
+            error = null,
+            sessionState = merged.copy(pluginViews = emptyMap(), pendingSurfaces = emptyList()),
+        )
+    }
 }

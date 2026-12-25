@@ -196,8 +196,8 @@ internal fun SettingsScreen(
                 )
             }
             Text(
-                if (reconnectEnabled) "中继连接中断后自动重试，失败时逐步延长间隔"
-                else "中继连接中断后，可在「主机」页重新连接",
+                if (reconnectEnabled) "优先局域网直连，中继断开后自动重试"
+                else "连接中断后，可在「主机」页重新连接",
                 Modifier.padding(top = 8.dp),
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary,
@@ -215,7 +215,7 @@ internal fun SettingsScreen(
                 color = palette.textPrimary,
             )
             Text(
-                "移动端中继协议 v1",
+                "移动端协议 v1 · 局域网与中继",
                 Modifier.padding(top = 2.dp),
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary,

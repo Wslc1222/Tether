@@ -13,21 +13,56 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+enum class RelayConfigSource { MANUAL, SYNCED }
 
 @Serializable
 data class SavedHost(
-    val relay: String,
+    val relay: String? = null,
     val hostId: String,
-    val access: String?,
+    val access: String? = null,
     val deviceToken: String,
     val hostInfo: HostInfo,
+    val relaySource: RelayConfigSource = RelayConfigSource.MANUAL,
+    val lanCertFingerprint: String? = null,
+    val lastLanHost: String? = null,
+    val lastLanPort: Int? = null,
+    val legacyCopies: List<SavedHost> = emptyList(),
 ) {
-    val key: String get() = "$relay/$hostId"
+    val key: String get() = hostId
 
     override fun toString(): String = "SavedHost(key=$key, hostName=${hostInfo.hostName})"
 }
 
+internal fun SavedHost.syncRelay(config: JsonElement?, trusted: Boolean): SavedHost {
+    if (!trusted || config !is JsonObject) return this
+    if (config["cleared"] == JsonPrimitive(true)) {
+        return if (relaySource == RelayConfigSource.SYNCED && config.size == 1)
+            copy(relay = null, access = null) else this
+    }
+    val url = (config["relay_url"] as? JsonPrimitive)?.content ?: return this
+    val root = runCatching { relayRoot(url) }.getOrNull()?.takeIf { it.startsWith("wss://") } ?: return this
+    val token = when (val value = config["relay_access_token"]) {
+        JsonNull -> null
+        is JsonPrimitive -> value.takeIf { it.isString && it.content.all { c -> c in ' '..'~' } }?.content ?: return this
+        else -> return this
+    }
+    return copy(relay = root, access = token, relaySource = RelayConfigSource.SYNCED)
+}
+
+internal fun migrateHosts(records: List<SavedHost>, selected: String?): List<SavedHost> =
+    records.groupBy { it.hostId }.values.map { group ->
+        val main = group.firstOrNull { "${it.relay}/${it.hostId}" == selected } ?: group.first()
+        val conflicts = group.filter { it.deviceToken != main.deviceToken }
+        if (conflicts.isEmpty()) main else main.copy(legacyCopies = main.legacyCopies + conflicts)
+    }
+
 internal class HostStore(context: Context) {
+    private val settings = context.getSharedPreferences("tether-settings", Context.MODE_PRIVATE)
     private val file = AtomicFile(File(context.noBackupFilesDir, "paired-hosts.enc"))
     private val preferences = context.getSharedPreferences("relay-device", Context.MODE_PRIVATE)
     private val key by lazy {
@@ -66,7 +101,11 @@ internal class HostStore(context: Context) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, IV_SIZE))
         val plain = cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE)
-        return WireJson.decodeFromString(plain.decodeToString())
+        val records = WireJson.decodeFromString<List<SavedHost>>(plain.decodeToString())
+        val migrated = migrateHosts(records, settings.getString("selected-host", null))
+        if (records != migrated) save(migrated)
+        settings.migrateHostKeys(migrated)
+        return migrated
     }
 
     fun save(hosts: List<SavedHost>) {

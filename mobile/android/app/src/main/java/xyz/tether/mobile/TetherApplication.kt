@@ -88,3 +88,22 @@ internal class AppContainer(context: Context) {
         if (previous.notificationsEnabled && !next.notificationsEnabled) notifications.clear()
     }
 }
+
+// 旧通知与偏好键都使用 <relay 根地址>/<host_id>。
+internal fun String.stableHostId() = substringAfterLast('/')
+
+internal fun android.content.SharedPreferences.migrateHostKeys(hosts: List<SavedHost>) {
+    val selected = getString("selected-host", null)
+    val edits = edit()
+    if (selected != null && '/' in selected) edits.putString("selected-host", selected.stableHostId())
+    for (host in hosts) {
+        val old = "${host.relay}/${host.hostId}"
+        val session = "last-session:${host.key}"
+        val drawer = "drawer-expansion:${host.key}"
+        if (!contains(session) && contains("last-session:$old"))
+            edits.putString(session, getString("last-session:$old", null)).remove("last-session:$old")
+        if (!contains(drawer) && contains("drawer-expansion:$old"))
+            edits.putStringSet(drawer, getStringSet("drawer-expansion:$old", null)).remove("drawer-expansion:$old")
+    }
+    check(edits.commit()) { "无法迁移主机偏好" }
+}

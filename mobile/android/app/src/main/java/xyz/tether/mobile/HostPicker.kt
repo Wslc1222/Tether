@@ -78,6 +78,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Job
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -120,6 +122,94 @@ internal fun HostPicker(
     var pairing by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<SavedHost?>(null) }
+
+    val nearby by endpoint.nearby.collectAsStateWithLifecycle()
+    var invite by remember { mutableStateOf<LanMac?>(null) }
+    var verifying by remember { mutableStateOf<LanMac?>(null) }
+    var sas by remember { mutableStateOf<String?>(null) }
+    var verification by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(lifecycle, endpoint, mode, ready, storageError) {
+        if (mode == null && ready && storageError == null) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            try {
+                endpoint.acceptInvites(context) { mac ->
+                    if (pairing || invite != null || removing != null) false
+                    else {
+                        invite = mac
+                        true
+                    }
+                }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                onError("暂时无法接收 Mac 的局域网邀请")
+            } finally {
+                invite = null
+            }
+        }
+    }
+
+    fun verify(mac: LanMac, fromHost: Boolean) {
+        if (pairing) return
+        pairing = true
+        verifying = mac
+        invite = null
+        error = null
+        verification = scope.launch {
+            try {
+                onConnect(endpoint.pairLan(mac, fromHost) { sas = it })
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                onError(failure.message ?: "局域网验证失败")
+            } finally {
+                pairing = false
+                sas = null
+                verifying = null
+            }
+        }
+    }
+
+    invite?.let { mac ->
+        AlertDialog(
+            onDismissRequest = { invite = null },
+            title = { Text("收到局域网验证邀请") },
+            text = {
+                Text("${mac.info.hostName}（${mac.address.ip}）希望连接此手机。仅在你刚刚操作的 Mac 上核对确认码。")
+            },
+            confirmButton = { TextButton({ verify(mac, true) }) { Text("开始验证") } },
+            dismissButton = { TextButton({ invite = null }) { Text("拒绝") } },
+        )
+    }
+    verifying?.let { mac ->
+        AlertDialog(
+            onDismissRequest = { verification?.cancel() },
+            title = { Text("验证 ${mac.info.hostName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(sas ?: "正在连接…", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.headlineMedium)
+                    Text("请核对 Mac 上的确认码。仅在两端完全一致时，在 Mac 上点同意。")
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = { TextButton({ verification?.cancel() }) { Text("取消验证") } },
+        )
+    }
+
+    val nearbySection: @Composable () -> Unit = {
+        val available = nearby.values.filter { mac -> hosts.none { it.key == mac.info.hostId && it.lanCertFingerprint != null } }
+        TetherCard {
+            Text("附近的 Mac", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+            if (available.isEmpty()) Text("在同一 Wi-Fi 下开启 Mac 的手机远控，也可以从 Mac 发起邀请。",
+                style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+            for (mac in available) {
+                val upgrade = hosts.any { it.key == mac.info.hostId }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp), color = palette.hairline)
+                Text("${mac.info.hostName} · ${mac.address.ip}", color = palette.textBody)
+                TextButton({ verify(mac, false) }, enabled = !pairing && ready && storageError == null) {
+                    Text(if (upgrade) "发现局域网直连 · 验证后启用" else "通过局域网配对")
+                }
+            }
+        }
+    }
 
     LaunchedEffect(initialPairing) {
         if (initialPairing != null) {
@@ -322,6 +412,7 @@ internal fun HostPicker(
                                 color = palette.textSecondary,
                                 modifier = Modifier.padding(start = 2.dp),
                             )
+                            nearbySection()
                             // 宽屏常驻右栏默认展开粘贴表单，不劫持 Back 语义。
                             pairingCard(mode ?: PairMode.Paste)
                         }
@@ -330,7 +421,7 @@ internal fun HostPicker(
             }
         }
     } else {
-        val pairingItemIndex = 2 + if (ready && storageError == null && hosts.isEmpty()) 1 else hosts.size
+        val pairingItemIndex = 3 + if (ready && storageError == null && hosts.isEmpty()) 1 else hosts.size
         LaunchedEffect(mode, pairingItemIndex) {
             if (mode != null) listState.scrollToItem(pairingItemIndex)
         }
@@ -375,6 +466,7 @@ internal fun HostPicker(
                             onRemove = { removing = host },
                         )
                     }
+                    item(key = "nearby-macs") { nearbySection() }
                     item(key = "pairing") {
                         pairingCard(mode)
                     }
@@ -396,7 +488,7 @@ internal fun HostPicker(
             titleContentColor = palette.textPrimary,
             textContentColor = palette.textBody,
             title = { Text("删除 ${host.hostInfo.hostName}？") },
-            text = { Text("本机保存的配对凭据将被移除。重新连接时需要配对。") },
+            text = { Text("本机保存的配对凭据及旧副本将被移除。重新连接时需要配对。") },
             confirmButton = {
                 TextButton(
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -574,8 +666,8 @@ private fun PairedHostCard(
     val palette = TetherPalette
     val online = status?.online == true
     val metadata = listOfNotNull(
-        host.hostInfo.transport.takeIf { it.isNotBlank() },
-        status?.rttMs?.takeIf { online }?.let { "中继延迟 $it ms" },
+        status?.transport ?: host.hostInfo.transport.takeIf { it.isNotBlank() },
+        status?.rttMs?.takeIf { online }?.let { if (status.transport == LAN_TRANSPORT) "局域网延迟 $it ms" else "中继延迟 $it ms" },
         host.hostInfo.tetherVersion.takeIf { it.isNotBlank() }?.let { "Tether $it" },
     ).joinToString(" · ")
 
@@ -612,6 +704,10 @@ private fun PairedHostCard(
                 )
             }
         }
+        if (host.legacyCopies.isNotEmpty()) {
+            Text("已加密保留 ${host.legacyCopies.size} 份旧配对凭据副本", color = palette.textSecondary)
+        }
+        status?.warning?.let { Text(it, color = palette.errorText) }
         if (metadata.isNotEmpty()) {
             Text(metadata, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
         }

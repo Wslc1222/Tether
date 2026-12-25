@@ -1,3 +1,7 @@
+use crate::{
+    bonjour::Phones,
+    bridge::pairing::{Initiator, Request},
+};
 use serde_json::{json, Value};
 
 pub(crate) const OPEN_ACTION: &str = "open_pairing";
@@ -16,6 +20,11 @@ pub(crate) const SETTINGS_ACTION: &str = "open_settings";
 
 pub(crate) struct Panel<'a> {
     pub status: Status,
+    pub lan_status: &'a str,
+    pub lan_ready: bool,
+    pub lan_notice: Option<&'a str>,
+    pub approvals: &'a [Request],
+    pub phones: &'a Phones,
     pub host_id: Option<&'a str>,
     pub online_count: usize,
     pub can_pair: bool,
@@ -37,7 +46,9 @@ pub(crate) struct Device<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub online: bool,
-    pub revoking: bool,
+    pub lan: bool,
+    pub relay: bool,
+    pub updating: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -54,11 +65,11 @@ impl Status {
     fn label(self) -> &'static str {
         match self {
             Self::Online => "中继在线",
-            Self::Unconfigured => "未配置",
-            Self::InvalidAddress => "地址无效",
-            Self::Paused => "已暂停",
-            Self::Initializing => "等待初始化",
-            Self::Reconnecting => "重连中",
+            Self::Unconfigured => "中继未配置",
+            Self::InvalidAddress => "中继地址无效",
+            Self::Paused => "中继已暂停",
+            Self::Initializing => "中继等待初始化",
+            Self::Reconnecting => "中继重连中",
         }
     }
 
@@ -79,6 +90,46 @@ pub(crate) fn countdown(seconds: u64) -> Value {
 }
 
 impl Panel<'_> {
+    fn local_network(&self, compact: bool) -> Vec<Value> {
+        let mut rows = vec![json!({"kind":"row","align":"center","gap":"sm","children":[
+            {"kind":"badge","key":"lan-status","label":self.lan_status,"tone":if self.lan_ready {"success"} else {"muted"},"dot":true}
+        ]})];
+        if let Some(message) = self.lan_notice {
+            rows.push(json!({"kind":"alert","message":message}));
+        }
+        for request in self.approvals {
+            let id = &request.request_id;
+            let label = match request.initiator {
+                Initiator::Phone => "请求配对",
+                Initiator::Host => "响应邀请",
+            };
+            rows.push(json!({"kind":"box","key":id,"direction":"column","surface":"lane","tone":"warning","padding":"md","gap":"sm","children":[
+                {"kind":"text","style":"label","value":format!("{label} · {}",request.name),"truncate":true},
+                {"kind":"text","style":"heading","value":request.sas},
+                {"kind":"text","style":"caption","value":"请在 60 秒内核对手机上的确认码。一致后再同意远控。"},
+                {"kind":"row","gap":"sm","children":[
+                    {"kind":"button","label":"确认码一致，同意","action_id":format!("lan_allow:{id}"),"tone":"primary","size":"sm"},
+                    {"kind":"button","label":"拒绝","action_id":format!("lan_deny:{id}"),"tone":"secondary","size":"sm"}
+                ]}
+            ]}));
+        }
+        if self.lan_ready {
+            rows.push(json!({"kind":"text","style":"caption","tone":"muted","value":if self.phones.is_empty() {"在手机上打开配对页，即可发现或邀请附近手机。"} else {"附近手机"}}));
+            for (id, phone) in self
+                .phones
+                .iter()
+                .take(if compact { 4 } else { self.phones.len() })
+            {
+                rows.push(json!({"kind":"row","align":"center","gap":"sm","children":[
+                    {"kind":"text","value":phone.name,"truncate":true},
+                    {"kind":"spacer","size":"flex"},
+                    {"kind":"button","label":"邀请配对","tone":"secondary","size":"xs","action_id":format!("lan_invite:{id}")}
+                ]}));
+            }
+        }
+        rows
+    }
+
     fn relay_controls(&self, compact: bool) -> Vec<Value> {
         let mut controls = vec![];
         let active = matches!(self.status, Status::Online | Status::Reconnecting);
@@ -122,6 +173,11 @@ impl Panel<'_> {
                     ]}
                 ]}),
             ];
+            for (active, label) in [(device.lan, "局域网"), (device.relay, "中继")] {
+                if active {
+                    children.push(json!({"kind":"badge","tone":"success","label":label}));
+                }
+            }
             if !compact {
                 rows.push(json!({"kind": "divider"}));
                 if self.confirming == Some(device.id) {
@@ -132,8 +188,8 @@ impl Panel<'_> {
                     ]);
                 } else {
                     children.push(
-                        json!({"kind": "button", "label": if device.revoking {"吊销中"} else {"吊销"},
-                        "tone": "ghost", "size": "xs", "icon": "trash-2", "disabled": device.revoking,
+                        json!({"kind": "button", "label": if device.updating {"更新中"} else {"吊销"},
+                        "tone": "ghost", "size": "xs", "icon": "trash-2", "disabled": device.updating,
                         "action_id": format!("{REVOKE_PREFIX}{}", device.id)}),
                     );
                 }
@@ -150,7 +206,7 @@ impl Panel<'_> {
         let Some(pair) = &self.pair else {
             return json!({
                 "kind": "button", "key": "generate", "action_id": GENERATE_ACTION,
-                "label": "配对新手机", "icon": "plus", "tone": "primary", "size": "sm"
+                "label": "通过中继扫码配对", "icon": "plus", "tone": "primary", "size": "sm"
             });
         };
         let qr = match &pair.png {
@@ -222,12 +278,13 @@ impl Panel<'_> {
         if let Some(notice) = self.notice {
             children.push(json!({"kind": "alert", "message": notice}));
         }
+        children.extend(self.local_network(true));
         children.extend(self.device_rows(true));
         if self.can_pair {
             children.extend([
                 json!({"kind": "divider"}),
                 json!({"kind": "button", "key": "generate", "tone": "primary",
-                "icon": "plus", "label": "配对新手机", "full_width": true, "action_id": OPEN_ACTION}),
+                "icon": "plus", "label": "通过中继扫码配对", "full_width": true, "action_id": OPEN_ACTION}),
             ]);
         } else if matches!(self.status, Status::Unconfigured) {
             children.push(json!({"kind": "button", "tone": "secondary", "label": "配置中继", "action_id": SETTINGS_ACTION}));
@@ -263,10 +320,11 @@ impl Panel<'_> {
             json!({"kind": "box", "key": "connection", "direction": "row", "align": "center",
             "border": true, "radius": "lg", "padding": "lg", "gap": "sm", "wrap": true, "children": summary}),
         ];
+        children.extend(self.local_network(false));
         if let Some(notice) = self.notice {
             children.push(json!({"kind": "alert", "key": "notice", "message": notice}));
         } else if matches!(self.status, Status::Unconfigured) {
-            children.push(json!({"kind": "text", "style": "caption", "tone": "muted", "value": "填写下方中继地址后即可配对。"}));
+            children.push(json!({"kind": "text", "style": "caption", "tone": "muted", "value": "如需外网访问，可在下方配置中继。"}));
         }
         if self.can_pair {
             children.push(
@@ -293,7 +351,19 @@ mod tests {
         ))
         .unwrap();
         let validator = jsonschema::draft202012::new(&schema).unwrap();
+        let phones = Phones::from([(
+            "test".into(),
+            crate::bonjour::Phone {
+                name: "测试手机".into(),
+                addr: "192.168.1.2:1234".parse().unwrap(),
+            },
+        )]);
         let empty = Panel {
+            lan_status: "局域网已关闭",
+            lan_ready: false,
+            lan_notice: Some("钥匙串不可用"),
+            approvals: &[],
+            phones: &Phones::new(),
             status: Status::Unconfigured,
             host_id: None,
             online_count: 0,
@@ -305,6 +375,11 @@ mod tests {
             notice: None,
         };
         let paired = Panel {
+            lan_status: "局域网直连可用",
+            lan_ready: true,
+            lan_notice: None,
+            approvals: &[],
+            phones: &phones,
             status: Status::Online,
             host_id: Some("mac-123456"),
             online_count: 1,
@@ -322,13 +397,17 @@ mod tests {
                     id: "first",
                     name: "Pixel",
                     online: true,
-                    revoking: false,
+                    lan: true,
+                    relay: true,
+                    updating: false,
                 },
                 Device {
                     id: "second",
                     name: "Galaxy",
                     online: false,
-                    revoking: true,
+                    lan: false,
+                    relay: false,
+                    updating: true,
                 },
             ],
             notice: Some("无法保存配对记录"),

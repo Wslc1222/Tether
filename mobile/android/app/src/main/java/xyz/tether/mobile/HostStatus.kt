@@ -260,7 +260,7 @@ private fun HostOverviewCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             HostMetric(
-                label = "中继延迟",
+                label = if (host?.transport == LAN_TRANSPORT) "局域网延迟" else "中继延迟",
                 value = connection.rttMs?.let { "$it ms" } ?: "—",
                 modifier = Modifier.weight(1f),
                 numeric = true,

@@ -1,6 +1,8 @@
 mod auth;
+mod bonjour;
 mod bridge;
 mod feed;
+mod lan;
 mod qr;
 mod relay;
 mod snapshot;
@@ -48,6 +50,14 @@ async fn run() -> io::Result<()> {
             }
             Some(event) = bridge.relay_events.recv() => {
                 bridge.relay_event(event);
+                false
+            }
+            Some(event) = bridge.lan_events.recv() => {
+                bridge.relay_event(event);
+                false
+            }
+            Some(result) = bridge.invites.join_next(), if !bridge.invites.is_empty() => {
+                bridge.invite_result(matches!(result, Ok(true)));
                 false
             }
             Some(result) = bridge.uploads.join_next(), if !bridge.uploads.is_empty() => {

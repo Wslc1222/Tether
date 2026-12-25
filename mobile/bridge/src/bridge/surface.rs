@@ -54,14 +54,17 @@ impl Surface {
 
 impl Target {
     pub(super) fn surface_id(&self) -> String {
-        format!("{}:{}", self.conn_id, self.session_gen)
+        match &self.conn_id {
+            ConnKey::Lan(id) => format!("lan:{id}:{}", self.session_gen),
+            ConnKey::Relay(id) => format!("relay:{id}:{}", self.session_gen),
+        }
     }
 }
 
 impl Bridge {
     pub(super) fn authenticate_surface(
         &mut self,
-        conn_id: String,
+        conn_id: ConnKey,
         device_id: String,
         supports_bots: bool,
     ) {
@@ -77,7 +80,7 @@ impl Bridge {
         self.authenticated.insert(conn_id, device_id);
     }
 
-    pub(super) fn target(&self, conn_id: String) -> Target {
+    pub(super) fn target(&self, conn_id: ConnKey) -> Target {
         Target {
             session_gen: self.surfaces.get(&conn_id).map_or(0, |s| s.session_gen),
             conn_id,
@@ -204,9 +207,14 @@ impl Bridge {
         ));
     }
 
-    pub(super) fn disconnect(&mut self, conn: &str) -> bool {
+    pub(super) fn disconnect(&mut self, conn: &ConnKey) -> bool {
         if let Some(surface) = self.surfaces.remove(conn) {
-            let surface_id = format!("{conn}:{}", surface.session_gen);
+            let surface_id = Target {
+                conn_id: conn.clone(),
+                socket: self.socket,
+                session_gen: surface.session_gen,
+            }
+            .surface_id();
             for (plugin, slots) in surface.slots {
                 for slot in slots {
                     self.hide_slot(&surface_id, &plugin, &slot);
@@ -228,11 +236,15 @@ impl Bridge {
         if event == "plugins.webview_event" || event == "plugins.surface_event" {
             let surface = data.as_object_mut().and_then(|v| v.remove("surface_id"));
             if let Some(Value::String(surface)) = surface {
-                let Some((conn, _)) = surface.rsplit_once(':') else {
+                let Some(conn) = self
+                    .surfaces
+                    .keys()
+                    .find(|key| self.target((*key).clone()).surface_id() == surface)
+                else {
                     return;
                 };
                 let target = self.target(conn.to_owned());
-                if target.surface_id() == surface && self.is_authenticated(&target) {
+                if self.is_authenticated(&target) {
                     if !self.surfaces[conn].supports_bots
                         && data["kind"] == "navigate"
                         && data["params"]["view"] == "bot_web"
@@ -264,26 +276,8 @@ impl Bridge {
             _ => return,
         };
         let all = slot.is_none() && matches!(data["kind"].as_str(), Some("toast" | "command_tab"));
-        let ids: Vec<_> = self
-            .authenticated
-            .iter()
-            .filter(|(conn, device)| {
-                Some(*device) != self.saving_device.as_ref()
-                    && (all
-                        || self
-                            .surfaces
-                            .get(*conn)
-                            .is_some_and(|s| s.mounted(plugin, slot)))
-            })
-            .map(|(conn, _)| conn)
-            .collect();
-        if !ids.is_empty() {
-            self.send(json!({
-                "type":"relay.broadcast",
-                "conn_ids":ids,
-                "payload":{"type":"event","seq":0,"event":event,"data":data}
-            }));
-        }
+        let payload = json!({"type":"event","seq":0,"event":event,"data":data});
+        self.broadcast(payload, false, |s| all || s.mounted(plugin, slot));
     }
 }
 
@@ -300,8 +294,8 @@ mod tests {
         };
         let mut pending = None;
         for conn in ["first", "second", "late"] {
-            bridge.authenticate_surface(conn.into(), conn.into(), true);
-            let target = bridge.target(conn.into());
+            bridge.authenticate_surface(ConnKey::Relay(conn.into()), conn.into(), true);
+            let target = bridge.target(ConnKey::Relay(conn.into()));
             for (method, params) in [
                 (
                     "plugins.set_slot_visible",
@@ -339,13 +333,13 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(releases(&bridge, "first:1"), 2);
-        assert_eq!(releases(&bridge, "second:2"), 0);
+        assert_eq!(releases(&bridge, "relay:first:1"), 2);
+        assert_eq!(releases(&bridge, "relay:second:2"), 0);
         bridge.relay_event(relay::Event::Disconnected);
         bridge.host_frame(pending.unwrap());
-        assert_eq!(releases(&bridge, "first:1"), 2);
-        assert_eq!(releases(&bridge, "second:2"), 2);
-        assert_eq!(releases(&bridge, "late:3"), 2);
+        assert_eq!(releases(&bridge, "relay:first:1"), 2);
+        assert_eq!(releases(&bridge, "relay:second:2"), 2);
+        assert_eq!(releases(&bridge, "relay:late:3"), 2);
         assert!(bridge.surfaces.is_empty());
     }
 
@@ -358,8 +352,8 @@ mod tests {
         };
         let mount =
             |bridge: &mut Bridge| {
-                bridge.authenticate_surface("phone".into(), "device".into(), true);
-                let target = bridge.target("phone".into());
+                bridge.authenticate_surface(ConnKey::Relay("phone".into()), "device".into(), true);
+                let target = bridge.target(ConnKey::Relay("phone".into()));
                 bridge.mobile_rpc(target.clone(),Id::Number(1),"plugins.set_slot_visible".into(),
                 json!({"plugin_id":"demo","slot":"main_view","visible":true,"surface_id":"spoof"}));
                 let Some(Frame::Request { id, params, .. }) = bridge.outbox.pop() else {
@@ -377,13 +371,13 @@ mod tests {
                 )
             };
         let (old, old_reply) = mount(&mut bridge);
-        bridge.disconnect("phone");
+        bridge.disconnect(&ConnKey::Relay("phone".into()));
         let (new, new_reply) = mount(&mut bridge);
         assert_ne!(old.surface_id(), new.surface_id());
         bridge.host_frame(new_reply);
         assert_eq!(rx.try_recv().unwrap()["payload"]["ok"], true);
         bridge.host_frame(old_reply);
-        assert!(bridge.surfaces["phone"].mounted("demo", Some("main_view")));
+        assert!(bridge.surfaces[&ConnKey::Relay("phone".into())].mounted("demo", Some("main_view")));
         assert!(bridge.outbox.iter().all(
             |f| matches!(f,Frame::Event{params,..} if params["surface_id"]==old.surface_id())
         ));

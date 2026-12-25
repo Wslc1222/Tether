@@ -95,7 +95,12 @@ fn bundled_manifest_is_valid_and_discoverable() {
             ("relay_access_token", SettingKind::Text, true),
             ("host_name", SettingKind::Text, false),
             ("auto_connect", SettingKind::Boolean, false),
+            ("lan_enabled", SettingKind::Boolean, false),
         ]
+    );
+    assert_eq!(
+        plugin.settings_values.get("lan_enabled"),
+        Some(&json!(true))
     );
     assert_eq!(
         plugin.settings_values.get("auto_connect"),

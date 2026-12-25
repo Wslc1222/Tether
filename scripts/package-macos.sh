@@ -52,6 +52,19 @@ rsync -a --exclude='__pycache__/' --exclude='*.py[co]' --exclude='.pytest_cache/
     --exclude='.DS_Store' --exclude='.AppleDouble/' --exclude='._*' \
     plugins/ "$contents/Resources/plugins/"
 
+# 在暂存目录覆盖开发时的旧桥接程序，不改动源码树。
+bridge_binary=$(
+    MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --manifest-path mobile/bridge/Cargo.toml --message-format=json-render-diagnostics |
+        python3 -c '
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("executable") and message["target"]["name"] == "tether-mobile-bridge":
+        print(message["executable"])
+'
+)
+install -m 755 "$bridge_binary" "$contents/Resources/plugins/mobile-bridge/tether-mobile-bridge"
+
 # 使用 CoreGraphics 绘制各尺寸，并将 PNG 图层写入同一个 ICNS 容器。
 swift -module-cache-path "$staging_dir/module-cache" - "$contents/Resources/AppIcon.icns" <<'SWIFT'
 import CoreGraphics
@@ -164,6 +177,13 @@ cat > "$contents/Info.plist" <<'PLIST'
     <string>0.1.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>发现附近的手机，邀请配对并通过局域网加密直连这台 Mac。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_tether-mobile._tcp</string>
+        <string>_tether-phone._tcp</string>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

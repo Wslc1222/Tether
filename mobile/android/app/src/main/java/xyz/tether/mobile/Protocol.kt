@@ -20,6 +20,19 @@ val WireJson = Json {
     coerceInputValues = true
 }
 
+internal fun relayRoot(relay: String): String {
+    val root = relay.trim().removeSuffix("/")
+    val uri = runCatching { URI(root) }.getOrNull()
+    val scheme = uri?.scheme?.lowercase()
+    require(
+        uri != null && (scheme == "wss" || scheme == "ws") &&
+            uri.host != null && uri.rawUserInfo == null && uri.rawQuery == null &&
+            uri.rawFragment == null && uri.rawPath.isNullOrEmpty() &&
+            (uri.port == -1 || uri.port in 1..65535),
+    ) { "请输入 wss:// 或 ws:// 开头的中继根地址" }
+    return scheme + root.substring(uri.scheme.length)
+}
+
 class PairingRequest private constructor(
     val relay: String,
     val hostId: String,
@@ -62,21 +75,13 @@ class PairingRequest private constructor(
             name: String? = null,
             access: String? = null,
         ): PairingRequest {
-            val root = relay.trim().removeSuffix("/")
-            val uri = runCatching { URI(root) }.getOrNull()
-            val scheme = uri?.scheme?.lowercase()
-            require(
-                uri != null && (scheme == "wss" || scheme == "ws") &&
-                    uri.host != null && uri.rawUserInfo == null && uri.rawQuery == null &&
-                    uri.rawFragment == null && uri.rawPath.isNullOrEmpty() &&
-                    (uri.port == -1 || uri.port in 1..65535),
-            ) { "请输入 wss:// 或 ws:// 开头的中继根地址" }
+            val root = relayRoot(relay)
             val id = hostId.trim()
             val validatedCode = code.trim()
             require(hostPattern.matches(id)) { "主机 ID 需要 6–64 位字母、数字、下划线或连字符" }
             require(codePattern.matches(validatedCode)) { "配对码需要 6–8 位字母或数字" }
             return PairingRequest(
-                scheme + root.substring(uri.scheme.length),
+                root,
                 id,
                 validatedCode,
                 name?.trim()?.takeIf(String::isNotEmpty),
@@ -132,11 +137,29 @@ sealed interface AppFrame {
     ) : AppFrame
 
     @Serializable
+    @SerialName("auth.lan_request")
+    data class LanRequest(
+        @SerialName("device_id") val deviceId: String,
+        @SerialName("device_name") val deviceName: String,
+        val nonce: String,
+        @SerialName("initiated_by") val initiatedBy: String,
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.lan_pending")
+    data class LanPending(
+        @SerialName("request_id") val requestId: String,
+        @SerialName("expires_in_sec") val expiresInSec: Int,
+    ) : AppFrame
+
+    @Serializable
     @SerialName("auth.paired")
     data class Paired(
         @SerialName("device_id") val deviceId: String,
         @SerialName("device_token") val deviceToken: String,
         @SerialName("host_info") val hostInfo: HostInfo,
+        @SerialName("cert_fingerprint") val certFingerprint: String? = null,
+        @SerialName("relay_config") val relayConfig: JsonElement? = null,
     ) : AppFrame
 
     @Serializable
@@ -178,6 +201,7 @@ sealed interface AppFrame {
         @Serializable(with = MissedEventsSerializer::class)
         val missedEvents: List<Event> = emptyList(),
         @SerialName("stream_id") val streamId: String? = null,
+        @SerialName("relay_config") val relayConfig: JsonElement? = null,
     ) : AppFrame
 
     @Serializable

@@ -3,18 +3,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_with_config, WebSocketStream};
 use url::Url;
 
-const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024; // 中继接收上限。
+pub(crate) const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024; // 中继接收上限。
 const MAX_INCOMING_BYTES: usize = MAX_WIRE_BYTES + 4096; // 中继转给宿主时会补充 conn_id。
-const OUTGOING_CAPACITY: usize = 64;
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const OUTGOING_CAPACITY: usize = 64;
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -55,11 +55,28 @@ pub(crate) fn parse_url(value: &str) -> Option<Url> {
     .then_some(url)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ConnKey {
+    Relay(String),
+    Lan(u64),
+}
+
 pub(crate) enum Event {
-    Ready { outgoing: mpsc::Sender<Value> },
+    LanReady {
+        id: u64,
+        outgoing: mpsc::Sender<Value>,
+    },
+    Ready {
+        outgoing: mpsc::Sender<Value>,
+    },
     Disconnected,
-    ClientDisconnected { conn_id: String },
-    Forward { conn_id: String, payload: Value },
+    ClientDisconnected {
+        conn_id: ConnKey,
+    },
+    Forward {
+        conn_id: ConnKey,
+        payload: Value,
+    },
 }
 
 #[derive(Deserialize)]
@@ -70,14 +87,15 @@ enum RelayFrame {
     #[serde(rename = "relay.client_disconnected")]
     ClientDisconnected { conn_id: String },
     #[serde(rename = "relay.forward")]
-    Forward { conn_id: String, payload: Value },
+    Forward {
+        conn_id: Option<String>,
+        payload: Value,
+    },
     #[serde(rename = "relay.ping")]
     Ping { ts: u64 },
     #[serde(other)]
     Other,
 }
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
     let endpoint = config.endpoint();
@@ -114,7 +132,7 @@ pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
             if incoming.send(Event::Ready { outgoing }).await.is_err() {
                 return;
             }
-            serve(socket, queued, &incoming).await;
+            serve(socket, queued, &incoming, None).await;
             if incoming.send(Event::Disconnected).await.is_err() {
                 return;
             }
@@ -129,10 +147,11 @@ pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
     }
 }
 
-async fn serve(
-    mut socket: Socket,
+pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: WebSocketStream<S>,
     mut queued: mpsc::Receiver<Value>,
     incoming: &mpsc::Sender<Event>,
+    lan: Option<u64>,
 ) {
     let mut last_received = Instant::now();
     let mut heartbeats = interval_at(last_received + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -159,8 +178,15 @@ async fn serve(
                 last_received = Instant::now();
                 let event = match message {
                     Message::Text(text) => match serde_json::from_str(&text) {
-                        Ok(RelayFrame::Forward { conn_id, payload }) => Event::Forward { conn_id, payload },
-                        Ok(RelayFrame::ClientDisconnected { conn_id }) => Event::ClientDisconnected { conn_id },
+                        Ok(RelayFrame::Forward { conn_id, payload }) => {
+                            let conn_id = match (lan, conn_id) {
+                                (Some(id), _) => ConnKey::Lan(id),
+                                (None, Some(id)) => ConnKey::Relay(id),
+                                _ => continue,
+                            };
+                            Event::Forward { conn_id, payload }
+                        }
+                        Ok(RelayFrame::ClientDisconnected { conn_id }) if lan.is_none() => Event::ClientDisconnected { conn_id: ConnKey::Relay(conn_id) },
                         Ok(RelayFrame::Ping { ts }) => {
                             let pong = json!({"type": "relay.pong", "ts": ts, "relay_ts": timestamp_ms()});
                             if !send(&mut socket, pong).await {
@@ -195,12 +221,12 @@ async fn serve(
     }
 }
 
-async fn send(socket: &mut Socket, mut frame: Value) -> bool {
+fn encode(mut frame: Value) -> Option<String> {
     // 按带中继信封的实际 UTF-8 字节数计量，Base64 后的文件可能超过单帧上限。
     let mut text = frame.to_string();
     if text.len() > MAX_WIRE_BYTES {
         let payload = &mut frame["payload"];
-        let message = "响应超过中继 8 MiB 单帧上限";
+        let message = "响应超过 8 MiB 单帧上限";
         match payload["type"].as_str() {
             Some("rpc.res") => {
                 *payload = json!({"type":"rpc.res","id":payload["id"],"ok":false,
@@ -211,13 +237,23 @@ async fn send(socket: &mut Socket, mut frame: Value) -> bool {
                     "data":{"plugin_id":payload["data"]["plugin_id"],"kind":"toast","params":{"message":message}}});
             }
             Some("auth.ok") => payload["missed_events"] = json!([]),
-            _ => return false,
+            _ => return None,
         }
         text = frame.to_string();
         if text.len() > MAX_WIRE_BYTES {
-            return false;
+            return None;
         }
     }
+    Some(text)
+}
+
+pub(crate) async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    frame: Value,
+) -> bool {
+    let Some(text) = encode(frame) else {
+        return false;
+    };
     matches!(
         timeout(IO_TIMEOUT, socket.send(Message::Text(text.into()))).await,
         Ok(Ok(()))
@@ -289,7 +325,7 @@ mod tests {
                 let Some(Event::Forward { conn_id, payload }) = events.recv().await else {
                     panic!("expected a forwarded payload");
                 };
-                assert_eq!(conn_id, "conn");
+                assert_eq!(conn_id, ConnKey::Relay("conn".into()));
                 assert_eq!(payload, json!({"request": reply}));
                 let response = json!({"type": "relay.forward", "conn_id": "conn", "payload": {"response": reply}});
                 outgoing.send(response.clone()).await.unwrap();
@@ -304,5 +340,32 @@ mod tests {
         .expect("relay did not reconnect");
 
         worker.abort();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wire_limit_includes_envelope_and_multibyte_text() {
+    let frame =
+        json!({"type":"relay.forward","payload":{"type":"rpc.res","id":"r","ok":true,"result":""}});
+    let remaining = MAX_WIRE_BYTES - frame.to_string().len();
+    let mut full = frame;
+    full["payload"]["result"] = Value::String("a".repeat(remaining));
+    let text = encode(full).unwrap();
+    assert_eq!(text.len(), MAX_WIRE_BYTES);
+    let large = "字".repeat(MAX_WIRE_BYTES / 3);
+    for payload in [
+        json!({"type":"rpc.res","id":"r","result":large}),
+        json!({"type":"auth.ok","missed_events":[large]}),
+        json!({"type":"event","seq":0,"data":{"plugin_id":"demo","view":large}}),
+    ] {
+        let text = encode(json!({"type":"relay.forward","payload":payload})).unwrap();
+        let result: Value = serde_json::from_str(&text).unwrap();
+        let small = &result["payload"];
+        match payload["type"].as_str().unwrap() {
+            "rpc.res" => assert_eq!(small["error"]["code"], "payload_too_large"),
+            "auth.ok" => assert_eq!(small["missed_events"], json!([])),
+            _ => assert_eq!(small["data"]["kind"], "toast"),
+        }
     }
 }

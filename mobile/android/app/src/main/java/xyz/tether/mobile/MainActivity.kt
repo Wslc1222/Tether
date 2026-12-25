@@ -97,6 +97,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        app.endpoint.foreground(true)
+    }
+
+    override fun onStop() {
+        app.endpoint.foreground(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleLaunch(intent)
@@ -139,6 +149,8 @@ class MainActivity : ComponentActivity() {
         var draftVersion by rememberSaveable { mutableStateOf(0) }
         var resolvedTarget by rememberSaveable { mutableStateOf(false) }
         val hostKey = connection.hostKey
+        val warning = statuses[hostKey]?.warning
+        LaunchedEffect(hostKey, warning) { warning?.let(onError) }
         var restoring by remember(hostKey) { mutableStateOf(false) }
         var restoreError by remember(hostKey) { mutableStateOf<String?>(null) }
         var restoreAttempt by remember(hostKey) { mutableStateOf(0) }
@@ -196,7 +208,7 @@ class MainActivity : ComponentActivity() {
             val target = conversations.sessionTarget
             if (target != null) {
                 conversations.sessionTarget = null
-                val host = hosts.firstOrNull { it.key == target.hostKey }
+                val host = hosts.firstOrNull { it.key == target.hostKey.stableHostId() }
                 if (host == null) {
                     onError("此通知对应的主机已移除，请重新配对。")
                 } else {

@@ -4,7 +4,7 @@ name = "手机远控"
 version = "0.1.0"
 entry = "./tether-mobile-bridge"
 activation = "startup"
-description = "通过中继将配对手机连接到这台 Mac。"
+description = "通过局域网直连或中继将配对手机连接到这台 Mac。"
 icon = "smartphone"
 remote_surface = true
 subscribe = ["*", "plugins"]
@@ -48,4 +48,10 @@ placeholder = "本机主机名"
 key = "auto_connect"
 kind = "boolean"
 label = "自动连接中继"
+default = true
+
+[[settings]]
+key = "lan_enabled"
+kind = "boolean"
+label = "允许局域网发现与加密直连"
 default = true

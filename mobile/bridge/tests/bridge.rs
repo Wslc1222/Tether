@@ -209,7 +209,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         "data_dir": data.path(),
         "cache_dir": data.path(),
         "app": {},
-        "settings": {"relay_url": relay_url, "host_name": "开发 Mac", "relay_access_token": "a b?c", "auto_connect": true},
+        "settings": {"lan_enabled":false, "relay_url": relay_url, "host_name": "开发 Mac", "relay_access_token": "a b?c", "auto_connect": true},
         "snapshot": {
             "workspaces": [{"id":"w1"},{"id":"w2"},{"id":"w3","name":"Archives"}],
             "workspace_groups": [], "runners": [{"id":"codex"},{"id":"agy"}], "accounts": [],
@@ -765,7 +765,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     host.find("paused", |frame| {
         render(frame, "popover")
             && node(&frame["params"]["root"], "relay-status")
-                .is_some_and(|n| n["value"] == "已暂停")
+                .is_some_and(|n| n["value"] == "中继已暂停")
     })
     .await;
     host.event("ui.action", json!({"action_id":"reconnect_relay"}))
@@ -996,10 +996,13 @@ async fn start_remote_host(root: &std::path::Path) -> (tether_plugins::PluginHos
     );
     host.save_plugin_settings(
         "mobile-bridge",
-        [(
-            "relay_url".into(),
-            json!(format!("ws://{}", listener.local_addr().unwrap())),
-        )]
+        [
+            ("lan_enabled".into(), json!(false)),
+            (
+                "relay_url".into(),
+                json!(format!("ws://{}", listener.local_addr().unwrap())),
+            ),
+        ]
         .into(),
     )
     .unwrap();
