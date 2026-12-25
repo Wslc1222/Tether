@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tether Studio · 桌面方案对比</title>
+<script src="icons.js"></script>
+<style>
+*{box-sizing:border-box}
+body{--strong:#08786d;background:#f2f5f8;color:#16212e;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;margin:0;-webkit-font-smoothing:antialiased}
+body:before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(ellipse at 5% 28%,#c5eee77d,transparent 48%),radial-gradient(ellipse at 88% 26%,#d5ceff72,transparent 50%)}
+main{width:min(92vw,1520px);margin:auto;min-height:100vh;display:flex;flex-direction:column;justify-content:center;padding:24px 0}
+header,footer,.row,a,button,small{display:flex;align-items:center;gap:10px}
+header{font-weight:700;font-size:20px;letter-spacing:-.6px}
+header span{font-weight:460;color:#556173}
+small,footer{font-size:13px;color:#566274;letter-spacing:0;font-weight:500}
+small{margin-left:auto}
+small:before{content:"";background:#169979;box-shadow:0 0 0 4px #12967617;width:7px;height:7px;border-radius:50%}
+h1{letter-spacing:-1.8px;font-size:clamp(32px,3.1vw,52px);line-height:1.2;margin:clamp(22px,3vh,64px) 0 12px}
+p{margin:0;color:#536072}
+section{display:grid;grid-template-columns:1fr 1fr;gap:2vw;margin:clamp(20px,2.6vh,42px) 0 24px}
+article{min-width:0;overflow:hidden;border-radius:26px;background:#ffffffef;box-shadow:inset 0 1px white,0 1px 2px #121f3212,0 10px 28px #1423340d,0 20px 55px #1423340a}
+article+article{--strong:#6447bb}
+.shot{position:relative;display:block;margin:10px;border-radius:18px;overflow:hidden;aspect-ratio:1.6;box-shadow:0 3px 12px #11182712;background:#e1eee9}
+iframe{display:block;width:1280px;height:800px;transform-origin:top left;border:0;pointer-events:none}
+iframe:fullscreen{width:100%;height:100%;transform:none!important;pointer-events:auto}
+.meta{padding:12px 26px 24px}
+b{color:var(--strong);font-size:12px;letter-spacing:1.4px}
+h2{font-size:25px;margin:2px 0 5px;letter-spacing:-.6px}
+.meta p{font-size:14px;min-height:46px}
+a,button{color:inherit;text-decoration:none;font:inherit;cursor:pointer;transition:transform .24s cubic-bezier(.2,.89,.28,1.11)}
+.row{margin-top:18px}
+.row a,button{border:0;border-radius:13px;padding:10px 18px;font-weight:560;font-size:14px}
+.row a{background:var(--strong);color:white;box-shadow:inset 0 1px #ffffff40,0 4px 10px #11243922}
+button{background:#f0f3f6}
+a:hover,button:hover{transform:translateY(-2px)}
+a:active,button:active{transform:scale(.98)}
+footer{justify-content:space-between}
+kbd{font:inherit;color:#19283b;background:white;padding:2px 8px;border-radius:7px;box-shadow:0 1px 3px #0002}
+@media(max-height:840px){
+ main{padding:18px 0}h1{margin:18px 0 6px}section{margin:18px 0}.meta{padding:7px 24px 19px}.row{margin-top:12px}
+}
+@media(max-width:920px){section{grid-template-columns:1fr}footer{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<main>
+<header>Tether <span>Studio</span><small>桌面原型　/　离线体验</small></header>
+<h1>同一轮迭代，两种工作方式</h1>
+<p>从一段会话深入代码，或从整个团队调度任务。两套原型共用「输入舱改版」的模拟数据。</p>
+<section>
+<article>
+<a class="shot" href="s1.html" aria-label="进入光层工坊"><iframe title="光层工坊界面" src="s1.html" allowfullscreen tabindex="-1"></iframe></a>
+<div class="meta">
+<b>S1　/　LAYERED ATELIER</b>
+<h2>光层工坊</h2>
+<p>以对话为中心。收起工作区，把变更、用量或文件预览放到右侧，在输入舱上方直接审批。</p>
+<div class="row"><a href="s1.html">进入工坊</a><button>全屏体验</button></div>
+</div>
+</article>
+<article>
+<a class="shot" href="s2.html" aria-label="进入指令中枢"><iframe title="指令中枢界面" src="s2.html" allowfullscreen tabindex="-1"></iframe></a>
+<div class="meta">
+<b>S2　/　FLUID COMMAND OS</b>
+<h2>指令中枢</h2>
+<p>以并行任务为中心。用顶部任务栈切换焦点，右侧透镜自动关联插件，随时唤出指挥舱调度成员。</p>
+<div class="row"><a href="s2.html">进入中枢</a><button>全屏体验</button></div>
+</div>
+</article>
+</section>
+<footer><span><kbd>⌘ K</kbd> 搜索与切换　　<kbd>Esc</kbd> 收起浮层</span><span>右上角「外观」可实时调整主题、重点色与动效</span></footer>
+</main>
+<script>
+document.querySelector('header').insertAdjacentHTML('afterbegin',logo)
+for(const card of document.querySelectorAll('article')){
+  const frame=card.querySelector('iframe')
+  const shot=card.querySelector('.shot')
+  const button=card.querySelector('button')
+  card.querySelector('.row a').insertAdjacentHTML('beforeend',icon('jump',16))
+  button.insertAdjacentHTML('afterbegin',icon('expand',15))
+  new ResizeObserver(()=>frame.style.transform='scale('+shot.clientWidth/1280+')').observe(shot)
+  button.onclick=()=>{
+    if(document.fullscreenEnabled)frame.requestFullscreen().catch(()=>location.href=shot.href)
+    else location.href=shot.href
+  }
+}
+</script>
+</body>
+</html>
