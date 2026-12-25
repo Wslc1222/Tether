@@ -5,10 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,7 +28,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +41,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -60,13 +58,15 @@ internal fun HostStatusScreen(
     onNotificationsChanged: (Boolean) -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier,
-    onReconnect: (() -> Unit)? = null,
-    devices: @Composable () -> Unit,
+    hosts: List<SavedHost>,
+    statuses: Map<String, HostStatus>,
+    connect: (SavedHost) -> Unit,
+    pair: () -> Unit,
+    toggleAppearance: () -> Unit,
     settings: @Composable () -> Unit,
 ) {
     val connection by endpoint.state.collectAsStateWithLifecycle()
     val state = connection.sessionState
-    val host = connection.hostInfo
     val connected = connection.phase == ConnectionPhase.CONNECTED
     val palette = TetherPalette
     val scope = rememberCoroutineScope()
@@ -89,162 +89,86 @@ internal fun HostStatusScreen(
         }
     }
 
-    val overviewCard: @Composable () -> Unit = {
-        HostOverviewCard(
-            connection = connection,
-            connected = connected,
-            host = host,
-            pendingCount = state.pendingCount,
-            onReconnect = onReconnect,
-        )
-    }
-
-    val accountsCard: @Composable () -> Unit = {
-        AccountsQuotaCard(
-            accounts = state.accounts,
-            runnerById = runnerById,
-            connected = connected,
-            refreshing = refreshing,
-            onRefresh = ::refreshAccounts,
-        )
-    }
-
-    val botsCard: @Composable () -> Unit = {
-        BotBridgeCard(
-            botIds = botIds,
-            bots = state.bots,
-            botStatuses = botStatuses,
-            connected = connected,
-        )
-    }
-
-    val notificationsCard: @Composable () -> Unit = {
-        NotificationsCard(
-            notificationsEnabled = notificationsEnabled,
-            onNotificationsChanged = onNotificationsChanged,
-        )
-    }
-
     AdaptivePageContainer(modifier) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("我的设备", style = MaterialTheme.typography.headlineSmall)
-            devices()
-            overviewCard()
-            accountsCard()
-            botsCard()
-            notificationsCard()
-            settings()
-        }
-    }
-}
-
-@Composable
-private fun HostOverviewCard(
-    connection: EndpointState,
-    connected: Boolean,
-    host: HostInfo?,
-    pendingCount: Int,
-    onReconnect: (() -> Unit)?,
-) {
-    val palette = TetherPalette
-    val details = host?.let {
-        listOf(
-            it.osVersion,
-            it.tetherVersion.takeIf(String::isNotBlank)?.let { ver -> "Tether $ver" }.orEmpty(),
-        ).filter(String::isNotBlank).joinToString(" · ")
-    }.orEmpty()
-    val (statusLabel, statusColor) = when (connection.phase) {
-        ConnectionPhase.CONNECTED -> "已连接" to palette.statusOk
-        ConnectionPhase.CONNECTING -> "连接中" to palette.accent
-        ConnectionPhase.AUTHENTICATING -> "认证中" to palette.accent
-        ConnectionPhase.RECONNECTING -> "重连中" to palette.statusWarn
-        ConnectionPhase.HOST_OFFLINE -> "主机离线" to palette.textSecondary
-        ConnectionPhase.ERROR -> "连接失败" to palette.statusErr
-        ConnectionPhase.DISCONNECTED -> "未连接" to palette.textSecondary
-    }
-    TetherCard {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier.size(32.dp).background(
-                    if (connected) palette.accentSoft else palette.insetBg,
-                    MaterialTheme.shapes.medium,
-                ),
-                contentAlignment = Alignment.Center,
-            ) {
-                PanelGlyph(
-                    PanelIcon.Mac,
-                    if (connected) palette.accent else palette.textSecondary,
-                    Modifier.size(20.dp),
-                )
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    host?.hostName?.let(::shortHostName) ?: "未选择主机",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = palette.textPrimary,
-                )
-                if (details.isNotEmpty()) {
-                    Text(
-                        details,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary,
-                    )
+        Column(Modifier.fillMaxSize().padding(top = 12.dp)) {
+            ConversationHeader("主机", null, 0) {
+                TouchIconButton(toggleAppearance) {
+                    Box(Modifier.size(38.dp).background(palette.surfaceBg, CircleShape), contentAlignment = Alignment.Center) {
+                        PluginIcon(if (palette.dark) "sun" else "moon", palette.textPrimary, Modifier.size(19.dp),
+                            if (palette.dark) "切换浅色" else "切换深色")
+                    }
                 }
             }
-            StatusPill(statusLabel, statusColor)
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(
-            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            HostMetric(
-                label = if (host?.transport == LAN_TRANSPORT) "局域网延迟" else "中继延迟",
-                value = connection.rttMs?.let { "$it ms" } ?: "—",
-                modifier = Modifier.weight(1f),
-                numeric = true,
-            )
-            HostMetric(
-                label = "待回复",
-                value = if (connected) "$pendingCount 个" else "—",
-                modifier = Modifier.weight(1f),
-                numeric = true,
-            )
-            HostMetric(
-                label = "传输通道",
-                value = host?.transport?.ifBlank { "—" } ?: "—",
-                modifier = Modifier.weight(1f),
-            )
-        }
-        connection.error?.let { detail ->
-            Spacer(Modifier.height(10.dp))
-            Row(
-                Modifier.fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
-                    .background(palette.errorSoft)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PluginIcon("circle-alert", palette.errorText, Modifier.size(16.dp))
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = palette.errorText)
-            }
-        }
-        if (onReconnect != null && connection.phase.canReconnect) {
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(
-                    onClick = onReconnect,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    PluginIcon("refresh-cw", palette.accent, Modifier.size(16.dp))
-                    Text("重新连接", Modifier.padding(start = 6.dp), color = palette.accent)
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(18.dp, 14.dp).padding(bottom = LocalFloatingDockInset.current),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("我的设备", style = MaterialTheme.typography.titleLarge)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    hosts.forEach { saved ->
+                        val current = saved.key == connection.hostKey
+                        val status = statuses[saved.key]
+                        val online = if (current) connected else status?.online == true
+                        val info = if (current) connection.hostInfo ?: saved.hostInfo else saved.hostInfo
+                        val transport = if (current) info.transport else status?.transport
+                        val latency = if (current) connection.rttMs else status?.rttMs
+                        val phase = if (current) when (connection.phase) {
+                            ConnectionPhase.CONNECTED -> "已连接"
+                            ConnectionPhase.CONNECTING -> "连接中"
+                            ConnectionPhase.AUTHENTICATING -> "认证中"
+                            ConnectionPhase.RECONNECTING -> "重连中"
+                            ConnectionPhase.HOST_OFFLINE -> "主机离线"
+                            ConnectionPhase.ERROR -> "连接失败"
+                            ConnectionPhase.DISCONNECTED -> "未连接"
+                        } else when (status?.online) {
+                            true -> "在线"
+                            false -> "离线"
+                            null -> "未连接"
+                        }
+                        val detail = if (online) listOfNotNull(
+                            phase, transport?.takeIf(String::isNotBlank), latency?.let { "$it ms" },
+                        ).joinToString(" · ") else phase
+                        TetherCard(radius = 16.dp, padding = PaddingValues(16.dp, 10.dp)) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (online) BreathingDot(palette.online) else StatusDot(palette.textMuted)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(shortHostName(info.hostName), style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    if (current) {
+                                        val version = listOfNotNull(info.osVersion.takeIf(String::isNotBlank),
+                                            info.tetherVersion.takeIf(String::isNotBlank)?.let { "Tether $it" }
+                                        ).joinToString(" · ")
+                                        if (version.isNotEmpty()) Text(version, style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary)
+                                    }
+                                    Text(detail, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                                }
+                                when {
+                                    !current -> ActionPill("切换") { connect(saved) }
+                                    connection.phase.canReconnect -> ActionPill("重连", icon = "refresh-cw") { connect(saved) }
+                                    else -> Row(Modifier.background(palette.button, CircleShape).padding(10.dp, 7.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        if (connected) PluginIcon("check", palette.accentFg, Modifier.size(15.dp))
+                                        Text("当前主机", style = MaterialTheme.typography.labelMedium, color = palette.accentFg)
+                                    }
+                                }
+                            }
+                            if (current && connected && state.pendingCount > 0) {
+                                StatusPill("${state.pendingCount} 个会话待处理", palette.warnText, Modifier.padding(top = 6.dp))
+                            }
+                            if (current) connection.error?.let { error ->
+                                Text(error, Modifier.padding(top = 6.dp), color = palette.errorText,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    ActionPill("扫码 / 局域网配对新主机", Modifier.fillMaxWidth(), "qr-code",
+                        palette.button, palette.accentFg, minHeight = 48.dp, onClick = pair)
                 }
+                AccountsQuotaCard(state.accounts, runnerById, connected, refreshing, ::refreshAccounts)
+                settings()
+                BotBridgeCard(botIds, state.bots, botStatuses, connected)
+                NotificationsCard(notificationsEnabled, onNotificationsChanged)
             }
         }
     }
@@ -259,50 +183,21 @@ private fun AccountsQuotaCard(
     onRefresh: () -> Unit,
 ) {
     val palette = TetherPalette
-    TetherCard {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text("执行器与账号额度", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                Text(
-                    if (connected) "${accounts.size} 个执行器账号" else "等待连接主机",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
-                )
-            }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("剩余额度", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             TouchIconButton(onClick = onRefresh, enabled = connected && !refreshing) {
-                if (refreshing) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.accent)
-                } else {
-                    Icon(
-                        Icons.Default.Refresh,
-                        contentDescription = "刷新账号额度",
-                        tint = if (connected) palette.textPrimary else palette.textMuted,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
+                if (refreshing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.mint)
+                else Icon(Icons.Default.Refresh, "刷新账号额度", Modifier.size(19.dp), palette.textSecondary)
             }
         }
-        HorizontalDivider(Modifier.padding(vertical = 6.dp), color = palette.hairline)
-        if (accounts.isEmpty()) {
-            Text(
-                if (connected) "主机暂无账号额度数据" else "连接主机后查看账号额度",
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary,
-            )
-        } else {
-            accounts.forEachIndexed { index, account ->
-                if (index != 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = palette.hairline)
-                val runner = runnerById[account.runnerId]
-                AccountQuota(
-                    account = account,
-                    runner = runner,
-                    runnerName = runner?.displayName ?: account.runnerId,
-                )
-            }
+        if (accounts.isEmpty()) TetherCard {
+            Text(if (connected) "主机暂无账号额度数据" else "连接主机后查看账号额度",
+                style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+        }
+        accounts.forEach { account ->
+            val runner = runnerById[account.runnerId]
+            TetherCard { AccountQuota(account, runner, runner?.displayName ?: account.runnerId) }
         }
     }
 }
@@ -386,10 +281,10 @@ private fun NotificationsCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.size(36.dp).background(palette.accentSoft, MaterialTheme.shapes.medium),
+                Modifier.size(36.dp).background(palette.insetBg, MaterialTheme.shapes.medium),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Default.Notifications, null, Modifier.size(18.dp), tint = palette.accent)
+                Icon(Icons.Default.Notifications, null, Modifier.size(18.dp), tint = palette.button)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("审批与会话完成推送", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
@@ -404,40 +299,13 @@ private fun NotificationsCard(
                 onCheckedChange = null,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = palette.accentFg,
-                    checkedTrackColor = palette.accent,
+                    checkedTrackColor = palette.button,
                     uncheckedThumbColor = palette.textSecondary,
                     uncheckedTrackColor = palette.insetBg,
                     uncheckedBorderColor = palette.controlBorder,
                 ),
             )
         }
-    }
-}
-
-@Composable
-private fun HostMetric(label: String, value: String, modifier: Modifier, numeric: Boolean = false) {
-    val palette = TetherPalette
-    Column(
-        modifier.fillMaxHeight()
-            .background(palette.insetBg, MaterialTheme.shapes.medium)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.textSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            value,
-            style = if (numeric) MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace)
-            else MaterialTheme.typography.titleSmall,
-            color = palette.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -490,8 +358,8 @@ private fun AccountQuota(
             }
             limits.firstOrNull()?.second?.let { primaryRemaining ->
                 Text(
-                    "剩余 ${primaryRemaining.roundToInt()}%",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                    "${primaryRemaining.roundToInt()}%",
+                    style = MaterialTheme.typography.titleLarge,
                     color = if (limits.first().first.reached) palette.errorText else palette.textPrimary,
                     maxLines = 1,
                 )
@@ -523,7 +391,7 @@ private fun AccountQuota(
                             .semantics { contentDescription = limit.label },
                         color = when {
                             limit.reached -> palette.statusErr
-                            index == 0 -> runnerColor
+                            index == 0 -> if (runner?.brand == null) palette.online else runnerColor
                             else -> runnerColor.copy(alpha = 0.56f)
                         },
                         trackColor = palette.insetBg,

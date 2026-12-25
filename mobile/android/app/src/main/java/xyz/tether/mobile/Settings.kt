@@ -1,12 +1,10 @@
 package xyz.tether.mobile
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -15,16 +13,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +29,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -44,7 +39,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsScreen(
     endpoint: SessionEndpoint,
@@ -78,17 +72,11 @@ internal fun SettingsScreen(
 
     val appearanceCard: @Composable () -> Unit = {
         TetherCard {
-            Text("外观模式", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-            FlowRow(
-                modifier = Modifier.selectableGroup().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Text("外观模式", style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth().selectableGroup().padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Appearance.entries.forEach { mode ->
-                    TetherFilterChip(
-                        selected = appearance == mode,
-                        label = mode.label,
-                        onClick = { onAppearanceChanged(mode) },
-                    )
+                    TetherFilterChip(appearance == mode, mode.label, { onAppearanceChanged(mode) }, Modifier.weight(1f))
                 }
             }
         }
@@ -108,27 +96,32 @@ internal fun SettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary,
             )
-            Row(Modifier.fillMaxWidth().selectableGroup().padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                PermissionMode.entries.forEach { mode ->
-                    TetherFilterChip(
-                        selected = hostKey != null && permissionMode == mode,
-                        enabled = connected && !readingPermission && !updatingPermission,
-                        label = if (mode == PermissionMode.CliDefault) "CLI 原生" else mode.displayLabel,
-                        showCheck = false,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (mode == permissionMode || readingPermission || updatingPermission) return@TetherFilterChip
-                            updatingPermission = true
-                            scope.launch {
-                                try {
-                                    remoteAction(onError) { endpoint.setPermissionMode(mode, expectedHostKey = hostKey) }
-                                } finally {
-                                    updatingPermission = false
-                                }
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                val columns = if (maxWidth < 460.dp) 2 else 4
+                Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PermissionMode.entries.chunked(columns).forEach { modes ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            modes.forEach { mode ->
+                                TetherFilterChip(
+                                    selected = hostKey != null && permissionMode == mode,
+                                    enabled = connected && !readingPermission && !updatingPermission,
+                                    label = mode.displayLabel,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        if (mode == permissionMode || readingPermission || updatingPermission) return@TetherFilterChip
+                                        updatingPermission = true
+                                        scope.launch {
+                                            try {
+                                                remoteAction(onError) { endpoint.setPermissionMode(mode, expectedHostKey = hostKey) }
+                                            } finally {
+                                                updatingPermission = false
+                                            }
+                                        }
+                                    },
+                                )
                             }
-                        },
-                    )
+                        }
+                    }
                 }
             }
         }
@@ -149,15 +142,7 @@ internal fun SettingsScreen(
                         color = palette.textSecondary,
                     )
                 }
-                OutlinedButton(
-                    onClick = { nameDraft = deviceName },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, palette.controlBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.textPrimary),
-                ) {
-                    Text("修改")
-                }
+                ActionPill("修改", icon = "pencil") { nameDraft = deviceName }
             }
         }
     }
@@ -165,20 +150,10 @@ internal fun SettingsScreen(
     val reconnectCard: @Composable () -> Unit = {
         TetherCard {
             Text("断线重连策略", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-            FlowRow(
-                modifier = Modifier.selectableGroup().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TetherFilterChip(
-                    selected = reconnectEnabled,
-                    label = "自动退避重连",
-                    onClick = { onReconnectChanged(true) },
-                )
-                TetherFilterChip(
-                    selected = !reconnectEnabled,
-                    label = "手动重连",
-                    onClick = { onReconnectChanged(false) },
-                )
+            Row(Modifier.fillMaxWidth().selectableGroup().padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TetherFilterChip(reconnectEnabled, "自动退避重连", { onReconnectChanged(true) }, Modifier.weight(1f))
+                TetherFilterChip(!reconnectEnabled, "手动重连", { onReconnectChanged(false) }, Modifier.weight(1f))
             }
             Text(
                 if (reconnectEnabled) "优先局域网直连，中继断开后自动重试"
@@ -239,34 +214,26 @@ internal fun SettingsScreen(
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = palette.accent,
+                        focusedBorderColor = palette.button,
                         unfocusedBorderColor = palette.controlBorder,
-                        focusedLabelColor = palette.accent,
+                        focusedLabelColor = palette.button,
                         unfocusedLabelColor = palette.textSecondary,
                         errorBorderColor = palette.statusErr,
                         errorLabelColor = palette.errorText,
                         focusedTextColor = palette.textPrimary,
                         unfocusedTextColor = palette.textPrimary,
-                        cursorColor = palette.accent,
+                        cursorColor = palette.button,
                     ),
                 )
             },
             confirmButton = {
-                TextButton(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    enabled = name.isNotEmpty() && !invalid,
-                    onClick = {
-                        onDeviceNameChanged(name)
-                        nameDraft = null
-                    },
-                ) { Text("保存", color = if (name.isNotEmpty() && !invalid) palette.accent else palette.textMuted) }
+                ActionPill("保存", background = palette.button, foreground = palette.accentFg,
+                    enabled = name.isNotEmpty() && !invalid, minHeight = 44.dp) {
+                    onDeviceNameChanged(name)
+                    nameDraft = null
+                }
             },
-            dismissButton = {
-                TextButton(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    onClick = { nameDraft = null },
-                ) { Text("取消", color = palette.textSecondary) }
-            },
+            dismissButton = { ActionPill("取消", minHeight = 44.dp) { nameDraft = null } },
         )
     }
 }
@@ -276,28 +243,19 @@ internal fun TetherFilterChip(
     selected: Boolean,
     label: String,
     onClick: () -> Unit,
-    enabled: Boolean = true,
     modifier: Modifier = Modifier,
-    showCheck: Boolean = true,
+    enabled: Boolean = true,
 ) {
     val palette = TetherPalette
-    val shape = RoundedCornerShape(10.dp)
-    val color = when {
-        !enabled -> palette.textMuted
-        selected -> palette.accent
-        else -> palette.textBody
-    }
-    Row(
-        modifier.selectable(selected, enabled, Role.RadioButton, onClick)
-            .padding(vertical = 4.dp)
-            .background(if (selected) palette.accentSoft else palette.insetBg, shape)
-            .heightIn(min = 48.dp).padding(horizontal = if (showCheck) 10.dp else 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-    ) {
-        if (showCheck && selected) PluginIcon("check", color, Modifier.size(14.dp))
-        Text(label, color = color, textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.labelMedium,
+    Box(modifier.clip(CircleShape).background(if (selected) palette.button else palette.insetBg)
+        .selectable(selected, enabled, Role.RadioButton, onClick)
+        .heightIn(min = 42.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center) {
+        Text(label, color = when {
+            selected -> palette.accentFg
+            enabled -> palette.textPrimary
+            else -> palette.textMuted
+        }, textAlign = TextAlign.Center, style = MaterialTheme.typography.labelMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium)
     }
 }

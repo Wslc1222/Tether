@@ -37,7 +37,8 @@ internal fun tone(name: String) = with(TetherPalette) {
         "warning" -> statusWarn
         "danger","error" -> errorText
         "bot", "brain" -> botAccent
-        "accent","primary" -> accent
+        "accent" -> accent
+        "primary" -> button
         "info" -> info
         "muted","secondary" -> textSecondary
         else -> textBody
@@ -102,6 +103,11 @@ internal fun Modifier.pluginHorizontalScroll(state: ScrollState = rememberScroll
 internal val JsonObject.isPluginCard: Boolean
     get() = str("kind") == "card" || str("surface") == "surface" && str("direction") != "row"
 
+private fun JsonObject.containerShape(): RoundedCornerShape {
+    val radius = str("radius", if (isPluginCard || str("surface") == "lane") "xl" else "md")
+    return if (radius == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(radius))
+}
+
 internal val JsonObject.pluginBorder: Boolean
     get() = flag("border", isPluginCard || str("surface") == "lane")
 
@@ -140,14 +146,16 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
         (kind == "row" || container && n.str("direction") in listOf("row", "horizontal"))
     val drop = if (container) drag?.drop(slot,n) else null
     if (drop != null) {
-        m = m.border(2.dp,palette.accent,RoundedCornerShape(10.dp)).clickable {
+        val shape = n.containerShape()
+        m = m.clip(shape).border(2.dp, palette.button, shape).clickable {
             drag = null
             send(n.str("drop_action_id"),drop)
         }
     } else if (container && n.str("drag_type").isNotBlank() && "drag_payload" in n) {
-        m = m.combinedClickable(onClick = { fire(n) },onLongClick = { drag = PluginDrag(slot,n) })
+        m = m.clip(n.containerShape()).combinedClickable(onClick = { fire(n) },onLongClick = { drag = PluginDrag(slot,n) })
     } else if (actionRow || n.str("action_id").isNotEmpty() && (kind == "badge" || container || kind == "link")) {
-        m = m.clickable(role = Role.Button) { fire(n) }
+        val shape = if (kind == "badge" || kind == "link") RoundedCornerShape(6.dp) else n.containerShape()
+        m = m.clip(shape).clickable(role = Role.Button) { fire(n) }
     }
     if (actionRow) m = m.heightIn(min = if (slot.slot == "main_header") 34.dp else 42.dp)
     Box(m, contentAlignment = if (actionRow) Alignment.CenterStart else Alignment.TopStart) {
@@ -172,18 +180,20 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "list","key_value" -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 n.nodes("items").forEach { item ->
                     val clickable = item.str("action_id").isNotBlank()
-                    Row(Modifier.fillMaxWidth()
+                    val selected = item.flag("selected")
+                    val ink = if (selected) palette.accentFg else palette.textPrimary
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) palette.button else Color.Transparent)
                         .then(if (clickable) Modifier.clickable(role = Role.Button) { fire(item) } else Modifier)
-                        .background(if (item.flag("selected")) palette.accentSoft else Color.Transparent, RoundedCornerShape(8.dp))
                         .heightIn(min = if (clickable) 42.dp else 32.dp)
                         .padding(horizontal = 8.dp, vertical = 5.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (item.str("icon").isNotBlank()) PluginIcon(item.str("icon"), tone(item.str("tone","muted")), Modifier.size(16.dp))
+                        if (item.str("icon").isNotBlank()) PluginIcon(item.str("icon"), if (selected) ink else tone(item.str("tone","muted")), Modifier.size(16.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(item.str("title",item.str("key")))
-                            item["subtitle"]?.let { Text(item.str("subtitle"),style = MaterialTheme.typography.bodySmall) }
+                            Text(item.str("title",item.str("key")), color = ink)
+                            item["subtitle"]?.let { Text(item.str("subtitle"), color = ink, style = MaterialTheme.typography.bodySmall) }
                         }
-                        Text(item.str("badge",item.str("value")),color = tone(item.str("tone")))
+                        Text(item.str("badge",item.str("value")), color = if (selected) ink else tone(item.str("tone")))
                     }
                 }
             }
@@ -235,7 +245,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "skeleton" -> Column { repeat(n.num("lines",1)) { Box(Modifier.padding(3.dp).fillMaxWidth().height(14.dp).background(palette.insetBg)) } }
             "link" -> {
                 val uri = LocalUriHandler.current
-                Text(label,Modifier.clickable(!n.containsKey("action_id")) { runCatching { uri.openUri(n.str("url")) } },color = palette.markdownLink)
+                Text(label,Modifier.clip(RoundedCornerShape(6.dp)).clickable(!n.containsKey("action_id")) { runCatching { uri.openUri(n.str("url")) } },color = palette.markdownLink)
             }
             "progress" -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -261,10 +271,12 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             }
             "markdown" -> MarkdownText(n.str("content"))
             "image" -> PluginImage(n)
-            "code","table","log_list" -> Column(Modifier.pluginHorizontalScroll()) {
+            "code" -> CodeBlock(n.str("content"), n.str("language"),
+                Modifier.widthIn(max = pluginViewportWidth(LocalSlotMaxWidth.current)))
+            "table","log_list" -> Column(Modifier.pluginHorizontalScroll()) {
                 if (kind == "table") (listOf(n.arr("columns")) + n.arr("rows").filterIsInstance<JsonArray>()).forEach { cells ->
                     Row { cells.forEach { Text(it.jsonPrimitive.content,Modifier.width(132.dp).padding(4.dp)) } }
-                } else Text(if (kind == "code") n.str("content") else n.arr("entries").joinToString("\n") { it.jsonPrimitive.content },fontFamily = FontFamily.Monospace)
+                } else Text(n.arr("entries").joinToString("\n") { it.jsonPrimitive.content },fontFamily = FontFamily.Monospace)
             }
             "button" -> PluginButton(n)
             "input","textarea" -> Editor(n)
@@ -272,7 +284,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 val enabled = !n.flag("disabled")
                 val checked = n.flag("checked")
                 val role = if (kind == "checkbox") Role.Checkbox else Role.Switch
-                Row(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).toggleable(checked, enabled, role) { value ->
+                Row(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).clip(MaterialTheme.shapes.medium).toggleable(checked, enabled, role) { value ->
                     send(n.str("action_id"), (n.obj("payload") ?: buildJsonObject {}).merge { put("checked", value) })
                 }, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (kind == "checkbox") Checkbox(checked, null, enabled = enabled)
@@ -288,12 +300,12 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 ) {
                     options.forEach { o ->
                         val selected = o.str("value") == n.str("selected")
-                        Box(Modifier.selectable(selected, role = Role.Tab) { choose(o.str("value")) }
-                            .padding(vertical = 4.dp)
-                            .background(if (selected) palette.accentSoft else palette.insetBg, RoundedCornerShape(8.dp))
+                        Box(Modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) palette.button else palette.insetBg)
+                            .selectable(selected, role = Role.Tab) { choose(o.str("value")) }
                             .sizeIn(minWidth = 36.dp, minHeight = 32.dp).padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center) {
-                            Text(o.str("label"), color = if (selected) palette.accent else palette.textSecondary,
+                            Text(o.str("label"), color = if (selected) palette.accentFg else palette.textSecondary,
                                 style = MaterialTheme.typography.labelMedium)
                         }
                     }
@@ -313,13 +325,13 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
 internal fun Choice(value: String, options: Map<String,String>, placeholder: String, enabled: Boolean = true, choose: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Row(Modifier.clickable(enabled = enabled, role = Role.Button) { open = true }
-            .padding(vertical = 4.dp).background(TetherPalette.insetBg, RoundedCornerShape(9.dp))
-
+        Row(Modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(9.dp))
+            .background(TetherPalette.insetBg)
+            .clickable(enabled = enabled, role = Role.Button) { open = true }
             .sizeIn(minWidth = 40.dp, minHeight = 34.dp).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            val tint = if (enabled) TetherPalette.accent else TetherPalette.textSecondary
+            val tint = if (enabled) TetherPalette.button else TetherPalette.textSecondary
             Text(options[value] ?: value.ifBlank { placeholder }, Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.labelMedium, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
             PluginIcon("chevron-down", tint, Modifier.size(14.dp))
@@ -363,7 +375,7 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     // reveal_on_hover 在触屏上保持容器和子操作常显。
     val row = kind == "row" || n.str("direction") in listOf("row","horizontal")
     val lane = n.str("surface") == "lane"
-    val shape = if (n.str("radius") == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(n.str("radius", if (card || lane) "xl" else "md")))
+    val shape = n.containerShape()
     val surface = when {
         lane -> palette.sidebarBg
         card || n.str("surface") == "surface" -> palette.surfaceBg
@@ -409,7 +421,7 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
         Column(frame, verticalArrangement = gap,
             horizontalAlignment = if (n.str("align") == "center") Alignment.CenterHorizontally else Alignment.Start) {
             if (collapsible || n.str("title").isNotEmpty()) {
-                val title = if (collapsible) Modifier.fillMaxWidth().clickable { open = !open }.heightIn(min = 40.dp).padding(vertical = 4.dp) else Modifier
+                val title = if (collapsible) Modifier.fillMaxWidth().clip(shape).clickable { open = !open }.heightIn(min = 40.dp).padding(vertical = 4.dp) else Modifier
                 Row(title, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (collapsible) PluginIcon(if (open) "chevron-down" else "chevron-right", palette.textSecondary, Modifier.size(16.dp))
                     if (n.str("icon").isNotBlank()) PluginIcon(n.str("icon"), color)
@@ -534,7 +546,7 @@ private fun PluginUi.Tabs(n: JsonObject) {
                         val id = t.str("id")
                         val active = if (local) id == selected else n.activeTab(t)
                         val payload = t.tabPayload()
-                        val tint = if (active) palette.accent else palette.textSecondary
+                        val tint = if (active) palette.accentFg else palette.textSecondary
                         val closable = t.flag("closable") && n.containsKey("close_action_id")
                         // 按整枚标签限宽，由 Row 实测状态点、角标和关闭按钮后再分配标题宽度。
                         val bounds = when {
@@ -543,13 +555,13 @@ private fun PluginUi.Tabs(n: JsonObject) {
                             else -> Modifier.widthIn(max = viewport)
                         }
                         Row(
-                            bounds.combinedClickable(role = Role.Tab, onClick = {
-                                if (local) selected = id else if (!active) send(n.str("select_action_id"), payload)
-                            }, onDoubleClick = {
-                                send(n.str(if (active) "rename_action_id" else "select_action_id"), payload)
-                            }).semantics { this.selected = active }
-                                .padding(vertical = 3.dp)
-                                .background(if (active) palette.accentSoft else Color.Transparent, RoundedCornerShape(8.dp))
+                            bounds.padding(vertical = 3.dp).clip(RoundedCornerShape(8.dp))
+                                .background(if (active) palette.button else palette.insetBg)
+                                .combinedClickable(role = Role.Tab, onClick = {
+                                    if (local) selected = id else if (!active) send(n.str("select_action_id"), payload)
+                                }, onDoubleClick = {
+                                    send(n.str(if (active) "rename_action_id" else "select_action_id"), payload)
+                                }).semantics { this.selected = active }
                                 .heightIn(min = 32.dp).padding(start = 6.dp, end = if (closable) 0.dp else 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -560,7 +572,7 @@ private fun PluginUi.Tabs(n: JsonObject) {
                             Text(t.str("label"), if (single) Modifier.weight(1f)
                                 else Modifier.weight(1f, fill = false).widthIn(max = n.num("tab_max_width",200).dp),
                                 color = tint, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (t.str("badge").isNotBlank()) Text(t.str("badge"), color = tone(t.str("badge_tone","danger")),
+                            if (t.str("badge").isNotBlank()) Text(t.str("badge"), color = if (active) tint else tone(t.str("badge_tone","danger")),
                                 style = MaterialTheme.typography.labelSmall)
                             if (closable) TouchIconButton({ send(n.str("close_action_id"), payload) }, Modifier.size(32.dp)) {
                                 PluginIcon(t.str("close_icon","close"), tint, Modifier.size(16.dp), t.str("close_tooltip","关闭标签"))
@@ -582,7 +594,7 @@ private fun PluginUi.Tabs(n: JsonObject) {
                 }
             }
             if (n.containsKey("add_action_id")) TouchIconButton({ fire(n,"add_") }, Modifier.size(32.dp)) {
-                PluginIcon("plus", palette.accent, contentDescription = n.str("add_tooltip","新建标签"))
+                PluginIcon("plus", palette.button, contentDescription = n.str("add_tooltip","新建标签"))
             }
         }
         Nodes(tabs.find { it.str("id") == selected }?.nodes("children").orEmpty())

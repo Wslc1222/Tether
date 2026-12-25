@@ -2,6 +2,7 @@ package xyz.tether.mobile
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -212,7 +213,7 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
     val iconOnly = icon.isNotBlank() && (n.flag("icon_only") || n.str("icon").isBlank() || label.isBlank())
     val background = when {
         !enabled -> palette.insetBg
-        primary -> palette.accent
+        primary -> palette.button
         style == "secondary" -> palette.insetBg
         else -> Color.Transparent
     }
@@ -220,7 +221,7 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
         !enabled -> palette.textMuted
         primary -> palette.accentFg
         style == "ghost" || style == "secondary" || iconOnly && style.isEmpty() -> palette.textSecondary
-        else -> tone(style.ifBlank { "accent" })
+        else -> tone(style.ifBlank { "primary" })
     }
     val shape = RoundedCornerShape(size.radius)
     val hitWidth = when {
@@ -229,9 +230,12 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
         iconOnly && size != PluginButtonSize.Message -> Modifier.widthIn(min = 48.dp)
         else -> Modifier.widthIn(min = 36.dp)
     }
+    // 点击热区比按钮本体大，按压反馈只画在本体的圆角内。
+    val interaction = remember { MutableInteractionSource() }
     Box {
         Box(
-            hitWidth.clickable(enabled = enabled, role = Role.Button, onClick = action)
+            hitWidth.clip(shape).clickable(interactionSource = interaction, indication = null,
+                enabled = enabled, role = Role.Button, onClick = action)
                 .heightIn(min = size.height + 6.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -241,7 +245,8 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
                 else -> Modifier
             }
             Row(
-                face.background(background, shape).heightIn(min = size.height)
+                face.clip(shape).background(background).indication(interaction, LocalIndication.current)
+                    .heightIn(min = size.height)
                     .padding(horizontal = if (iconOnly) 0.dp else 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
@@ -359,9 +364,12 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 192.dp),state = list) {
                     items(items.size) { i ->
                         val item = items[i]
-                        TextButton({ accept(item) },Modifier.background(if (i == selected) TetherPalette.accentSoft else Color.Transparent)) {
-                            Text(item.str("label")+" "+item.str("badge")+" "+item.str("detail"))
-                        }
+                        Text(item.str("label")+" "+item.str("badge")+" "+item.str("detail"),
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .background(if (i == selected) palette.button else palette.insetBg)
+                                .clickable(role = Role.Button) { accept(item) }.padding(14.dp, 12.dp),
+                            color = if (i == selected) palette.accentFg else palette.textPrimary,
+                            style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -395,11 +403,11 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 },
                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.textPrimary),
                 singleLine = single, minLines = rows, maxLines = maxRows,
-                cursorBrush = SolidColor(palette.accent), keyboardOptions = options, keyboardActions = actions,
+                cursorBrush = SolidColor(palette.button), keyboardOptions = options, keyboardActions = actions,
                 decorationBox = { inner ->
                     val frame = if (composer) Modifier.heightIn(min = 34.dp).padding(horizontal = 6.dp, vertical = 5.dp)
-                        else Modifier.heightIn(min = 38.dp).clip(shape).background(palette.surfaceBg)
-                            .background(if (focused) palette.accentSoft else palette.insetBg, shape)
+                        else Modifier.heightIn(min = 38.dp).clip(shape)
+                            .background(if (focused) palette.surfaceBg else palette.insetBg)
                             .padding(horizontal = 10.dp)
                     Box(frame.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                         if (field.text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyMedium,

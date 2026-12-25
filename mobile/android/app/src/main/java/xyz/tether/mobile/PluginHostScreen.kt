@@ -298,7 +298,8 @@ internal fun MobilePlugins.Surfaces(
                     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                     containerColor = TetherPalette.surfaceBg, contentWindowInsets = { WindowInsets(0) },
                 ) {
-                    Panel(c, layout, slot, Modifier.fillMaxWidth().fillMaxHeight(.86f).navigationBarsPadding())
+                    Panel(c, layout, slot, Modifier.fillMaxWidth().fillMaxHeight(.86f)
+                        .navigationBarsPadding().padding(bottom = 8.dp))
                 }
             } else {
                 val width = when (windows.params[slot]?.str("size")) {
@@ -411,6 +412,7 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
     val slot = ui.slot
     val name = slot.slot
     val connected = c.phase == ConnectionPhase.CONNECTED
+    val dockInset = if (name == "main_header") 0.dp else LocalFloatingDockInset.current
     val web = p.usesWebView(name)
     val root = c.sessionState.pluginViews[slot]
     val attempt = ui.attempt
@@ -431,7 +433,7 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
         return
     }
     if (web) {
-        if (connected) WebContent(slot, layout)
+        if (connected) Box(Modifier.fillMaxSize().padding(bottom = dockInset)) { WebContent(slot, layout) }
         return
     }
     LaunchedEffect(ui, connected, c.authentication) {
@@ -456,11 +458,13 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
     }
     key(ui) {
         Column {
-            if (ui.drag != null) Row(Modifier.fillMaxWidth().background(TetherPalette.accentSoft)) {
+            if (ui.drag != null) Row(Modifier.fillMaxWidth().background(TetherPalette.insetBg)) {
                 Text("移动到高亮区域",Modifier.weight(1f).padding(12.dp))
                 TextButton({ ui.drag = null }) { Text("取消") }
             }
-            Column(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier) {
+            // 滚动视图只在内容末尾留白。固定视图在测量时为底部输入栏让出空间。
+            val viewport = if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier
+            Column(viewport.padding(bottom = dockInset)) {
                 val inset = name == "main_view" && p.rail?.flag("hide_host_header") != true && !composer
                 ui.Node(root, if (inset) Modifier.padding(10.dp) else Modifier)
             }
@@ -491,7 +495,7 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
     ) {
         items.forEach { (p,item) ->
             val active = item.flag("active")
-            val color = if (active) TetherPalette.accent else tone(item.str("tone","muted"))
+            val color = if (active) TetherPalette.accentFg else tone(item.str("tone","muted"))
             val shape = RoundedCornerShape(if (tag) 6.dp else 8.dp)
             val action = item.str("action_id")
             val icon = item.str("icon").takeIf { !tag || hasPluginIcon(it) }.orEmpty()
@@ -501,6 +505,8 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
                     contentDescription = item.str("tooltip",label)
                     selected = active
                 }
+                .padding(vertical = if (tag) 1.dp else 6.dp).clip(shape)
+                .background(if (active) TetherPalette.button else TetherPalette.softBackground(color))
                 .clickable(enabled = action.isNotEmpty()) {
                     val popover = !tag && p.headers.any { it.str("mode") == "popover" && it.str("id") == action }
                     if (popover) {
@@ -513,9 +519,7 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
                     }
                     dispatch(p.id,action,item["payload"],if (popover) "popover" else null,
                         if (tag) "session_tag" else "status_item")
-                }.padding(vertical = if (tag) 1.dp else 6.dp)
-                .background(TetherPalette.softBackground(color), shape)
-                .heightIn(min = if (tag) 21.dp else 27.dp)
+                }.heightIn(min = if (tag) 21.dp else 27.dp)
                 .padding(horizontal = if (tag) 6.dp else 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(if (tag) 13.dp else 12.dp))

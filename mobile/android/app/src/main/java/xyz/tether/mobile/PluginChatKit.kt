@@ -140,7 +140,7 @@ private fun PluginUi.Source(turn: JsonObject, process: Boolean, files: Boolean) 
     if (process) aggregateTimeline(events).forEach { group ->
         if (group.steps.isNotEmpty()) TimelineSteps(group.steps,completed.isEmpty(),connection.sessionState.sessions[id]?.runnerId.orEmpty())
     }
-    if (files) completed.flatMap { it.changedFiles }.forEach { Text(it,color = TetherPalette.accent) }
+    if (files) completed.flatMap { it.changedFiles }.forEach { Text(it,color = TetherPalette.button) }
 }
 
 @Composable
@@ -153,7 +153,7 @@ internal fun PluginUi.Message(n: JsonObject) {
     val shape = RoundedCornerShape(18.dp)
     val bg = when {
         style == "danger" || style == "warning" || cardTone.isNotBlank() -> palette.softBackground(tint)
-        user -> palette.accentSoft
+        user -> palette.insetBg
         else -> Color.Transparent
     }
     Column(Modifier.fillMaxWidth(),horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
@@ -189,7 +189,7 @@ internal fun PluginUi.Message(n: JsonObject) {
                 if (process || files) n.obj("source_turn")?.let { Source(it,process,files) }
                 n.nodes("process_groups").forEach { g ->
                     var expanded by remember(g.str("id")) { mutableStateOf(false) }
-                    Row(Modifier.clickable { expanded = !expanded }.heightIn(min = 36.dp).padding(vertical = 3.dp),
+                    Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable { expanded = !expanded }.heightIn(min = 36.dp).padding(vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         PluginIcon(if (expanded) "chevron-down" else "chevron-right", palette.textSecondary, Modifier.size(14.dp))
                         Text("思考与工具 · ${g.arr("items").size} 步", color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
@@ -205,7 +205,7 @@ internal fun PluginUi.Message(n: JsonObject) {
                     else SelectionContainer { Text(content) }
                 }
                 n.nodes("images").forEach { PluginImage(it) }
-                n.arr("changed_files").forEach { Text(it.jsonPrimitive.content,color = palette.accent) }
+                n.arr("changed_files").forEach { Text(it.jsonPrimitive.content,color = palette.button) }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(3.dp),
                 itemVerticalAlignment = Alignment.CenterVertically) {
@@ -219,13 +219,12 @@ internal fun PluginUi.Message(n: JsonObject) {
                 if (n.str("copy_text").isNotEmpty()) {
                     val clipboard = LocalClipboard.current
                     val size = PluginButtonSize.Message
-                    Row(Modifier.clickable(role = Role.Button) {
+                    Row(Modifier.padding(vertical = 3.dp).clip(RoundedCornerShape(size.radius))
+                        .background(palette.insetBg).clickable(role = Role.Button) {
                             host.scope.launch {
                                 clipboard.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("消息",n.str("copy_text"))))
                             }
-                        }.padding(vertical = 3.dp)
-                        .background(palette.insetBg, RoundedCornerShape(size.radius))
-                        .heightIn(min = size.height).padding(horizontal = 8.dp),
+                        }.heightIn(min = size.height).padding(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         PluginIcon("copy", palette.textSecondary, Modifier.size(size.icon))
                         Text("复制", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
@@ -258,10 +257,10 @@ internal fun PluginUi.Composer(n: JsonObject) {
             n.obj("queue")?.let { q ->
                 var open by remember { mutableStateOf(false) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.clickable { open = !open }.heightIn(min = 38.dp).padding(horizontal = 6.dp, vertical = 3.dp),
+                    Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable { open = !open }.heightIn(min = 38.dp).padding(horizontal = 6.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(q.str("title"), style = MaterialTheme.typography.labelMedium, color = palette.accent)
-                        PluginIcon(if (open) "chevron-down" else "chevron-right", palette.accent, Modifier.size(15.dp))
+                        Text(q.str("title"), style = MaterialTheme.typography.labelMedium, color = palette.button)
+                        PluginIcon(if (open) "chevron-down" else "chevron-right", palette.button, Modifier.size(15.dp))
                     }
                     q.obj("resume")?.let { PluginButton(it) }
                 }
@@ -279,10 +278,10 @@ internal fun PluginUi.Composer(n: JsonObject) {
                 val card = controls[n.num("active_control_index").coerceIn(0,controls.lastIndex)]
                 key(card.str("id")) {
                     Text(card.str("title")+" "+card.str("actor"),style = MaterialTheme.typography.titleMedium)
-                    if (controls.size > 1) Row(Modifier.clickable { fire(n,"next_control_") }.heightIn(min = 38.dp).padding(horizontal = 6.dp, vertical = 3.dp),
+                    if (controls.size > 1) Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable { fire(n,"next_control_") }.heightIn(min = 38.dp).padding(horizontal = 6.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("还有 ${controls.size-1} 项待处理", style = MaterialTheme.typography.labelMedium, color = palette.accent)
-                        PluginIcon("chevron-right", palette.accent, Modifier.size(15.dp))
+                        Text("还有 ${controls.size-1} 项待处理", style = MaterialTheme.typography.labelMedium, color = palette.button)
+                        PluginIcon("chevron-right", palette.button, Modifier.size(15.dp))
                     }
                     if (card.str("kind") == "approval") {
                         Text(card.str("detail"),Modifier.heightIn(max = 130.dp).verticalScroll(rememberScrollState()),fontFamily = FontFamily.Monospace)
@@ -325,13 +324,18 @@ private fun PluginUi.Questions(card: JsonObject) {
         Text(q.str("header")+" "+q.str("prompt"))
         q.nodes("options").forEach { option ->
             val v = option.str("value")
-            FilterChip(v in selected,{
+            FilterChip(v in selected, {
                 selections[id] = when {
                     v in selected -> selected - v
                     q.flag("multi_select") -> selected + v
                     else -> listOf(v)
                 }
-            },{ Text(option.str("label")+" "+option.str("description")) }, modifier = Modifier.heightIn(min = 34.dp), shape = RoundedCornerShape(9.dp))
+            }, { Text(option.str("label")+" "+option.str("description")) },
+                modifier = Modifier.heightIn(min = 34.dp), shape = RoundedCornerShape(9.dp), border = null,
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = TetherPalette.insetBg, labelColor = TetherPalette.textPrimary,
+                    selectedContainerColor = TetherPalette.button, selectedLabelColor = TetherPalette.accentFg,
+                ))
         }
         if (q.flag("allow_custom") || q.arr("options").isEmpty()) OutlinedTextField(custom[id].orEmpty(),
             { custom[id] = it }, colors = pluginFieldColors(), visualTransformation = if (q.flag("secret")) PasswordVisualTransformation() else VisualTransformation.None)

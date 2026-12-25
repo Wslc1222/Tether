@@ -42,7 +42,7 @@ internal fun TetherColors.webTheme() = buildJsonObject {
         :root {
           --tether-background: ${canvasBg.hex()}; --tether-foreground: ${textPrimary.hex()};
           --tether-card: ${surfaceBg.hex()}; --tether-card-border: ${hairline.hex()};
-          --tether-muted-foreground: ${textSecondary.hex()}; --tether-primary: ${accent.hex()};
+          --tether-muted-foreground: ${textSecondary.hex()}; --tether-primary: ${button.hex()};
           --tether-primary-foreground: ${accentFg.hex()}; --tether-secondary: ${insetBg.hex()};
           --tether-link: ${markdownLink.hex()}; --tether-success: ${statusOk.hex()};
           --tether-error: ${statusErr.hex()}; --tether-warning: ${statusWarn.hex()};

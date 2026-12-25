@@ -84,7 +84,7 @@ internal fun SessionListPane(
     val pageLoads by endpoint.sessionPageLoads.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val searchShape = RoundedCornerShape(10.dp)
+    val searchShape = RoundedCornerShape(12.dp)
     var expansion by remember { mutableStateOf(initialExpansion()) }
     var query by rememberSaveable { mutableStateOf("") }
     var searchFocused by remember { mutableStateOf(false) }
@@ -156,25 +156,8 @@ internal fun SessionListPane(
         (groupId == null || groupExpanded(groupId)) && entries.any { expanded(it.id) }
     }
 
-    Column(Modifier.fillMaxSize().background(palette.sidebarBg).padding(top = 4.dp)) {
+    Column(Modifier.fillMaxSize().background(palette.sidebarBg).padding(top = 12.dp)) {
         Column(Modifier.padding(horizontal = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("会话", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                TouchIconButton(
-                    enabled = workspaces.isNotEmpty(),
-                    onClick = {
-                        setExpansion(
-                            groups.associate { "group:${it.id}" to !anyExpanded } +
-                                workspaces.associate { "workspace:${it.id}" to !anyExpanded },
-                        )
-                    },
-                ) {
-                    Icon(
-                        if (anyExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                        if (anyExpanded) "全部折叠" else "全部展开", tint = palette.textSecondary,
-                    )
-                }
-            }
             BasicTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -182,13 +165,13 @@ internal fun SessionListPane(
                 textStyle = MaterialTheme.typography.bodySmall.copy(color = palette.textPrimary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
-                cursorBrush = SolidColor(palette.accent),
+                cursorBrush = SolidColor(palette.button),
                 modifier = Modifier.fillMaxWidth().onFocusChanged { searchFocused = it.isFocused },
                 decorationBox = { input ->
                     Row(
-                        Modifier.fillMaxWidth().padding(vertical = 5.dp).heightIn(min = 38.dp).background(palette.surfaceBg, searchShape)
-                            .background(if (searchFocused) palette.accentSoft else palette.surfaceBg, searchShape)
-                            .padding(start = 10.dp, end = 5.dp),
+                        Modifier.fillMaxWidth().padding(bottom = 12.dp).heightIn(min = 44.dp)
+                            .background(if (searchFocused) palette.canvasBg else palette.insetBg, searchShape)
+                            .padding(start = 14.dp, end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -199,6 +182,20 @@ internal fun SessionListPane(
                         }
                         if (query.isNotEmpty()) TouchIconButton({ query = "" }, Modifier.size(36.dp)) {
                             Icon(Icons.Filled.Close, "清除搜索", Modifier.size(16.dp), palette.textSecondary)
+                        } else TouchIconButton(
+                            modifier = Modifier.size(40.dp),
+                            enabled = workspaces.isNotEmpty(),
+                            onClick = {
+                                setExpansion(
+                                    groups.associate { "group:${it.id}" to !anyExpanded } +
+                                        workspaces.associate { "workspace:${it.id}" to !anyExpanded },
+                                )
+                            },
+                        ) {
+                            Icon(
+                                if (anyExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                if (anyExpanded) "全部折叠" else "全部展开", tint = palette.textSecondary,
+                            )
                         }
                     }
                 },
@@ -252,9 +249,10 @@ internal fun SessionListPane(
                         val open = groupExpanded(groupId)
                         item(key = "group:$groupId") {
                             Row(
-                                Modifier.fillMaxWidth().heightIn(min = 40.dp).clickable(role = Role.Button) {
-                                    setExpansion(expansion + ("group:$groupId" to !open))
-                                }.semantics { stateDescription = if (open) "已展开" else "已折叠" },
+                                Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(12.dp))
+                                    .clickable(role = Role.Button) {
+                                        setExpansion(expansion + ("group:$groupId" to !open))
+                                    }.semantics { stateDescription = if (open) "已展开" else "已折叠" },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(if (open) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight, null,
@@ -285,7 +283,7 @@ internal fun SessionListPane(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Row(
-                                    Modifier.weight(1f).clickable(role = Role.Button) {
+                                    Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button) {
                                         setExpansion(expansion + ("workspace:$id" to !open))
                                     }.semantics { stateDescription = if (open) "已展开" else "已折叠" }
                                         .heightIn(min = 48.dp).padding(start = 6.dp),
@@ -294,6 +292,7 @@ internal fun SessionListPane(
                                 ) {
                                     Icon(if (open) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight, null,
                                         Modifier.size(16.dp), palette.textSecondary)
+                                    PluginIcon(if (open) "folder-open" else "folder", palette.textSecondary, Modifier.size(16.dp))
                                     Text(workspace.name, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     if (activity.pending > 0) StatusPill("${activity.pending} 待批", palette.statusWarn)
@@ -374,7 +373,7 @@ private fun DrawerPageButton(label: String, enabled: Boolean, more: Boolean, onC
             .heightIn(min = 48.dp).padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = if (enabled) palette.accent else palette.textSecondary)
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = if (enabled) palette.button else palette.textSecondary)
         if (more) Text("+$SESSION_PAGE_SIZE", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
     }
 }
@@ -400,19 +399,30 @@ private fun DrawerSessionRow(
     var confirm by remember { mutableStateOf(false) }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false },
         title = { Text("删除会话？") }, text = { Text(session.title) },
-        confirmButton = { TextButton({
-            confirm = false
-            scope.launch { remoteAction(onError) { endpoint.deleteSession(session.id, host) } }
-        }) { Text("删除", color = palette.errorText) } },
-        dismissButton = { TextButton({ confirm = false }) { Text("取消") } })
-    if (reveal) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        if (session.status == SessionStatus.Running) TextButton({
-            scope.launch { remoteAction(onError) { endpoint.cancelSession(session.id, host) } }
-        }) { Text("停止") }
-        TextButton({ confirm = true }) { Text("删除", color = palette.errorText) }
-        TextButton({ reveal = false }) { Text("收起") }
+        confirmButton = {
+            ActionPill("删除", background = palette.errorSoft, foreground = palette.errorText, minHeight = 44.dp) {
+                confirm = false
+                scope.launch { remoteAction(onError) { endpoint.deleteSession(session.id, host) } }
+            }
+        },
+        dismissButton = { ActionPill("取消", minHeight = 44.dp) { confirm = false } })
+    if (reveal) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clip(shape).background(palette.surfaceBg).clickable { reveal = false }
+                .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 6.dp)) {
+                Text(session.title.ifBlank { "未命名会话" }, style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("收起操作", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+            }
+            if (session.status == SessionStatus.Running) ActionPill("停止", minHeight = 44.dp) {
+                scope.launch { remoteAction(onError) { endpoint.cancelSession(session.id, host) } }
+            }
+            ActionPill("删除", background = palette.errorSoft, foreground = palette.errorText,
+                minHeight = 44.dp) { confirm = true }
+        }
+        return
     }
-    if (reveal) return
     val bot = session.origin.botId?.takeUnless { it.isBlank() || it == "mobile" }
     val (status, statusColor) = when {
         pending -> "待处理" to palette.statusWarn
@@ -422,29 +432,32 @@ private fun DrawerSessionRow(
         session.origin.botId == "mobile" -> "手机" to palette.textSecondary
         else -> (if (bot == null) "本地" else null) to palette.textSecondary
     }
+    val secondary = if (selected) palette.accentFg else palette.textSecondary
     val base = Modifier.horizontalAction(session.id) { if (it < 0) reveal = true }.fillMaxWidth().padding(vertical = 1.dp).clip(shape)
     Row(
-        (if (selected) base.background(palette.accentSoft) else base)
+        (if (selected) base.background(palette.button) else base)
             .selectable(selected = selected, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        RunnerGlyph(session.runnerId, Modifier.padding(top = 2.dp),
-            tint = palette.runnerColor(session.runnerId, runner?.brand))
         Column(Modifier.weight(1f)) {
             Text(session.title.ifBlank { "未命名会话" }, style = MaterialTheme.typography.labelLarge,
+                color = if (selected) palette.accentFg else palette.textPrimary,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (statusColor != palette.textSecondary) StatusDot(statusColor)
                 Text(listOfNotNull(workspace, runner?.displayName ?: session.runnerId, status).joinToString(" · "),
                     Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelSmall,
-                    color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (bot != null) SourceTag(bot, Modifier.widthIn(max = 84.dp))
             }
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (statusColor != palette.textSecondary) StatusDot(statusColor)
-                Text(relativeSessionTime(session.displayTimestamp, now), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                Text(relativeSessionTime(session.displayTimestamp, now), style = MaterialTheme.typography.labelSmall, color = secondary)
+                TouchIconButton({ reveal = true }, Modifier.size(32.dp)) {
+                    PluginIcon("ellipsis", secondary, Modifier.size(16.dp), "会话操作")
+                }
             }
             sessionTags(session.id)
         }

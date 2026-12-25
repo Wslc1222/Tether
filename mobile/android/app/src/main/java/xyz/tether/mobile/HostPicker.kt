@@ -8,7 +8,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
@@ -573,7 +572,7 @@ private fun HostPickerHeader(
                     CircularProgressIndicator(
                         Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = palette.accent,
+                        color = palette.button,
                     )
                 } else {
                     Icon(
@@ -614,7 +613,7 @@ private fun PairedHostsSectionHeader(
         if (!ready || refreshing) {
             LinearProgressIndicator(
                 Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                color = palette.accent,
+                color = palette.button,
                 trackColor = palette.insetBg,
             )
         }
@@ -637,9 +636,9 @@ private fun PairedHostsSectionHeader(
 private fun PairingGuide(title: String, icon: PanelIcon) {
     val palette = TetherPalette
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(30.dp).background(palette.accentSoft, MaterialTheme.shapes.small),
+        Box(Modifier.size(30.dp).background(palette.insetBg, MaterialTheme.shapes.small),
             contentAlignment = Alignment.Center) {
-            PanelGlyph(icon, palette.accent, Modifier.size(18.dp))
+            PanelGlyph(icon, palette.button, Modifier.size(18.dp))
         }
         Text(title, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
     }
@@ -671,16 +670,13 @@ private fun PairedHostCard(
         host.hostInfo.tetherVersion.takeIf { it.isNotBlank() }?.let { "Tether $it" },
     ).joinToString(" · ")
 
-    TetherCard(
-        if (online) Modifier.border(1.dp, palette.accent.copy(alpha = 0.42f), MaterialTheme.shapes.large)
-        else Modifier,
-    ) {
+    TetherCard {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PanelGlyph(PanelIcon.Mac, if (online) palette.accent else palette.textSecondary, Modifier.size(20.dp))
+            PanelGlyph(PanelIcon.Mac, if (online) palette.button else palette.textSecondary, Modifier.size(20.dp))
             Text(
                 shortHostName(host.hostInfo.hostName),
                 Modifier.weight(1f),
@@ -729,7 +725,7 @@ private fun PairedHostCard(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
+                    containerColor = palette.button,
                     contentColor = palette.accentFg,
                 ),
             ) {
@@ -776,13 +772,13 @@ private fun PairingCard(
 ) {
     val palette = TetherPalette
     val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = palette.accent,
+        focusedBorderColor = palette.button,
         unfocusedBorderColor = palette.controlBorder,
-        focusedLabelColor = palette.accent,
+        focusedLabelColor = palette.button,
         unfocusedLabelColor = palette.textSecondary,
         focusedTextColor = palette.textPrimary,
         unfocusedTextColor = palette.textPrimary,
-        cursorColor = palette.accent,
+        cursorColor = palette.button,
         focusedPlaceholderColor = palette.textMuted,
         unfocusedPlaceholderColor = palette.textMuted,
     )
@@ -847,8 +843,8 @@ private fun PairingCard(
                         onClick = onPasteClipboard,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        PluginIcon("copy", palette.accent, Modifier.size(16.dp))
-                        Text("从剪贴板粘贴", Modifier.padding(start = 6.dp), color = palette.accent)
+                        PluginIcon("copy", palette.button, Modifier.size(16.dp))
+                        Text("从剪贴板粘贴", Modifier.padding(start = 6.dp), color = palette.button)
                     }
                 }
                 Button(
@@ -857,7 +853,7 @@ private fun PairingCard(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = MaterialTheme.shapes.medium,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accent,
+                        containerColor = palette.button,
                         contentColor = palette.accentFg,
                     ),
                 ) {
@@ -915,7 +911,7 @@ private fun PairingCard(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = MaterialTheme.shapes.medium,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accent,
+                        containerColor = palette.button,
                         contentColor = palette.accentFg,
                     ),
                 ) {
@@ -963,16 +959,15 @@ private fun PairModeButton(
 ) {
     val palette = TetherPalette
     val contentColor = when {
+        selected -> palette.accentFg
         !enabled -> palette.textMuted
-        selected -> palette.accent
         else -> palette.textPrimary
     }
     val shape = MaterialTheme.shapes.medium
     Row(
-        modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(vertical = 3.dp)
-            .background(if (selected) palette.accentSoft else palette.surfaceBg, shape)
-            .border(1.dp, if (selected && enabled) palette.accent else palette.controlBorder, shape)
+        modifier.padding(vertical = 3.dp).clip(shape)
+            .background(if (selected) palette.button else palette.insetBg)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 42.dp).padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,

@@ -242,7 +242,11 @@ private fun RailItem(
         modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
         enabled = enabled,
         colors = NavigationRailItemDefaults.colors(
-            selectedTextColor = TetherPalette.accent,
+            indicatorColor = TetherPalette.button,
+            selectedIconColor = TetherPalette.accentFg,
+            selectedTextColor = TetherPalette.button,
+            unselectedIconColor = TetherPalette.textSecondary,
+            unselectedTextColor = TetherPalette.textSecondary,
             disabledIconColor = TetherPalette.textMuted,
             disabledTextColor = TetherPalette.textMuted,
         ),

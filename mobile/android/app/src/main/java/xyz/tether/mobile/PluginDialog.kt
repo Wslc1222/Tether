@@ -9,6 +9,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -120,11 +121,11 @@ internal class PluginForm(val request: JsonObject) {
 internal fun pluginFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = TetherPalette.surfaceBg,
     unfocusedContainerColor = TetherPalette.insetBg,
-    focusedBorderColor = TetherPalette.accent,
+    focusedBorderColor = TetherPalette.button,
     unfocusedBorderColor = TetherPalette.controlBorder,
     focusedTextColor = TetherPalette.textPrimary,
     unfocusedTextColor = TetherPalette.textPrimary,
-    cursorColor = TetherPalette.accent,
+    cursorColor = TetherPalette.button,
 )
 
 @Composable
@@ -151,7 +152,7 @@ internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, c
                     val kind = field.str("kind")
                     when (kind) {
                         "boolean" -> Row(
-                            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium).toggleable(
                                 value.booleanOrNull == true, enabled = !form.submitting, role = Role.Switch,
                             ) { form.values[key] = JsonPrimitive(it) },
                             verticalAlignment = Alignment.CenterVertically,

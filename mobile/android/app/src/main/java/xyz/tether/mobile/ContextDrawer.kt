@@ -121,7 +121,7 @@ internal fun ParallaxContextDrawer(
         }.background(TetherPalette.canvasBg)) {
             content()
             if (safeProgress > 0f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = (.28f * safeProgress).coerceIn(0f, 1f)))
-                .clickable(enabled = open, onClickLabel = "关闭抽屉") { onToggle() })
+                .clickable(interactionSource = null, indication = null, enabled = open, onClickLabel = "关闭抽屉") { onToggle() })
         }
     }
 }

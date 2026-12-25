@@ -32,7 +32,16 @@ private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
         aliases.forEach { put(it, vector) }
     }
 
+    register("link", "M10 13A4 4 0 0 0 16 13L21 8A4.24 4.24 0 0 0 15 2L12 5M14 11A4 4 0 0 0 8 11L3 16A4.24 4.24 0 0 0 9 22L12 19")
+    register("zap", "M13 2L3 14H11L10 22L21 10H13Z")
+    register("moon", "M21 13A9 9 0 0 1 11 3A9 9 0 1 0 21 13Z")
+    register("sun", "M17 12A5 5 0 1 1 7 12A5 5 0 1 1 17 12ZM12 2V4M12 20V22M2 12H4M20 12H22M5 5L6.5 6.5M19 19L17.5 17.5M5 19L6.5 17.5M19 5L17.5 6.5")
+    register("qr-code", "M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H17V17H14ZM20 14H21M21 18V21H18M14 20V21")
+    register("compose", "M11 4H5Q3 4 3 6V19Q3 21 5 21H18Q20 21 20 19V13M10 11L18 3Q19 2 20 3L21 4Q22 5 21 6L13 14L9 15Z")
+    register("shield", "M12 2L21 6V12Q21 18 12 22Q3 18 3 12V6Z")
+    register("circle-help", circle + "M9 9A3 3 0 1 1 13 12Q12 12 12 14M12 17H12.01")
     register("inbox", "M3 13L6 4H18L21 13V20H3ZM3 13H8L10 16H14L16 13H21")
+    register("server", "M4 3H20Q22 3 22 5V8Q22 10 20 10H4Q2 10 2 8V5Q2 3 4 3ZM4 14H20Q22 14 22 16V19Q22 21 20 21H4Q2 21 2 19V16Q2 14 4 14ZM6 6.5H6.1M6 17.5H6.1")
     register("monitor", "M3 4H21V16H3ZM12 16V20M8 20H16")
     register("wrap-text", "M3 6H21M3 12H17A3 3 0 0 1 17 18H13M15 16L13 18L15 20M3 18H7")
     register("file-text", file + "M8 8H10M8 13H16M8 17H14")
@@ -81,6 +90,7 @@ private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
     register("check", "M4 12L10 18L20 6")
     register("check-square", panel + "M7 12L11 16L17 9", "square-check")
     register("x", "M6 6L18 18M6 18L18 6", "close")
+    register("chevron-up", "M6 15L12 9L18 15")
     register("chevron-down", "M6 9L12 15L18 9")
     register("chevron-right", "M9 6L15 12L9 18")
     register("chevron-left", "M15 6L9 12L15 18")

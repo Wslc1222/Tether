@@ -15,8 +15,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -33,6 +36,8 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -312,11 +317,12 @@ class MainActivity : ComponentActivity() {
                 val actionsSheet: @Composable (() -> Unit) -> Unit = { close ->
                     state.plugins.forEach { p ->
                         pluginActions.headers(p).forEach { h ->
-                            TextButton({
+                            SheetOption(h.str("label").ifBlank { p.name }, h.str("icon").ifBlank { p.icon ?: "blocks" },
+                                detail = p.name.takeIf { it != h.str("label") }, enabled = connected) {
                                 close()
                                 origin = PluginOrigin.SessionAction
                                 plugins.header(p, h)
-                            }, enabled = connected) { Text(h.str("label").ifBlank { p.name }) }
+                            }
                         }
                     }
                 }
@@ -407,13 +413,14 @@ class MainActivity : ComponentActivity() {
                 }
                 quick?.let { id ->
                     if (id !in state.pendingSessionIds) LaunchedEffect(id) { quick = null }
-                    else ModalBottomSheet(onDismissRequest = { quick = null }) {
-                        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
-                            Text(state.sessions[id]?.title ?: "待处理", style = MaterialTheme.typography.titleMedium)
-                            val ui = conversations.session(hostKey, id)
-                            PendingControls(ui, connection, endpoint, id)
-                            ui.failure?.let { Text(it, color = palette.errorText) }
-                        }
+                    else TetherSheet(if (id in state.approvals) "快速审批" else "快速回答", { quick = null }) {
+                        val target = state.sessions[id]
+                        Text(listOfNotNull(state.workspaces.find { it.id == target?.workspaceId }?.name,
+                            target?.title ?: "待处理").joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                        val ui = conversations.session(hostKey, id)
+                        PendingControls(ui, connection, endpoint, id)
+                        ui.failure?.let { Text(it, color = palette.errorText) }
                     }
                 }
                 val otherPending = (state.pendingSessionIds - currentDetail).size
@@ -442,6 +449,16 @@ class MainActivity : ComponentActivity() {
                 }
                 val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
                 var readingCollapsed by remember(hostKey, page, currentDetail, activePlugin?.id, stage, tab) { mutableStateOf(false) }
+                val showDock = compact && !imeVisible
+                val dockInset by animateDpAsState(
+                    targetValue = when {
+                        !showDock -> 0.dp
+                        readingCollapsed -> DockHandleHeight
+                        else -> FloatingDockHeight
+                    },
+                    animationSpec = tween(180),
+                    label = "浮空底栏避让",
+                )
                 val selected = when {
                     page is TopTab.PinnedPlugin -> page
                     activePlugin != null -> TopTab.Plugins
@@ -476,28 +493,12 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onError = onError,
-                            onReconnect = onReconnect,
-                            devices = {
-                                TetherCard {
-                                    hosts.forEach { host ->
-                                        val status = statuses[host.key]
-                                        val current = host.key == hostKey
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Column(Modifier.weight(1f)) {
-                                                Text(shortHostName(host.hostInfo.hostName))
-                                                Text(listOfNotNull(if (current && connected || status?.online == true) "在线" else "未连接",
-                                                    status?.transport, status?.rttMs?.let { "$it ms" }).joinToString(" · "),
-                                                    style = MaterialTheme.typography.bodySmall)
-                                            }
-                                            when {
-                                                !current -> TextButton({ app.connect(host) }) { Text("切换") }
-                                                connection.phase.canReconnect -> TextButton({ app.connect(host) }) { Text("重连") }
-                                                else -> StatusPill("当前主机", if (connected) palette.statusOk else palette.accent)
-                                            }
-                                        }
-                                    }
-                                    TextButton({ picker = true }) { Text("扫码 / 局域网配对新主机") }
-                                }
+                            hosts = hosts,
+                            statuses = statuses,
+                            connect = app::connect,
+                            pair = { picker = true },
+                            toggleAppearance = {
+                                app.updateSettings { it.copy(appearance = if (palette.dark) Appearance.Light else Appearance.Dark) }
                             },
                             settings = {
                                 SettingsScreen(
@@ -524,10 +525,7 @@ class MainActivity : ComponentActivity() {
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
                                     Text(error, color = TetherPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
-                                    TextButton(
-                                        enabled = connection.phase == ConnectionPhase.CONNECTED,
-                                        onClick = { restoreAttempt++ },
-                                    ) { Text("重试打开会话") }
+                                    ActionPill("重试打开会话", icon = "refresh-cw", enabled = connected) { restoreAttempt++ }
                                 }
                             }
                         }
@@ -587,24 +585,32 @@ class MainActivity : ComponentActivity() {
                         Box(Modifier.weight(1f)) {
                             ParallaxContextDrawer(drawerWidth,
                                 drawerAvailable, drawerActive, onMenu, drawerContent) {
-                                Column(Modifier.fillMaxSize()) {
-                                    Row(Modifier.weight(1f)) {
+                                Box(Modifier.fillMaxSize().clipToBounds()) {
+                                    Row(Modifier.fillMaxSize()) {
                                         if (layout.dockedLeft == LeftPane.Sessions) Box(Modifier.width(layout.leftWidth)) { drawerContent() }
                                         left?.let { plugins.Panel(connection, pluginLayout, it, Modifier.width(layout.leftWidth).fillMaxHeight()) }
-                                        Column(Modifier.weight(1f).fillMaxHeight()) { main() }
+                                        // 只让主画布避让底栏，抽屉、侧栏和独立弹层不继承这段留白。
+                                        CompositionLocalProvider(LocalFloatingDockInset provides dockInset) {
+                                            Column(Modifier.weight(1f).fillMaxHeight()) { main() }
+                                        }
                                         right?.let { plugins.Panel(connection, pluginLayout, it, Modifier.width(layout.rightWidth).fillMaxHeight()) }
                                     }
-                                    if (compact && !imeVisible) {
-                                        if (readingCollapsed) Box(Modifier.fillMaxWidth().height(48.dp)
+                                    if (showDock) {
+                                        val bottom = Modifier.align(Alignment.BottomCenter)
+                                        if (readingCollapsed) Box(bottom.width(132.dp).height(DockHandleHeight).clip(CircleShape)
                                             .clickable(onClickLabel = "显示导航") { readingCollapsed = false },
                                             contentAlignment = Alignment.Center) {
-                                            Box(Modifier.size(56.dp, 5.dp).background(palette.textMuted, androidx.compose.foundation.shape.CircleShape))
-                                        } else FloatingDock(selected, pinned, state.pendingCount, { target ->
-                                            if (target is TopTab.PinnedPlugin) {
-                                                if (connected) openPlugin(PluginDrawerEntry(pinned.first { it.id == target.id }), PluginOrigin.DockPin)
-                                                else onError("请先连接主机")
-                                            } else navigate(target)
-                                        }) { persist(pins - it) }
+                                            Box(Modifier.size(56.dp, 5.dp).background(palette.textMuted, CircleShape))
+                                        } else FloatingDock(selected, pinned, state.pendingCount,
+                                            modifier = bottom.offset(y = FloatingDockHeight - dockInset),
+                                            onNavigate = { target ->
+                                                if (target is TopTab.PinnedPlugin) {
+                                                    if (connected) openPlugin(PluginDrawerEntry(pinned.first { it.id == target.id }), PluginOrigin.DockPin)
+                                                    else onError("请先连接主机")
+                                                } else navigate(target)
+                                            },
+                                            unpin = { persist(pins - it) },
+                                        )
                                     }
                                 }
                             }
