@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tether · Android 交互原型</title>
+    <link rel="stylesheet" href="studio.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand"><span></span>Tether <small>Android 原型</small></div>
+      <nav aria-label="切换版本"></nav>
+      <div class="actions">
+        <button id="theme" aria-label="切换主题"></button
+        ><button id="focus" aria-label="全屏手机模式" title="全屏手机模式"></button>
+      </div>
+    </header>
+    <main>
+      <section class="stage"><div class="device"></div></section>
+      <aside>
+        <div class="mark"></div>
+        <h1></h1>
+        <div class="name"></div>
+        <p></p>
+        <div class="guides"></div>
+        <footer><button id="reset">重置演示</button><a target="_blank" rel="noopener">独立打开</a></footer>
+        <small>393 × 852　·　离线模拟数据</small>
+      </aside>
+    </main>
+    <button id="exit" aria-label="退出全屏"></button>
+    <script src="icons.js"></script>
+    <script>
+      const versions = [
+        [
+          'pulse-command',
+          '队列',
+          'Codex 遥控器',
+          'Pulse Command',
+          'pulse',
+          '从任务队列开始。先处理需要你拍板的请求，再查看运行进度，随时派发下一项任务。',
+          [
+            ['approval', 'swipe', '队列内审批', '右滑允许本次，左滑拒绝'],
+            ['detail', 'steps', '展开运行中的任务', '切换对话、变更和执行步骤'],
+            ['new', 'plus', '一句话派发', '沿用默认配置，按需调整参数'],
+            ['plugins', 'grid', '打开远程插件', '查看群聊、文件、Diff 与用量'],
+          ],
+        ],
+        [
+          'thumb-dock',
+          '操控台',
+          '拇指操控台',
+          'Thumb-First Dock',
+          'dock',
+          '把高频操作放在屏幕下方。阅读时收起操控台，需要切换上下文时再用拇指唤出。',
+          [
+            ['dock', 'dock', '展开底部操控台', '点球或上滑展开，横滑浏览后点选'],
+            ['inbox', 'shield', '集中处理请求', '跨会话审批命令、回答问题'],
+            ['view:group', 'group', '参与智能体群聊', '在同一输入区发送消息'],
+            ['hosts', 'laptop', '切换主机', '查看连接、额度与扫码配对'],
+          ],
+        ],
+        [
+          'living-capsule',
+          '实时岛',
+          '实时灵动岛',
+          'Living Capsule',
+          'island',
+          '让对话保持完整。审批、测试结果和群聊提醒汇入顶部实时岛，处理后继续阅读。',
+          [
+            ['island', 'island', '原地处理审批', '在岛内直接选择，或收起稍后处理'],
+            ['events', 'pulse', '查看实时动态', '跳转群聊、主机与执行记录'],
+            ['trace', 'steps', '展开细节', '沿时间轴查看思考和工具调用'],
+            ['new', 'plus', '写下任务意图', '点微标签再调整模型和权限'],
+          ],
+        ],
+        [
+          'spatial-tabs',
+          '活页卡',
+          '空间活页卡',
+          'Spatial Tabs',
+          'tabs',
+          '会话和插件共享一张工作台。通过卡片预览定位上下文，在多个仓库之间来回切换。',
+          [
+            ['tabs', 'layers', '浏览活页卡', '左滑关闭，可单独停止运行中的任务'],
+            ['detail', 'chat', '进入会话', '点右下角的工作区胶囊回到总览'],
+            ['view:diff', 'diff', '查看代码变更', '从变更行跳到源文件预览'],
+            ['new', 'plus', '新开活页卡', '发起新任务或打开远程插件'],
+          ],
+        ],
+      ]
+      const $ = (s) => document.querySelector(s)
+      const frames = []
+      let current = 0,
+        dark = false
+      $('.brand span').innerHTML = icon('logo', 23)
+      $('#focus').innerHTML = icon('full')
+      $('#exit').innerHTML = icon('x')
+      $('#reset').insertAdjacentHTML('afterbegin', icon('reset', 16))
+      $('footer a').insertAdjacentHTML('beforeend', icon('external', 16))
+      function filename(i) {
+        return 'v' + (i + 5) + '-' + versions[i][0] + '.html' + (dark ? '#dark' : '')
+      }
+      function setTheme(value) {
+        dark = value
+        document.body.classList.toggle('dark', dark)
+        $('#theme').innerHTML = icon(dark ? 'sun' : 'theme')
+        $('#theme').title = dark ? '切换浅色' : '切换深色'
+        frames.forEach((frame) => frame.contentWindow.postMessage({ dark }, '*'))
+        $('footer a').href = filename(current)
+      }
+      function switchVersion(i, reset = false) {
+        current = i
+        const [slug, label, title, name, symbol, intro, guides] = versions[i]
+        document.body.dataset.v = i + 5
+        $('nav').innerHTML = versions
+          .map(
+            (x, j) =>
+              `<button class="${i === j ? 'active' : ''}" aria-pressed="${i === j}">V${j + 5}<span>${x[1]}</span></button>`,
+          )
+          .join('')
+        $('nav')
+          .querySelectorAll('button')
+          .forEach((b, j) => (b.onclick = () => switchVersion(j)))
+        if (!frames[i] || reset) {
+          frames[i]?.remove()
+          const frame = document.createElement('iframe')
+          frame.title = title
+          frame.src = filename(i)
+          frames[i] = frame
+          $('.device').append(frame)
+        }
+        frames.forEach((f, j) => (f.hidden = i !== j))
+        $('.mark').innerHTML = icon(symbol, 34)
+        $('h1').textContent = title
+        $('.name').textContent = name
+        $('aside p').textContent = intro
+        $('.guides').innerHTML = guides
+          .map(
+            ([action, key, t, d]) =>
+              `<button>${icon(key, 21)}<span>${t}<small>${d}</small></span>${icon('right', 17)}</button>`,
+          )
+          .join('')
+        $('.guides')
+          .querySelectorAll('button')
+          .forEach(
+            (b, j) =>
+              (b.onclick = () => {
+                frames[i].contentWindow.postMessage({ guide: guides[j][0] }, '*')
+                if (innerWidth < 760) window.scrollTo({ top: 0, behavior: 'smooth' })
+              }),
+          )
+        $('footer a').href = filename(i)
+      }
+      function fit() {
+        const full = document.body.classList.contains('full')
+        const scale = Math.min(
+          (innerHeight - (full ? 16 : 100)) / 868,
+          (innerWidth - (full || innerWidth < 760 ? 18 : 358)) / 409,
+          full ? 1.4 : 1,
+        )
+        $('.stage').style.setProperty('--scale', Math.max(0.28, scale))
+      }
+      function toggle() {
+        document.body.classList.toggle('full')
+        fit()
+        window.scrollTo(0, 0)
+      }
+      $('#theme').onclick = () => setTheme(!dark)
+      $('#focus').onclick = $('#exit').onclick = toggle
+      $('#reset').onclick = () => switchVersion(current, true)
+      addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && document.body.classList.contains('full')) toggle()
+      })
+      addEventListener('resize', fit)
+      addEventListener('message', (e) => {
+        if (e.source === frames[current].contentWindow && typeof e.data?.dark === 'boolean')
+          setTheme(e.data.dark)
+      })
+      switchVersion(0)
+      setTheme(false)
+      fit()
+    </script>
+  </body>
+</html>

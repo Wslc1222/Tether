@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-25T03:34:26.373Z",
+  "title": "Tether Android 远控原型",
+  "extensions": {
+    "colorMeta": {
+      "queue": {"role":"primary","displayName":"队列青绿","canonical":"#09775f","tonalRamp":["oklch(15% 0.024 172)","oklch(26% 0.051 172)","oklch(38% 0.079 172)","oklch(49% 0.096 172)","oklch(61% 0.096 172)","oklch(72% 0.074 172)","oklch(84% 0.043 172)","oklch(95% 0.014 172)"]},
+      "queue-dark": {"role":"primary","displayName":"队列青绿（深色）","canonical":"#65dfbc","tonalRamp":["oklch(15% 0.030 172)","oklch(26% 0.064 172)","oklch(38% 0.100 172)","oklch(49% 0.121 172)","oklch(61% 0.121 172)","oklch(72% 0.093 172)","oklch(84% 0.055 172)","oklch(95% 0.017 172)"]},
+      "dock": {"role":"primary","displayName":"操控台紫","canonical":"#5a40cf","tonalRamp":["oklch(15% 0.052 284)","oklch(26% 0.110 284)","oklch(38% 0.171 284)","oklch(49% 0.208 284)","oklch(61% 0.208 284)","oklch(72% 0.160 284)","oklch(84% 0.094 284)","oklch(95% 0.029 284)"]},
+      "dock-dark": {"role":"primary","displayName":"操控台紫（深色）","canonical":"#b8a4ff","tonalRamp":["oklch(15% 0.032 293)","oklch(26% 0.068 293)","oklch(38% 0.106 293)","oklch(49% 0.129 293)","oklch(61% 0.129 293)","oklch(72% 0.099 293)","oklch(84% 0.058 293)","oklch(95% 0.018 293)"]},
+      "island": {"role":"primary","displayName":"实时岛墨绿","canonical":"#15685d","tonalRamp":["oklch(15% 0.019 182)","oklch(26% 0.041 182)","oklch(38% 0.063 182)","oklch(49% 0.077 182)","oklch(61% 0.077 182)","oklch(72% 0.060 182)","oklch(84% 0.035 182)","oklch(95% 0.011 182)"]},
+      "island-dark": {"role":"primary","displayName":"实时岛墨绿（深色）","canonical":"#81d9be","tonalRamp":["oklch(15% 0.024 172)","oklch(26% 0.050 172)","oklch(38% 0.077 172)","oklch(49% 0.094 172)","oklch(61% 0.094 172)","oklch(72% 0.072 172)","oklch(84% 0.042 172)","oklch(95% 0.013 172)"]},
+      "tabs": {"role":"primary","displayName":"活页蓝","canonical":"#2454bc","tonalRamp":["oklch(15% 0.043 263)","oklch(26% 0.091 263)","oklch(38% 0.141 263)","oklch(49% 0.172 263)","oklch(61% 0.172 263)","oklch(72% 0.133 263)","oklch(84% 0.078 263)","oklch(95% 0.024 263)"]},
+      "tabs-dark": {"role":"primary","displayName":"活页蓝（深色）","canonical":"#97baff","tonalRamp":["oklch(15% 0.027 263)","oklch(26% 0.056 263)","oklch(38% 0.087 263)","oklch(49% 0.106 263)","oklch(61% 0.106 263)","oklch(72% 0.082 263)","oklch(84% 0.048 263)","oklch(95% 0.015 263)"]}
+    },
+    "typographyMeta": {
+      "body": {
+        "displayName": "正文",
+        "purpose": "会话、列表与面板的默认文字。"
+      }
+    },
+    "shadows": [
+      {
+        "name": "shade",
+        "value": "0 6px 20px #1626390a",
+        "purpose": "列表卡片和输入区"
+      },
+      {
+        "name": "float",
+        "value": "0 9px 35px #12203020, 0 2px 5px #12203008",
+        "purpose": "浅色主题的悬浮导航和操控台"
+      }
+    ],
+    "motion": [
+      {
+        "name": "spring",
+        "value": "cubic-bezier(0.2, 0.92, 0.28, 1.12)",
+        "purpose": "按压、回弹与面板展开。启用减少动态效果时关闭动画。"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "studio-narrow",
+        "value": "759px"
+      },
+      {
+        "name": "phone-narrow",
+        "value": "365px"
+      },
+      {
+        "name": "phone-max-height",
+        "value": "640px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "V5 允许本次",
+      "kind": "button",
+      "refersTo": "approval",
+      "description": "右滑或点按，只批准当前命令。",
+      "html": "<button type=\"button\" class=\"ds-approval\">允许本次</button>",
+      "css": ".ds-approval{border:0;cursor:pointer;font:550 13px system-ui;background:#15171b;color:#fff;border-radius:13px;min-height:43px;padding:0 14px}.ds-approval:hover{filter:brightness(1.05)}.ds-approval:focus-visible{outline:2px solid #09775f;outline-offset:2px}.ds-approval:active{scale:.95}"
+    },
+    {
+      "name": "V6 当前会话",
+      "kind": "card",
+      "refersTo": "session",
+      "description": "横滑浏览，点按切换。",
+      "html": "<button type=\"button\" class=\"ds-session\"><small>Tether · 运行中</small><br><b>验证家庭网络重连</b></button>",
+      "css": ".ds-session{border:0;cursor:pointer;font:550 13px system-ui;background:#5a40cf;color:#fff;border-radius:16px;padding:8px 10px;text-align:left}.ds-session:hover{filter:brightness(1.05)}.ds-session:focus-visible{outline:2px solid #5a40cf;outline-offset:2px}.ds-session:active{scale:.95}"
+    },
+    {
+      "name": "V7 实时岛",
+      "kind": "button",
+      "refersTo": "capsule",
+      "description": "收起时点按查看动态。",
+      "html": "<button type=\"button\" class=\"ds-capsule\">待审批 · 2</button>",
+      "css": ".ds-capsule{border:0;cursor:pointer;font:550 13px system-ui;background:#141917;color:#fafaf8;border-radius:34px;min-height:37px;padding:0 17px}.ds-capsule:hover{filter:brightness(1.05)}.ds-capsule:focus-visible{outline:2px solid #15685d;outline-offset:2px}.ds-capsule:active{scale:.95}"
+    },
+    {
+      "name": "V8 工作区筛选",
+      "kind": "chip",
+      "refersTo": "filter",
+      "description": "点按切换活页范围。",
+      "html": "<button type=\"button\" class=\"ds-filter\">全部</button>",
+      "css": ".ds-filter{border:0;cursor:pointer;font:550 13px system-ui;background:#2454bc;color:#fff;border-radius:22px;min-height:36px;padding:0 13px}.ds-filter:hover{filter:brightness(1.05)}.ds-filter:focus-visible{outline:2px solid #2454bc;outline-offset:2px}.ds-filter:active{scale:.95}"
+    },
+    {
+      "name": "V8 待处理标签",
+      "kind": "chip",
+      "refersTo": "pending",
+      "description": "在活页上直接打开审批。",
+      "html": "<button type=\"button\" class=\"ds-pending\">待审批</button>",
+      "css": ".ds-pending{border:0;cursor:pointer;font:550 13px system-ui;background:#cc343e;color:#fff;border-radius:12px;line-height:30px;padding:0 10px;font-size:12px;font-weight:600}.ds-pending:hover{filter:brightness(1.05)}.ds-pending:focus-visible{outline:2px solid #2454bc;outline-offset:2px}.ds-pending:active{scale:.95}"
+    }
+  ],
+  "narrative": {
+    "northStar": "离开电脑后的工作台",
+    "overview": "四个版本独立模拟任务、审批和消息。切换版本保留各自的草稿，刷新页面清空演示状态。",
+    "keyCharacteristics": [
+      "状态同时显示文字和颜色。",
+      "手势操作保留可点击的入口。"
+    ]
+  }
+}
