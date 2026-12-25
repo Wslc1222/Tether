@@ -9,6 +9,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PluginRegressionTest {
+    @Test fun pinsKeepUserOrderAndExplicitEmptyAcrossHostRefresh() {
+        val p = PluginSummary("one", enabled = true, slots = listOf("main_view"),
+            entries = WireJson.decodeFromString("""{"rail":{"target":"main_view"}}"""))
+        val plugins = listOf(p, p.copy(id = "two"))
+        assertEquals(listOf("one"), resolvedPins(decodePins(null), plugins))
+        assertEquals(emptyList<String>(), resolvedPins(decodePins(""), plugins))
+        val saved = decodePins(encodePins(listOf("two", "one", "extra")))
+        assertEquals(listOf("two", "one"), resolvedPins(saved, plugins))
+        assertEquals(listOf("one"), resolvedPins(saved, listOf(p, plugins.last().copy(enabled = false))))
+    }
+
     private fun obj(json: String) = WireJson.parseToJsonElement(json).jsonObject
 
     @Test fun explicitBorderOverridesCardAndLaneDefaults() {

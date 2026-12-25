@@ -112,7 +112,7 @@ internal fun PluginUi.DiffEditor(n: JsonObject, width: Dp) {
                     delay(100)
                     value = withContext(Dispatchers.Default) { numberedDiff(spec.str("original"),content) }
                 }
-                LazyColumn(Modifier.fillMaxWidth().background(palette.canvasBg)) {
+                LazyColumn(Modifier.fillMaxWidth().background(palette.insetBg, RoundedCornerShape(16.dp))) {
                     items(lines) { row ->
                         val line = row.diff
                         val tint = when (line.sign) {

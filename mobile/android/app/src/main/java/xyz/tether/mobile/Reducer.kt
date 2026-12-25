@@ -46,6 +46,13 @@ data class TimelineWindow(
     val historyLoaded: Boolean = true,
 )
 
+data class RecentCompletion(
+    val eventId: String, val sessionId: String, val summary: String,
+    val changedFilesCount: Int, val timestampMs: Long,
+)
+
+internal fun SessionState.clearCompletions() = copy(recentCompletions = emptyList())
+
 data class SessionState(
     val plugins: List<PluginSummary> = emptyList(),
     val pluginGenerations: Map<String,Long> = emptyMap(),
@@ -53,6 +60,7 @@ data class SessionState(
     val pendingSurfaces: List<PluginEvent> = emptyList(),
     val latestSeq: Long = 0,
     val streamId: String? = null,
+    val recentCompletions: List<RecentCompletion> = emptyList(),
     val snapshotGeneration: Long = 0,
     val workspaces: List<Workspace> = emptyList(),
     val workspaceGroups: List<WorkspaceGroup> = emptyList(),
@@ -246,6 +254,7 @@ object SessionReducer {
             )
             is SessionUpdated -> upsertLiveSession(current, event.session)
             is SessionDeleted -> current.copy(
+                recentCompletions = current.recentCompletions.filterNot { it.sessionId == event.sessionId },
                 sessions = current.sessions - event.sessionId,
                 drawerSeedIds = current.drawerSeedIds - event.sessionId,
                 sessionTotal = if (current.hasAuthoritativeSummary) current.sessionTotal else current.sessionTotal?.let { (it - 1).coerceAtLeast(0) },
@@ -262,12 +271,17 @@ object SessionReducer {
             is SessionEventAppended -> {
                 val timeline = current.timeline
                 val entry = event.event
+                val completed = entry.kind as? SessionEventKind.Completed
+                val next = if (completed == null || current.recentCompletions.any { it.eventId == entry.id }) current
+                else current.copy(recentCompletions = (listOf(RecentCompletion(
+                    entry.id, entry.sessionId, completed.summary, completed.changedFiles.size, entry.timestampMs,
+                )) + current.recentCompletions).take(20))
                 if (timeline == null || timeline.sessionId != entry.sessionId || timeline.hasNewer ||
                     timeline.events.any { it.id == entry.id }
                 ) {
-                    current
+                    next
                 } else {
-                    current.copy(
+                    next.copy(
                         timeline = timeline.copy(
                             events = timeline.events + entry,
                         ),

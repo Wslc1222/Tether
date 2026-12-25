@@ -2,15 +2,15 @@ package xyz.tether.mobile
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,10 +26,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -40,12 +39,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -130,6 +134,7 @@ internal fun aggregateTimeline(events: List<SessionEvent>): List<TimelineEntry> 
 
 @Composable
 internal fun SessionTimeline(
+    onReading: (Boolean) -> Unit,
     window: TimelineWindow?,
     listState: LazyListState,
     runnerId: String,
@@ -169,8 +174,20 @@ internal fun SessionTimeline(
         }
         return
     }
+    val reading by rememberUpdatedState(onReading)
+    val drag = remember(listState) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && listState.isScrollInProgress && consumed.y != 0f) {
+                    // reverseLayout 下手指下拖查看更早的消息。
+                    reading(consumed.y > 0 && listState.canScrollBackward)
+                }
+                return Offset.Zero
+            }
+        }
+    }
     LazyColumn(
-        modifier = modifier.fillMaxWidth().background(palette.canvasBg),
+        modifier = modifier.nestedScroll(drag).fillMaxWidth().background(palette.canvasBg),
         state = listState,
         reverseLayout = true,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -207,12 +224,8 @@ internal fun promptSourceLabel(sender: String, pluginNames: Map<String, String>)
     "mobile", "android" -> "手机"
     "", "你", "本地", "local", "user" -> "本地"
     else -> if (sender.startsWith("plugin:")) {
-        // 群聊发送人还可能带条目 ID 或 summary 后缀，均不属于展示名称。
-        when (val id = sender.removePrefix("plugin:").substringBefore(':')) {
-            "mobile-bridge" -> "手机"
-            "agent-group" -> "智能体群聊"
-            else -> pluginNames[id]?.takeIf { it.isNotBlank() } ?: "插件"
-        }
+        val id = sender.removePrefix("plugin:").substringBefore(':')
+        pluginNames[id]?.takeIf(String::isNotBlank) ?: "插件"
     } else sender
 }
 
@@ -233,11 +246,11 @@ private fun TimelineEntryRow(
             val shape = RoundedCornerShape(topStart = 15.dp, topEnd = 15.dp, bottomStart = 15.dp, bottomEnd = 5.dp)
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                 Column(
-                    Modifier.widthIn(max = 520.dp).background(palette.accentSoft, shape)
+                    Modifier.widthIn(max = 520.dp).background(palette.userBubble, shape)
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                 ) {
                     if (kind.text.isNotBlank()) {
-                        SelectionContainer { Text(kind.text, color = palette.textBody, style = MaterialTheme.typography.bodyLarge) }
+                        SelectionContainer { Text(kind.text, color = androidx.compose.ui.graphics.Color.White, style = MaterialTheme.typography.bodyLarge) }
                     }
                     kind.images.forEach { image ->
                         Row(
@@ -246,11 +259,11 @@ private fun TimelineEntryRow(
                         ) {
                             ScreenshotIcon("截图")
                             Text(image.name ?: image.path.substringAfterLast('/'),
-                                color = palette.textSecondary, style = MaterialTheme.typography.labelSmall)
+                                color = androidx.compose.ui.graphics.Color.White.copy(.82f), style = MaterialTheme.typography.labelSmall)
                         }
                     }
                     Text("$time · $source", Modifier.align(Alignment.End).padding(top = 2.dp),
-                        style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
+                        style = MaterialTheme.typography.labelSmall, color = androidx.compose.ui.graphics.Color.White.copy(.82f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -283,7 +296,7 @@ private fun TimelineEntryRow(
                         for (path in kind.changedFiles) {
                             val shape = RoundedCornerShape(18.dp)
                             Row(
-                                Modifier.background(palette.surfaceBg, shape).border(1.dp, palette.hairline, shape)
+                                Modifier.background(palette.surfaceBg, shape)
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -328,7 +341,17 @@ internal fun TimelineSteps(steps: List<TimelineEntry>, running: Boolean, runnerI
         is SessionEventKind.ToolCall -> listOf(kind.toolName, kind.summary).filter(String::isNotBlank).joinToString(" · ")
         else -> last.mergedText.orEmpty()
     }.replace(Regex("""\s+"""), " ").trim()
-    Column(Modifier.fillMaxWidth().background(palette.sidebarBg, shape).border(1.dp, palette.hairline, shape)) {
+    val shimmer = if (running) rememberInfiniteTransition(label = "思考").animateFloat(-.4f, 1f,
+        infiniteRepeatable(tween(1600, easing = LinearEasing)), label = "流光") else null
+    Column(Modifier.fillMaxWidth().drawBehind {
+        if (expanded) drawLine(palette.accent.copy(.38f), Offset.Zero, Offset(0f, size.height), 2.dp.toPx())
+        shimmer?.let {
+            val x = it.value * size.width
+            val clear = palette.accent.copy(0f)
+            drawRoundRect(Brush.horizontalGradient(listOf(clear, palette.accent.copy(.12f), clear),
+                x, x + size.width * .4f + 1f))
+        }
+    }) {
         Column(
             Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { expanded = !expanded }
                 .semantics { stateDescription = if (expanded) "已展开" else "已折叠" }

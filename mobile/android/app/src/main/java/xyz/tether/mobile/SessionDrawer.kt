@@ -1,46 +1,39 @@
 package xyz.tether.mobile
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,33 +46,16 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlin.math.roundToInt
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
-
-internal data class DrawerQuota(val name: String, val value: String)
-
-internal fun drawerQuotas(runners: List<RunnerInfo>, accounts: List<RunnerAccountInfo>): List<DrawerQuota> {
-    val byId = accounts.associateBy(RunnerAccountInfo::runnerId)
-    return runners.filter(RunnerInfo::available).take(2).map { runner ->
-        val account = byId[runner.id]
-        val used = account?.limits?.mapNotNull(AccountLimit::usedPercent)?.maxOrNull()
-        val value = when {
-            used != null -> "${(100 - used).coerceIn(0.0, 100.0).roundToInt()}%"
-            account?.state == AccountState.SignedOut -> "未登录"
-            else -> "就绪"
-        }
-        DrawerQuota(runner.displayName, value)
-    }
-}
+import kotlinx.coroutines.launch
 
 internal fun sessionListPlugins(
     plugins: List<PluginSummary>,
@@ -92,8 +68,6 @@ internal fun SessionListPane(
     connection: EndpointState,
     endpoint: RelayMacEndpoint,
     visible: Boolean,
-    pluginActions: PluginActions,
-    onPlugin: (PluginDrawerEntry) -> Unit,
     sessionTags: @Composable (String) -> Unit,
     currentSessionId: String?,
     currentWorkspaceId: String?,
@@ -101,26 +75,20 @@ internal fun SessionListPane(
     onExpansionChanged: (Map<String, Boolean>) -> Unit,
     onOpenSession: (String) -> Unit,
     onNewSession: (String) -> Unit,
-    onPickHost: () -> Unit,
-    onStatus: () -> Unit,
-    onSettings: () -> Unit,
+    onError: (String) -> Unit,
 ) {
     val palette = TetherPalette
-    val hasRail = LocalWindowClass.current != TetherWindowClass.Compact
     val state = connection.sessionState
-    val hostKey = connection.hostKey
+    val hostKey = connection.hostKey ?: return
     val connected = connection.phase == ConnectionPhase.CONNECTED
     val pageLoads by endpoint.sessionPageLoads.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val searchShape = RoundedCornerShape(10.dp)
-    val filterShape = RoundedCornerShape(9.dp)
-    val tint = if (connected) palette.statusOk else palette.textSecondary
     var expansion by remember { mutableStateOf(initialExpansion()) }
     var query by rememberSaveable { mutableStateOf("") }
-    var pluginExpansion by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var searchFocused by remember { mutableStateOf(false) }
-    var filter by rememberSaveable { mutableStateOf(SessionFilter.All) }
+    val filter = SessionFilter.All
     val search = query.trim()
     val searching = search.isNotEmpty()
     val groups = state.workspaceGroups.sortedBy(WorkspaceGroup::sortOrder)
@@ -131,7 +99,7 @@ internal fun SessionListPane(
     val runners = state.runners.associateBy(RunnerInfo::id)
     val searchKey = SessionPageKey(null, filter, search.takeIf(String::isNotEmpty))
     val searchPage = state.searchPages[searchKey]
-    val searchLoad = hostKey?.let { pageLoads[SessionPageRequestKey(it, searchKey)] }
+    val searchLoad = pageLoads[SessionPageRequestKey(hostKey, searchKey)]
     val now = System.currentTimeMillis()
 
     fun expanded(id: String) = expansion["workspace:$id"] ?: state.defaultWorkspaceExpanded(id, currentWorkspaceId)
@@ -153,26 +121,26 @@ internal fun SessionListPane(
         val id = requireNotNull(key.workspaceId)
         state.workspacePages[key] == null && !state.needsSessionPageRefresh(key) &&
             state.workspaceFilterTotal(id, filter) > 0 && state.workspaceSeed(id, filter).isEmpty() &&
-            hostKey?.let { pageLoads[SessionPageRequestKey(it, key)]?.error } == null
+            pageLoads[SessionPageRequestKey(hostKey, key)]?.error == null
     }
     LaunchedEffect(visible, connected, hostKey, state.snapshotGeneration, initialWorkspaces) {
-        if (visible && connected && hostKey != null) {
+        if (visible && connected) {
             initialWorkspaces.forEach { endpoint.requestSessionPage(hostKey, it) }
         }
     }
     LaunchedEffect(visible, connected, hostKey, searchKey, state.snapshotGeneration) {
-        if (visible && connected && hostKey != null && searching && searchPage == null && searchLoad?.error == null) {
+        if (visible && connected && searching && searchPage == null && searchLoad?.error == null) {
             delay(SESSION_REFRESH_DEBOUNCE_MS)
             endpoint.requestSessionPage(hostKey, searchKey)
         }
     }
-    val refreshKeys = if (visible && connected && hostKey != null) {
+    val refreshKeys = if (visible && connected) {
         visibleSessionRefreshes(state, if (searching) listOf(searchKey) else expandedKeys) { key ->
             pageLoads[SessionPageRequestKey(hostKey, key)]
         }
     } else emptyList()
     LaunchedEffect(hostKey, state.snapshotGeneration, state.listRevision, refreshKeys) {
-        if (hostKey != null && refreshKeys.isNotEmpty()) {
+        if (refreshKeys.isNotEmpty()) {
             delay(SESSION_REFRESH_DEBOUNCE_MS)
             refreshKeys.forEach { endpoint.requestSessionPage(hostKey, it, SessionPageLoad.Refresh) }
         }
@@ -187,27 +155,11 @@ internal fun SessionListPane(
     val anyExpanded = grouped.any { (groupId, entries) ->
         (groupId == null || groupExpanded(groupId)) && entries.any { expanded(it.id) }
     }
-    val quotas = drawerQuotas(state.runners, state.accounts)
 
-    Column(Modifier.fillMaxSize().background(palette.sidebarBg).imePadding().padding(top = 4.dp)) {
+    Column(Modifier.fillMaxSize().background(palette.sidebarBg).padding(top = 4.dp)) {
         Column(Modifier.padding(horizontal = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    Modifier.weight(1f).clickable(role = Role.Button, onClick = onPickHost)
-                        .padding(vertical = 4.dp).background(palette.surfaceBg, searchShape)
-                        .border(1.dp, palette.hairline, searchShape).heightIn(min = 40.dp).padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    StatusDot(tint)
-                    Text(
-                        connection.hostInfo?.hostName?.let(::shortHostName) ?: "切换主机",
-                        Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    connection.rttMs?.let { Text("${it} ms", color = tint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall) }
-                    Icon(Icons.Filled.KeyboardArrowDown, "切换主机", Modifier.size(16.dp), palette.textSecondary)
-                }
+                Text("会话", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 TouchIconButton(
                     enabled = workspaces.isNotEmpty(),
                     onClick = {
@@ -235,7 +187,7 @@ internal fun SessionListPane(
                 decorationBox = { input ->
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 5.dp).heightIn(min = 38.dp).background(palette.surfaceBg, searchShape)
-                            .border(1.dp, if (searchFocused) palette.accent else palette.hairline, searchShape)
+                            .background(if (searchFocused) palette.accentSoft else palette.surfaceBg, searchShape)
                             .padding(start = 10.dp, end = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -251,80 +203,9 @@ internal fun SessionListPane(
                     }
                 },
             )
-            val running = if (state.workspaceActivity.isEmpty()) state.sessions.values.count { it.status == SessionStatus.Running }
-                else workspaces.sumOf { state.activity(it.id).running }
-            val counts = listOf(state.totalSessions, state.pendingCount, running)
-            Row(
-                Modifier.fillMaxWidth().selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SessionFilter.entries.forEach { option ->
-                    val active = option == filter
-                    Row(
-                        Modifier.weight(1f).selectable(active, role = Role.Tab) { filter = option }
-                            .padding(vertical = 8.dp)
-                            .background(if (active) palette.accentSoft else palette.surfaceBg, filterShape)
-                            .border(1.dp, if (active) palette.accent else palette.hairline, filterShape)
-                            .heightIn(min = 32.dp).padding(horizontal = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                    ) {
-                        if (option != SessionFilter.All) StatusDot(if (option == SessionFilter.Pending) palette.statusWarn else palette.statusOk)
-                        Text(
-                            "${option.label} ${counts[option.ordinal]}",
-                            style = MaterialTheme.typography.labelSmall, color = if (active) palette.accent else palette.textPrimary,
-                        )
-                    }
-                }
-            }
-            HorizontalDivider(color = palette.hairline)
         }
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
-            val plugins = sessionListPlugins(state.plugins, pluginActions, hasRail)
-            if (plugins.isNotEmpty()) item(key = "plugins") {
-                val showPlugins = pluginExpansion ?: (plugins.size <= 4)
-                Row(
-                    Modifier.fillMaxWidth().clickable(role = Role.Button) { pluginExpansion = !showPlugins }
-                        .heightIn(min = 40.dp).padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(if (showPlugins) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        null, Modifier.size(16.dp), palette.textSecondary)
-                    Text("插件 · ${plugins.size}", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                        color = palette.textSecondary)
-                    Text(if (showPlugins) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = palette.accent)
-                }
-                if (showPlugins) Column(Modifier.padding(bottom = 5.dp)) {
-                    plugins.chunked(2).forEach { group ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for (entry in group) {
-                                val p = entry.plugin
-                                val source = p.rail ?: entry.action
-                                val shape = RoundedCornerShape(10.dp)
-                                Row(
-                                    Modifier.weight(1f).clickable(enabled = connected, role = Role.Button) { onPlugin(entry) }
-                                        .padding(vertical = 3.dp).heightIn(min = 36.dp)
-                                        .background(palette.surfaceBg, shape).border(1.dp, palette.hairline, shape)
-                                        .padding(horizontal = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    PluginIcon(source?.str("icon")?.ifBlank { null } ?: p.icon,
-                                        palette.textSecondary, Modifier.size(16.dp))
-                                    Text(source?.str("label").orEmpty().ifBlank { p.name }, Modifier.weight(1f),
-                                        style = MaterialTheme.typography.labelMedium, color = palette.textPrimary,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    PluginBadge(entry.action?.let { p.headerBadges.obj(it.str("id")) } ?: p.railBadge)
-                                }
-                            }
-                            if (group.size == 1) Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
-                HorizontalDivider(color = palette.hairline)
-            }
             if (searching) {
                 val busy = searchLoad?.loading == true || (searchPage == null && searchLoad?.error == null)
                 val stale = searchPage?.needsRefresh(state.listRevision) == true
@@ -339,7 +220,7 @@ internal fun SessionListPane(
                 }
                 items(searchPage?.ids.orEmpty().mapNotNull(state.sessions::get), key = { "search:${it.id}" }) { session ->
                     DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
-                        runners[session.runnerId], workspaceNames[session.workspaceId], now, sessionTags) { onOpenSession(session.id) }
+                        runners[session.runnerId], workspaceNames[session.workspaceId], now, sessionTags, endpoint, hostKey, onError) { onOpenSession(session.id) }
                 }
                 if (searchLoad?.error != null || searchPage?.hasMore == true || (busy && searchPage != null)) item(key = "search-more") {
                     DrawerPageButton(
@@ -352,14 +233,12 @@ internal fun SessionListPane(
                         enabled = connected && !busy,
                         more = !busy && searchLoad?.error == null && searchPage?.hasMore == true,
                     ) {
-                        if (hostKey != null) {
-                            val mode = when {
-                                searchPage == null -> SessionPageLoad.Initial
-                                (searchLoad?.error != null && stale) || !searchPage.hasMore -> SessionPageLoad.Refresh
-                                else -> SessionPageLoad.More
-                            }
-                            endpoint.requestSessionPage(hostKey, searchKey, mode)
+                        val mode = when {
+                            searchPage == null -> SessionPageLoad.Initial
+                            (searchLoad?.error != null && stale) || !searchPage.hasMore -> SessionPageLoad.Refresh
+                            else -> SessionPageLoad.More
                         }
+                        endpoint.requestSessionPage(hostKey, searchKey, mode)
                     }
                 }
             } else {
@@ -395,7 +274,7 @@ internal fun SessionListPane(
                         val open = expanded(id)
                         val activity = state.activity(id)
                         val total = state.workspaceFilterTotal(id, filter)
-                        val load = hostKey?.let { pageLoads[SessionPageRequestKey(it, key)] }
+                        val load = pageLoads[SessionPageRequestKey(hostKey, key)]
                         val error = load?.error
                         val seed = if (page == null) state.workspaceSeed(id, filter) else emptyList()
                         val busy = load?.loading == true || (connected && page == null && total > 0 && seed.isEmpty() && error == null)
@@ -436,7 +315,7 @@ internal fun SessionListPane(
                             ?.filter { it.workspaceId == id && filter.matches(it, pendingIds) } ?: seed
                         items(visibleSessions, key = { "session:$id:${it.id}" }) { session ->
                             DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
-                                runners[session.runnerId], null, now, sessionTags) { onOpenSession(session.id) }
+                                runners[session.runnerId], null, now, sessionTags, endpoint, hostKey, onError) { onOpenSession(session.id) }
                         }
                         val remaining = (total - visibleSessions.size).coerceAtLeast(0)
                         val hasMore = page?.hasMore == true || remaining > 0
@@ -453,14 +332,12 @@ internal fun SessionListPane(
                                     enabled = connected && !busy,
                                     more = !busy && error == null && hasMore,
                                 ) {
-                                    if (hostKey != null) {
-                                        val mode = when {
-                                            error != null && stale -> SessionPageLoad.Refresh
-                                            page != null || seed.isNotEmpty() -> SessionPageLoad.More
-                                            else -> SessionPageLoad.Initial
-                                        }
-                                        endpoint.requestSessionPage(hostKey, key, mode)
+                                    val mode = when {
+                                        error != null && stale -> SessionPageLoad.Refresh
+                                        page != null || seed.isNotEmpty() -> SessionPageLoad.More
+                                        else -> SessionPageLoad.Initial
                                     }
+                                    endpoint.requestSessionPage(hostKey, key, mode)
                                 }
                             }
                         }
@@ -484,46 +361,6 @@ internal fun SessionListPane(
             }
         }
 
-        HorizontalDivider(color = palette.hairline)
-        Row(
-            Modifier.fillMaxWidth().background(palette.railBg).padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                Modifier.weight(1f).clip(searchShape).background(palette.surfaceBg).border(1.dp, palette.hairline, searchShape)
-                    .clickable(role = Role.Button, onClick = onStatus).heightIn(min = 48.dp).padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box {
-                    PanelGlyph(PanelIcon.Mac, palette.textPrimary, Modifier.size(21.dp))
-                    StatusDot(tint, Modifier.align(Alignment.TopEnd))
-                }
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("主机状态与额度", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), palette.textSecondary)
-                    }
-                    val style = MaterialTheme.typography.labelSmall
-                    if (connected && quotas.isNotEmpty()) {
-                        // 先测量不可截断的数字与分隔符，仅让名称分配剩余宽度。
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            quotas.forEachIndexed { index, quota ->
-                                if (index > 0) Text(" · ", style = style, color = palette.textSecondary)
-                                Text(quota.name, Modifier.weight(quota.name.length + 1f, fill = false),
-                                    style = style, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(" ${quota.value}", style = style, color = palette.textSecondary, maxLines = 1)
-                            }
-                        }
-                    } else {
-                        Text(if (connected) "主机在线" else "主机未连接", style = style, color = palette.textSecondary)
-                    }
-                }
-            }
-            if (!hasRail) TouchIconButton(onSettings, Modifier.border(1.dp, palette.hairline, searchShape)) {
-                Icon(Icons.Filled.Settings, "设置", tint = palette.textSecondary)
-            }
-        }
     }
 }
 
@@ -533,7 +370,7 @@ private fun DrawerPageButton(label: String, enabled: Boolean, more: Boolean, onC
     val shape = RoundedCornerShape(9.dp)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).clip(shape).background(palette.railBg)
-            .border(1.dp, palette.hairline, shape).clickable(enabled, role = Role.Button, onClick = onClick)
+            .clickable(enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp).padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -551,10 +388,31 @@ private fun DrawerSessionRow(
     workspace: String?,
     now: Long,
     sessionTags: @Composable (String) -> Unit,
+    endpoint: SessionEndpoint,
+    host: String,
+    onError: (String) -> Unit,
     onClick: () -> Unit,
 ) {
     val palette = TetherPalette
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(16.dp)
+    val scope = rememberCoroutineScope()
+    var reveal by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf(false) }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+        title = { Text("删除会话？") }, text = { Text(session.title) },
+        confirmButton = { TextButton({
+            confirm = false
+            scope.launch { remoteAction(onError) { endpoint.deleteSession(session.id, host) } }
+        }) { Text("删除", color = palette.errorText) } },
+        dismissButton = { TextButton({ confirm = false }) { Text("取消") } })
+    if (reveal) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        if (session.status == SessionStatus.Running) TextButton({
+            scope.launch { remoteAction(onError) { endpoint.cancelSession(session.id, host) } }
+        }) { Text("停止") }
+        TextButton({ confirm = true }) { Text("删除", color = palette.errorText) }
+        TextButton({ reveal = false }) { Text("收起") }
+    }
+    if (reveal) return
     val bot = session.origin.botId?.takeUnless { it.isBlank() || it == "mobile" }
     val (status, statusColor) = when {
         pending -> "待处理" to palette.statusWarn
@@ -564,9 +422,9 @@ private fun DrawerSessionRow(
         session.origin.botId == "mobile" -> "手机" to palette.textSecondary
         else -> (if (bot == null) "本地" else null) to palette.textSecondary
     }
-    val base = Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(shape)
+    val base = Modifier.horizontalAction(session.id) { if (it < 0) reveal = true }.fillMaxWidth().padding(vertical = 1.dp).clip(shape)
     Row(
-        (if (selected) base.background(palette.accentSoft).border(1.dp, palette.accent, shape) else base)
+        (if (selected) base.background(palette.accentSoft) else base)
             .selectable(selected = selected, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp),

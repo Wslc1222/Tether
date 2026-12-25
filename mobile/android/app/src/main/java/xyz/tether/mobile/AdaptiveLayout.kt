@@ -121,14 +121,15 @@ internal fun computePaneLayout(
     val contentWidth = availableWidth - window.railWidth
     val placement = when {
         supportingPane == SupportingPaneTarget.None -> SupportingPanePlacement.None
-        expanded && contentWidth >= rightPaneWidth + MIN_MAIN_PANE_WIDTH -> SupportingPanePlacement.Docked
+        (expanded || window == TetherWindowClass.Medium && supportingPane is SupportingPaneTarget.PluginSlotPane) &&
+            contentWidth >= rightPaneWidth + MIN_MAIN_PANE_WIDTH -> SupportingPanePlacement.Docked
         window == TetherWindowClass.Medium && supportingPane is SupportingPaneTarget.SessionInspector ->
             SupportingPanePlacement.Popover
         else -> SupportingPanePlacement.Sheet
     }
     val right = if (placement == SupportingPanePlacement.Docked) rightPaneWidth else 0.dp
     val left = when {
-        !expanded -> LeftPane.None
+        window == TetherWindowClass.Compact -> LeftPane.None
         pluginLeftOpen -> LeftPane.Plugin
         sessionsVisible -> LeftPane.Sessions
         else -> LeftPane.None
@@ -169,9 +170,9 @@ internal fun railEntries(plugins: List<PluginSummary>): List<Pair<PluginSummary,
 
 @Composable
 internal fun TetherNavigationRail(
-    page: HomePage,
+    page: TopTab,
     plugins: List<PluginSummary>,
-    onNavigate: (HomePage) -> Unit,
+    onNavigate: (TopTab) -> Unit,
     onPlugin: (PluginDrawerEntry) -> Unit,
     modifier: Modifier = Modifier,
     activePluginId: String? = null,
@@ -181,7 +182,7 @@ internal fun TetherNavigationRail(
 ) {
     if (windowClass == TetherWindowClass.Compact) return
     val palette = TetherPalette
-    val command = page == HomePage.Conversation
+    val command = page == TopTab.Chat
     NavigationRail(
         modifier = modifier.width(windowClass.railWidth),
         containerColor = palette.railBg,
@@ -192,15 +193,23 @@ internal fun TetherNavigationRail(
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                RailItem("指挥台", command && activePluginId == null, { onNavigate(HomePage.Conversation) }) {
+                RailItem("对话", command && activePluginId == null, { onNavigate(TopTab.Chat) }) {
                     BadgedBox(badge = { PendingBadge(pendingCount) }) {
                         PluginIcon("message-square", LocalContentColor.current, Modifier.size(24.dp))
                     }
                 }
+                RailItem("待办", page == TopTab.Inbox, { onNavigate(TopTab.Inbox) }) {
+                    BadgedBox(badge = { PendingBadge(pendingCount) }) {
+                        PluginIcon("inbox", LocalContentColor.current, Modifier.size(24.dp))
+                    }
+                }
+                RailItem("插件", page == TopTab.Plugins, { onNavigate(TopTab.Plugins) }) {
+                    PluginIcon("blocks", LocalContentColor.current, Modifier.size(24.dp))
+                }
                 for ((plugin, rail) in railEntries(plugins)) {
                     RailItem(
                         label = rail.str("label").ifBlank { plugin.name.ifBlank { plugin.id } },
-                        selected = command && activePluginId == plugin.id,
+                        selected = activePluginId == plugin.id,
                         onClick = { onPlugin(PluginDrawerEntry(plugin)) },
                         enabled = pluginsEnabled,
                     ) {
@@ -210,11 +219,8 @@ internal fun TetherNavigationRail(
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                RailItem("主机", page == HomePage.Status, { onNavigate(HomePage.Status) }) {
+                RailItem("主机", page == TopTab.Hosts, { onNavigate(TopTab.Hosts) }) {
                     PanelGlyph(PanelIcon.Mac, LocalContentColor.current)
-                }
-                RailItem("设置", page == HomePage.Settings, { onNavigate(HomePage.Settings) }) {
-                    PluginIcon("settings", LocalContentColor.current, Modifier.size(24.dp))
                 }
             }
         }

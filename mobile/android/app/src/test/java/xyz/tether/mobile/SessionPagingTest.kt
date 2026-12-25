@@ -20,6 +20,17 @@ class SessionPagingTest {
     private val inserted = Session("new", "顶部新增", "w1", "codex", updatedAtMs = 100)
 
     @Test
+    fun globalDrawerSearchPreservesCompletionsAndReturnsSessionPermissions() {
+        val event = RecentCompletion("event", "old", "完成", 1, 100)
+        val state = SessionState(recentCompletions = listOf(event))
+        val hit = inserted.copy(permissionMode = PermissionMode.ReadOnly)
+        val merged = SessionReducer.mergeSessionPage(state, page(listOf(hit), 1, 0, 10), search)
+        assertEquals(listOf(event), merged.recentCompletions)
+        assertEquals(hit, merged.sessions[merged.searchPages.getValue(search).ids.single()])
+        assertTrue(merged.workspacePages.isEmpty())
+    }
+
+    @Test
     fun newerResponseToAnOffsetRestartsWorkspacePageFromZeroWithoutSkippingRows() = runBlocking {
         val old = SessionReducer.mergeSessionPage(SessionState(listRevision = 8), page(sessions, 8, 0, 10), workspace)
         val expected = listOf(inserted) + sessions.toMutableList().apply { removeAt(3); add(2, removeAt(13)) }

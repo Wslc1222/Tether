@@ -66,6 +66,7 @@ interface SessionEndpoint {
         model: String? = null,
         thinkingLevel: String? = null,
         expectedHostKey: String? = null,
+        permissionMode: PermissionMode? = null,
     ): Session
 
     suspend fun sendPrompt(
@@ -818,6 +819,11 @@ class RelayMacEndpoint(
         session
     }
 
+    fun clearCompletions(hostKey: String) {
+        val current = _state.value
+        if (current.hostKey == hostKey) _state.value = current.copy(sessionState = current.sessionState.clearCompletions())
+    }
+
     override suspend fun createSession(
         workspaceId: String,
         runnerId: String,
@@ -825,14 +831,10 @@ class RelayMacEndpoint(
         model: String?,
         thinkingLevel: String?,
         expectedHostKey: String?,
+        permissionMode: PermissionMode?,
     ): Session = withContext(Dispatchers.Main.immediate) {
-        val result = rpc("core.create_session", expectedHostKey, buildJsonObject {
-            put("workspace_id", workspaceId)
-            put("runner_id", runnerId)
-            put("title", title)
-            model?.let { put("model", it) }
-            thinkingLevel?.let { put("thinking_level", it) }
-        })
+        val params = CreateSessionParams(workspaceId, runnerId, title, model, thinkingLevel, permissionMode)
+        val result = rpc("core.create_session", expectedHostKey, WireJson.encodeToJsonElement(params).jsonObject)
         val session = WireJson.decodeFromJsonElement<Session>(result)
         // The event may arrive before the RPC result, with a more recent revision.
         val current = _state.value.sessionState

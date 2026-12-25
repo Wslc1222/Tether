@@ -280,3 +280,20 @@ data class HostInfo(
     @SerialName("tether_version") val tetherVersion: String = "",
     val transport: String = "自建中继",
 )
+
+internal fun Session.confirmPermission(requested: PermissionMode?): Session {
+    check(requested == null || permissionMode == requested) {
+        "当前 Mac 端暂不支持或未确认单会话权限覆盖，未发送指令。请在主机页修改全局默认或切回「跟随主机默认」。"
+    }
+    return this
+}
+
+@Serializable
+internal data class CreateSessionParams(
+    @SerialName("workspace_id") val workspaceId: String,
+    @SerialName("runner_id") val runnerId: String,
+    val title: String,
+    val model: String? = null,
+    @SerialName("thinking_level") val thinkingLevel: String? = null,
+    @SerialName("permission_mode") val permissionMode: PermissionMode? = null,
+)

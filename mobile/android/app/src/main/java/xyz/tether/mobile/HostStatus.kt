@@ -2,12 +2,10 @@ package xyz.tether.mobile
 
 import android.text.format.DateUtils
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -17,7 +15,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -53,6 +50,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
+internal val ConnectionPhase.canReconnect: Boolean
+    get() = this == ConnectionPhase.ERROR || this == ConnectionPhase.DISCONNECTED || this == ConnectionPhase.HOST_OFFLINE
+
 @Composable
 internal fun HostStatusScreen(
     endpoint: SessionEndpoint,
@@ -61,14 +61,14 @@ internal fun HostStatusScreen(
     onError: (String) -> Unit,
     modifier: Modifier = Modifier,
     onReconnect: (() -> Unit)? = null,
-    onOpenSettings: (() -> Unit)? = null,
+    devices: @Composable () -> Unit,
+    settings: @Composable () -> Unit,
 ) {
     val connection by endpoint.state.collectAsStateWithLifecycle()
     val state = connection.sessionState
     val host = connection.hostInfo
     val connected = connection.phase == ConnectionPhase.CONNECTED
     val palette = TetherPalette
-    val windowClass = LocalWindowClass.current
     val scope = rememberCoroutineScope()
     var refreshing by remember(connection.hostKey) { mutableStateOf(false) }
 
@@ -125,66 +125,16 @@ internal fun HostStatusScreen(
         )
     }
 
-    val permissionQuickCard: @Composable (() -> Unit)? = onOpenSettings?.let { openSettings ->
-        {
-            PermissionQuickCard(
-                mode = state.permissionMode,
-                connected = connected,
-                onClick = openSettings,
-            )
-        }
-    }
-
-    if (windowClass == TetherWindowClass.Expanded) {
-        Box(modifier.fillMaxSize().background(palette.canvasBg)) {
-            AdaptivePageContainer(maxWidth = 1120.dp) {
-                Column(
-                    Modifier.fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Column(
-                            Modifier.weight(1.15f),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            overviewCard()
-                            accountsCard()
-                        }
-                        Column(
-                            Modifier.weight(0.85f),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            botsCard()
-                            notificationsCard()
-                            permissionQuickCard?.invoke()
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        Box(modifier.fillMaxSize().background(palette.canvasBg)) {
-            AdaptivePageContainer {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    item(key = "overview") { overviewCard() }
-                    item(key = "accounts") { accountsCard() }
-                    item(key = "bots") { botsCard() }
-                    item(key = "notifications") { notificationsCard() }
-                    if (permissionQuickCard != null) {
-                        item(key = "permission") { permissionQuickCard() }
-                    }
-                }
-            }
+    AdaptivePageContainer(modifier) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text("我的设备", style = MaterialTheme.typography.headlineSmall)
+            devices()
+            overviewCard()
+            accountsCard()
+            botsCard()
+            notificationsCard()
+            settings()
         }
     }
 }
@@ -213,12 +163,6 @@ private fun HostOverviewCard(
         ConnectionPhase.ERROR -> "连接失败" to palette.statusErr
         ConnectionPhase.DISCONNECTED -> "未连接" to palette.textSecondary
     }
-    val canReconnect = onReconnect != null && connection.phase in setOf(
-        ConnectionPhase.ERROR,
-        ConnectionPhase.DISCONNECTED,
-        ConnectionPhase.HOST_OFFLINE,
-    )
-
     TetherCard {
         Row(
             Modifier.fillMaxWidth(),
@@ -291,7 +235,7 @@ private fun HostOverviewCard(
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = palette.errorText)
             }
         }
-        if (canReconnect) {
+        if (onReconnect != null && connection.phase.canReconnect) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(
@@ -466,43 +410,6 @@ private fun NotificationsCard(
                     uncheckedBorderColor = palette.controlBorder,
                 ),
             )
-        }
-    }
-}
-
-@Composable
-private fun PermissionQuickCard(
-    mode: PermissionMode,
-    connected: Boolean,
-    onClick: () -> Unit,
-) {
-    val palette = TetherPalette
-    TetherCard(
-        Modifier.clickable(role = Role.Button, onClick = onClick),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 52.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier.size(30.dp).background(palette.insetBg, MaterialTheme.shapes.medium),
-                contentAlignment = Alignment.Center,
-            ) {
-                PluginIcon("lock-keyhole", palette.textPrimary, Modifier.size(18.dp))
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("全局默认权限", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                Text(
-                    if (connected) "适用于新发起的请求" else "连接主机后可同步调整权限策略",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
-                )
-            }
-            if (connected) {
-                StatusPill(mode.displayLabel(), palette.accent)
-            }
-            PluginIcon("chevron-right", palette.textSecondary, Modifier.size(18.dp))
         }
     }
 }

@@ -144,7 +144,8 @@ internal class MobilePlugins(
     fun header(p: PluginSummary, h: JsonObject) {
         val mode = h.str("mode")
         val slot = mode.takeIf { it in p.slots }
-        slot?.let { windows.show(PluginSlot(p.id,it)) }
+        if (slot == "main_view") windows.openMain(p, false)
+        else slot?.let { windows.show(PluginSlot(p.id,it)) }
         dispatch(p.id,h.str("id"),null,slot,"header_action")
     }
 }
@@ -259,6 +260,7 @@ internal fun MobilePlugins.Surfaces(
     workspace: String?,
     session: String?,
     forms: MutableList<PluginForm>,
+    drawerActive: Boolean,
     layout: PluginLayout,
     navigate: (PluginDestination) -> Unit,
 ) {
@@ -315,7 +317,7 @@ internal fun MobilePlugins.Surfaces(
             }
         }
     }
-    if (connected) forms.firstOrNull()?.let { form ->
+    if (connected && !drawerActive) forms.firstOrNull()?.let { form ->
         key(form) { PluginDialog(form,state) { forms.remove(form) } }
     }
 }
@@ -349,43 +351,37 @@ internal fun MobilePlugins.Panel(c: EndpointState, layout: PluginLayout, slot: P
 
 @Composable
 internal fun MobilePlugins.PluginHostScreen(
-    p: PluginSummary, c: EndpointState, actions: PluginActions, layout: PluginLayout, menu: () -> Unit,
+    p: PluginSummary, c: EndpointState, actions: PluginActions, layout: PluginLayout, menu: (() -> Unit)?,
 ) {
     key(p.id) {
-        Column(Modifier.fillMaxSize().imePadding()) {
+        Column(Modifier.fillMaxSize()) {
             val palette = TetherPalette
             val left = "left_sidebar" in p.slots && p.sidebarMode == "plugin"
             val right = "right_panel" in p.slots
             val hidden = p.rail?.flag("hide_host_header") == true
             val tools: @Composable () -> Unit = {
                 ui(PluginSlot(p.id, "main_view"), c.sessionState.pluginRun(p.id)).DirectoryButton()
-                if (left) TouchIconButton({
-                    windows.toggleSidebar(PluginSlot(p.id, "left_sidebar"), layout)
-                }, Modifier.width(40.dp)) { PluginIcon("panel-left", palette.textPrimary, Modifier.size(20.dp), "切换左侧栏") }
                 HeaderActions(c.sessionState.plugins, actions, directLimit = if (left && right) 1 else 2)
                 if (right) TouchIconButton({
                     val slot = PluginSlot(p.id, "right_panel")
                     if (windows.right == slot) windows.close(slot) else windows.show(slot)
                 }, Modifier.width(40.dp)) { PluginIcon("panel-right", palette.textPrimary, Modifier.size(20.dp), "切换右侧栏") }
             }
-            if (hidden) {
-                // 宿主导航始终位于插件内容上方。窄屏没有常驻导航轨，需要保留名称和抽屉入口。
+            if (hidden && (menu != null || right || c.sessionState.plugins.any { actions.headers(it).isNotEmpty() })) {
+                // 仅保留宿主导航与插件工具，正文标题由插件绘制。
                 Row(
                     Modifier.fillMaxWidth().height(46.dp).background(palette.railBg).padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TouchIconButton(menu, Modifier.width(42.dp)) {
+                    if (menu != null) TouchIconButton(menu, Modifier.width(42.dp)) {
                         BadgedBox(badge = { PendingBadge(c.sessionState.pendingCount) }) {
                             Icon(Icons.Filled.Menu, "工作区抽屉", Modifier.size(21.dp), palette.textPrimary)
                         }
                     }
-                    if (layout.panes.windowClass == TetherWindowClass.Compact) {
-                        Text(p.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                            color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.weight(1f))
                     tools()
                 }
-            } else {
+            } else if (!hidden) {
                 ConversationHeader(p.name, menu, c.sessionState.pendingCount, actions = tools)
             }
             if (layout.at(SlotPlace.Header) != null) {
@@ -452,7 +448,8 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
         CircularProgressIndicator(Modifier.size(24.dp))
         return
     }
-    val scroll = when (name) {
+    val composer = root.nodes("children").any { it.str("kind") == "chat_composer" }
+    val scroll = !composer && when (name) {
         "main_view" -> p.rail?.str("main_layout") != "fixed"
         "main_header","command_tab" -> false
         else -> !root.flag("grow")
@@ -464,7 +461,7 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
                 TextButton({ ui.drag = null }) { Text("取消") }
             }
             Column(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier) {
-                val inset = name == "main_view" && p.rail?.flag("hide_host_header") != true && root.nodes("children").none { it.str("kind") == "chat_composer" }
+                val inset = name == "main_view" && p.rail?.flag("hide_host_header") != true && !composer
                 ui.Node(root, if (inset) Modifier.padding(10.dp) else Modifier)
             }
         }

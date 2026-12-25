@@ -110,7 +110,7 @@ internal fun PluginSummary.usesWebView(slot: String): Boolean {
 internal val PluginSummary.sidebarMode: String
     get() = rail?.str("sidebar_mode").orEmpty().ifBlank { if ("left_sidebar" in slots) "plugin" else "sessions" }
 
-internal enum class SlotPlace { Main, Header, Left, Right, Tab, Sheet, Dialog, Modal }
+internal enum class SlotPlace { Main, Header, Left, Right, Tab, Stage, Drawer, Sheet, Dialog, Modal }
 
 internal data class PluginLayout(
     val panes: PaneLayoutSpec,
@@ -131,8 +131,11 @@ internal class PluginWindows {
     var tab by mutableStateOf<PluginSlot?>(null)
         private set
     private var left by mutableStateOf<PluginSlot?>(null)
+    private var sidebarRequested by mutableStateOf(false)
     private var modal by mutableStateOf<PluginSlot?>(null)
     val right get() = (pane.target as? SupportingPaneTarget.PluginSlotPane)?.slot
+
+    fun dismissSidebar() { left = null }
 
     fun leave() {
         active = null
@@ -147,7 +150,8 @@ internal class PluginWindows {
         leave()
         active = plugin.id
         if (expanded && plugin.sidebarMode == "plugin" && "left_sidebar" in plugin.slots) {
-            show(PluginSlot(plugin.id, "left_sidebar"))
+            left = PluginSlot(plugin.id, "left_sidebar")
+            sidebarRequested = false
         }
     }
 
@@ -191,7 +195,7 @@ internal class PluginWindows {
                 close(PluginSlot(slot.id, "popover"))
                 tab = slot
             }
-            "left_sidebar" -> left = slot
+            "left_sidebar" -> { left = slot; sidebarRequested = true }
             "right_panel", "popover" -> {
                 if (tab?.id == slot.id) collapseTab()
                 if (slot.slot == "right_panel") right?.takeIf { it.id == slot.id && it.slot == "popover" }?.let(::close)
@@ -201,7 +205,9 @@ internal class PluginWindows {
         }
     }
 
-    fun layout(width: Dp, plugins: List<PluginSummary>, sessionsVisible: Boolean): PluginLayout {
+    fun layout(
+        width: Dp, plugins: List<PluginSummary>, sessionsVisible: Boolean, drawerOpen: Boolean = false,
+    ): PluginLayout {
         val enabled = plugins.filter { it.enabled }.associateBy { it.id }
         val main = enabled[active]
         fun available(key: PluginSlot) = enabled[key.id]?.slots?.contains(key.slot) == true
@@ -220,21 +226,27 @@ internal class PluginWindows {
             rightPaneWidth = (panel?.let { enabled[it.id]?.panelWidth } ?: 360).coerceIn(320, 520).dp,
         )
         val positions = buildMap {
-            if (main != null) {
+            // 独立窗口会抢先消费系统返回。在抽屉收起前保留请求，不挂载被遮挡的槽位。
+            val overlayLeft = sidebar != null && sidebarRequested && panes.dockedLeft == LeftPane.None &&
+                panes.supportingPlacement != SupportingPanePlacement.Docked
+            val deferOverlay = overlayLeft || drawerOpen && panes.dockedLeft == LeftPane.None
+            val stage = !deferOverlay && panel != null && panes.windowClass == TetherWindowClass.Compact
+            if (main != null && !stage) {
                 put(PluginSlot(main.id, "main_view"), SlotPlace.Main)
                 if ("main_header" in main.slots) put(PluginSlot(main.id, "main_header"), SlotPlace.Header)
             }
-            if (focusedTab != null) put(focusedTab, SlotPlace.Tab)
+            if (focusedTab != null && !stage) put(focusedTab, SlotPlace.Tab)
             if (sidebar != null) {
                 if (panes.dockedLeft == LeftPane.Plugin) put(sidebar, SlotPlace.Left)
-                else if (panel == null) put(sidebar, SlotPlace.Sheet)
+                else if (overlayLeft) put(sidebar, SlotPlace.Drawer)
             }
-            if (panel != null) put(panel, when {
+            if (panel != null && (!deferOverlay || panes.supportingPlacement == SupportingPanePlacement.Docked)) put(panel, when {
                 panes.supportingPlacement == SupportingPanePlacement.Docked -> SlotPlace.Right
                 panes.windowClass == TetherWindowClass.Medium -> SlotPlace.Dialog
+                panes.windowClass == TetherWindowClass.Compact -> SlotPlace.Stage
                 else -> SlotPlace.Sheet
             })
-            modal?.takeIf(::available)?.let { put(it, SlotPlace.Modal) }
+            if (!deferOverlay) modal?.takeIf(::available)?.let { put(it, SlotPlace.Modal) }
         }
         val web = positions.keys.lastOrNull { enabled.getValue(it.id).usesWebView(it.slot) }
         return PluginLayout(panes, positions, web)
@@ -303,7 +315,8 @@ data class PluginEvent(
 internal sealed interface PluginDestination {
     data class Command(val sessionId: String?) : PluginDestination
     data class MainView(val pluginId: String) : PluginDestination
-    data object Settings : PluginDestination
+    data object Hosts : PluginDestination
+    data object Plugins : PluginDestination
 }
 
 internal fun PluginEvent.destination(): PluginDestination? {
@@ -313,7 +326,8 @@ internal fun PluginEvent.destination(): PluginDestination? {
         ?: params.str("plugin_id").takeIf { it.isNotBlank() }
     return when {
         view == "command" -> PluginDestination.Command(params.str("session_id").takeIf { it.isNotBlank() })
-        view == "settings" -> PluginDestination.Settings
+        view == "settings" -> PluginDestination.Hosts
+        view == "plugins" -> PluginDestination.Plugins
         id != null -> PluginDestination.MainView(id)
         else -> null
     }

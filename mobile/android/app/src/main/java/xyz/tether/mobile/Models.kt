@@ -51,6 +51,7 @@ data class Session(
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0,
     @SerialName("last_attention_at_ms") val lastAttentionAtMs: Long? = null,
     val usage: SessionUsage? = null,
+    @SerialName("permission_mode") val permissionMode: PermissionMode? = null,
 )
 
 @Serializable

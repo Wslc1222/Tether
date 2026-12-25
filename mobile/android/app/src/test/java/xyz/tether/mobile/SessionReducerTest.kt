@@ -12,6 +12,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionReducerTest {
+    @Test fun recentEventsStayBoundedThroughReplayDeletionAndLocalDismissal() {
+        fun completed(seq: Long, id: Long) = frame(seq, "core.session_event", SessionEventAppended(
+            SessionEvent("e$id", if (id == 21L) first.id else second.id, timestampMs = id,
+                kind = SessionEventKind.Completed("完成", listOf("file")))))
+        var state = SessionReducer.replaceSnapshot(SessionState(), Snapshot(sessions = listOf(first, second)), 0, stream)
+        for (i in 1L..21L) state = SessionReducer.apply(state, completed(i, i))
+        assertEquals(20, state.recentCompletions.size)
+        assertEquals("e2", state.recentCompletions.last().eventId)
+        assertEquals(1, state.recentCompletions.first().changedFilesCount)
+        val replay = SessionReducer.authenticate(state,
+            AppFrame.Ok(host, 22, Snapshot(), listOf(completed(22, 20)), streamId = stream), 21)
+        assertEquals(state.recentCompletions, replay.recentCompletions)
+        val remaining = SessionReducer.apply(replay, frame(23, "core.session_deleted", SessionDeleted(first.id)))
+        assertEquals(19, remaining.recentCompletions.size)
+        assertTrue(remaining.clearCompletions().recentCompletions.isEmpty())
+        assertTrue(second.id in remaining.clearCompletions().sessions)
+        assertTrue(SessionReducer.replaceSnapshot(state, Snapshot(), 24).recentCompletions.isEmpty())
+    }
+
     private val first = Session("s1", "首个会话", "w1", "codex")
     private val second = Session("s2", "第二个会话", "w2", "agy")
     private val host = HostInfo("mac-dev", "Mac Studio")

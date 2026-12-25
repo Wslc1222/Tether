@@ -13,6 +13,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolTest {
+    @Test fun sessionPermissionIsNullableAndMustBeAcknowledged() {
+        val params = CreateSessionParams("w", "r", "title")
+        assertFalse(WireJson.encodeToString(params).contains("permission_mode"))
+        val native = WireJson.encodeToString(params.copy(permissionMode = PermissionMode.CliDefault))
+        assertEquals("cli_default", WireJson.parseToJsonElement(native).jsonObject.getValue("permission_mode").jsonPrimitive.content)
+        val old = WireJson.decodeFromString<Session>("""{"id":"s","title":"","workspace_id":"w","runner_id":"r"}""")
+        assertEquals(null, old.confirmPermission(null).permissionMode)
+        org.junit.Assert.assertThrows(IllegalStateException::class.java) { old.confirmPermission(PermissionMode.CliDefault) }
+        val explicit = old.copy(permissionMode = PermissionMode.CliDefault)
+        val encoded = WireJson.encodeToString(Session.serializer(), explicit)
+        assertTrue(encoded.contains("\"permission_mode\":\"cli_default\""))
+        assertEquals(explicit, WireJson.decodeFromString<Session>(encoded).confirmPermission(PermissionMode.CliDefault))
+    }
+
     @Test
     fun helloExplicitlyRequestsCompactAndProbeUsesDedicatedFrames() {
         val hello = WireJson.encodeToString<AppFrame>(AppFrame.Hello("phone", "token", 7))

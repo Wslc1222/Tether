@@ -59,6 +59,12 @@ internal class AppContainer(context: Context) {
         endpoint.connect(host)
     }
 
+    fun pins(host: String) = decodePins(preferences.getString("pins:${host.stableHostId()}", null))
+
+    fun savePins(host: String, pins: List<String>) {
+        preferences.edit().putString("pins:${host.stableHostId()}", encodePins(pins)).apply()
+    }
+
     fun lastSession(hostKey: String): String? = preferences.getString("last-session:$hostKey", null)
 
     fun rememberSession(hostKey: String, sessionId: String?) {
@@ -107,3 +113,6 @@ internal fun android.content.SharedPreferences.migrateHostKeys(hosts: List<Saved
     }
     check(edits.commit()) { "无法迁移主机偏好" }
 }
+
+internal fun encodePins(ids: List<String>) = ids.distinct().take(2).joinToString("\n")
+internal fun decodePins(raw: String?) = raw?.lines()?.filter(String::isNotBlank)?.distinct()?.take(2)

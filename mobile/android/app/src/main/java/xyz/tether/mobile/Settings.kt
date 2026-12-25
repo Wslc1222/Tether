@@ -3,29 +3,20 @@ package xyz.tether.mobile
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -44,18 +35,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
-
-internal fun PermissionMode.displayLabel(): String = when (this) {
-    PermissionMode.CliDefault -> "跟随 CLI 原生"
-    PermissionMode.ReadOnly -> "只读"
-    PermissionMode.AutoExecute -> "自动执行"
-    PermissionMode.FullAccess -> "完全访问"
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -68,14 +55,12 @@ internal fun SettingsScreen(
     reconnectEnabled: Boolean,
     onReconnectChanged: (Boolean) -> Unit,
     onError: (String) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val connection by endpoint.state.collectAsStateWithLifecycle()
     val hostKey = connection.hostKey
     val connected = connection.phase == ConnectionPhase.CONNECTED
     val permissionMode = connection.sessionState.permissionMode
     val palette = TetherPalette
-    val windowClass = LocalWindowClass.current
     val scope = rememberCoroutineScope()
     var readingPermission by remember(hostKey, connected) { mutableStateOf(connected) }
     var updatingPermission by remember(hostKey) { mutableStateOf(false) }
@@ -123,15 +108,15 @@ internal fun SettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary,
             )
-            FlowRow(
-                modifier = Modifier.selectableGroup().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Row(Modifier.fillMaxWidth().selectableGroup().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 PermissionMode.entries.forEach { mode ->
                     TetherFilterChip(
                         selected = hostKey != null && permissionMode == mode,
                         enabled = connected && !readingPermission && !updatingPermission,
-                        label = mode.displayLabel(),
+                        label = if (mode == PermissionMode.CliDefault) "CLI 原生" else mode.displayLabel,
+                        showCheck = false,
+                        modifier = Modifier.weight(1f),
                         onClick = {
                             if (mode == permissionMode || readingPermission || updatingPermission) return@TetherFilterChip
                             updatingPermission = true
@@ -223,54 +208,11 @@ internal fun SettingsScreen(
         }
     }
 
-    if (windowClass == TetherWindowClass.Expanded) {
-        Box(modifier.fillMaxSize().background(palette.canvasBg)) {
-            AdaptivePageContainer(maxWidth = 1040.dp) {
-                Row(
-                    Modifier.fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Column(
-                        Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        SectionLabel("外观与设备")
-                        appearanceCard()
-                        deviceNameCard()
-                        SectionLabel("关于", Modifier.padding(top = 4.dp))
-                        versionCard()
-                    }
-                    Column(
-                        Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        SectionLabel("主机与连接")
-                        permissionCard()
-                        reconnectCard()
-                    }
-                }
-            }
-        }
-    } else {
-        Box(modifier.fillMaxSize().background(palette.canvasBg)) {
-            AdaptivePageContainer {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item(key = "appearance") { appearanceCard() }
-                    item(key = "permission") { permissionCard() }
-                    item(key = "device") { deviceNameCard() }
-                    item(key = "reconnect") { reconnectCard() }
-                    item(key = "version") { versionCard() }
-                }
-            }
-        }
-    }
+    permissionCard()
+    appearanceCard()
+    reconnectCard()
+    deviceNameCard()
+    versionCard()
 
     nameDraft?.let { draft ->
         val name = draft.trim()
@@ -330,16 +272,6 @@ internal fun SettingsScreen(
 }
 
 @Composable
-private fun SectionLabel(text: String, modifier: Modifier = Modifier) {
-    Text(
-        text,
-        modifier = modifier.padding(start = 4.dp),
-        style = MaterialTheme.typography.titleSmall,
-        color = TetherPalette.textSecondary,
-    )
-}
-
-@Composable
 internal fun TetherFilterChip(
     selected: Boolean,
     label: String,
@@ -359,8 +291,7 @@ internal fun TetherFilterChip(
         modifier.selectable(selected, enabled, Role.RadioButton, onClick)
             .padding(vertical = 4.dp)
             .background(if (selected) palette.accentSoft else palette.insetBg, shape)
-            .border(1.dp, if (selected) palette.accent else palette.hairline, shape)
-            .heightIn(min = 36.dp).padding(horizontal = if (showCheck) 10.dp else 5.dp),
+            .heightIn(min = 48.dp).padding(horizontal = if (showCheck) 10.dp else 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
     ) {

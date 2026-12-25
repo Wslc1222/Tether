@@ -1,6 +1,6 @@
 package xyz.tether.mobile
 
-import androidx.compose.material3.DrawerValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
@@ -13,18 +13,42 @@ import org.junit.Test
 
 class ConversationNavigationTest {
     @Test
+    fun drawerClampsSpringOvershootAtBothEndsWithoutChangingDragPosition() {
+        assertEquals(0f, safeDrawerProgress(-.006f), 0f)
+        assertEquals(.45f, safeDrawerProgress(.45f), 0f)
+        assertEquals(1f, safeDrawerProgress(1.008f), 0f)
+    }
+
+    @Test
+    fun drawerClaimsOnlyUnconsumedHorizontalSwipesOutsideTheBackEdge() {
+        fun start(dx: Float, dy: Float = 0f, x: Int = 160, open: Boolean = false, consumed: Boolean = false) =
+            drawerDragStart(open, x.dp, Offset(dx, dy), slop = 8f, consumed = consumed)
+
+        assertEquals(DrawerDrag.Ignore, start(32f, x = 23))
+        assertEquals(DrawerDrag.Claim, start(32f, x = 24))
+        assertEquals(DrawerDrag.Claim, start(32f))
+        assertEquals(DrawerDrag.Wait, start(4f))
+        assertEquals(DrawerDrag.Ignore, start(12f, dy = 36f))
+        assertEquals(DrawerDrag.Ignore, start(-32f))
+        assertEquals(DrawerDrag.Ignore, start(32f, consumed = true))
+        assertEquals(DrawerDrag.Ignore, start(-32f, open = true, consumed = true))
+        assertEquals(DrawerDrag.Claim, start(-32f, open = true))
+        assertEquals(DrawerDrag.Claim, start(-32f, x = 370, open = true))
+    }
+
+    @Test
     fun navigationBackConsumesOnlyTheFrontLayer() {
         fun conversation(drawer: Boolean, plugin: Boolean, inspector: Boolean) =
-            homeBackAction(HomePage.Conversation, false, drawer, plugin, inspector)
+            homeBackAction(TopTab.Chat, false, drawer, plugin, inspector)
 
-        assertEquals(HomeBack.Inspector, conversation(true, true, true))
+        assertEquals(HomeBack.Drawer, conversation(true, true, true))
         assertEquals(HomeBack.Drawer, conversation(true, true, false))
         assertEquals(HomeBack.Plugin, conversation(false, true, false))
         assertEquals(HomeBack.Exit, conversation(false, false, false))
-        assertEquals(HomeBack.Picker, homeBackAction(HomePage.HostsFromStatus, true, false, false, false))
-        assertEquals(HomeBack.Secondary, homeBackAction(HomePage.Status, false, false, false, false))
-        assertEquals(HomeBack.Secondary, homeBackAction(HomePage.Settings, false, false, false, false))
-        assertEquals(HomeBack.Secondary, homeBackAction(HomePage.Status, false, false, true, false))
+        assertEquals(HomeBack.Picker, homeBackAction(TopTab.Hosts, true, false, false, false))
+        assertEquals(HomeBack.Secondary, homeBackAction(TopTab.Hosts, false, false, false, false))
+        assertEquals(HomeBack.Secondary, homeBackAction(TopTab.Inbox, false, false, false, false))
+        assertEquals(HomeBack.Plugin, homeBackAction(TopTab.Hosts, false, false, true, false))
     }
 
     @Test
@@ -69,18 +93,24 @@ class ConversationNavigationTest {
     }
 
     @Test
-    fun drawerConsumesBackDuringOpeningAndWhileOpen() {
-        assertTrue(drawerConsumesBack(DrawerValue.Closed, DrawerValue.Open))
-        assertTrue(drawerConsumesBack(DrawerValue.Open, DrawerValue.Closed))
-        assertFalse(drawerConsumesBack(DrawerValue.Closed, DrawerValue.Closed))
+    fun pluginOriginsAndDrawerModes() {
+        assertEquals(TopTab.Plugins, PluginOrigin.Directory.returnTab())
+        for (origin in PluginOrigin.entries - PluginOrigin.Directory) assertEquals(TopTab.Chat, origin.returnTab())
+        assertEquals(DrawerMode.Sessions, drawerMode(TopTab.Chat, null))
+        assertEquals(DrawerMode.Inbox, drawerMode(TopTab.Inbox, null))
+        for (tab in listOf(TopTab.Plugins, TopTab.Hosts)) assertEquals(DrawerMode.None, drawerMode(tab, null))
+        fun plugin(mode: String, slots: List<String> = listOf("left_sidebar")) = PluginSummary("p", slots = slots,
+            entries = WireJson.decodeFromString("""{"rail":{"sidebar_mode":"$mode"}}"""))
+        assertEquals(DrawerMode.None, drawerMode(TopTab.Chat, plugin("none")))
+        assertEquals(DrawerMode.None, drawerMode(TopTab.Chat, plugin("plugin", emptyList())))
+        assertEquals(DrawerMode.Plugin, drawerMode(TopTab.Chat, plugin("plugin")))
+        assertEquals(DrawerMode.Sessions, drawerMode(TopTab.Chat, plugin("sessions")))
     }
 
     @Test
-    fun backingOutOfHostPickerRestoresItsOrigin() {
-        val fromStatus = HomePage.Status.openHostPicker()
-        assertTrue(fromStatus.isHostPicker)
-        assertEquals(HomePage.Status, fromStatus.openHostPicker().backFromHostPicker())
-        assertEquals(HomePage.Conversation, HomePage.Conversation.openHostPicker().backFromHostPicker())
+    fun currentHostOffersRetryOnlyWhenConnectionIsDown() {
+        assertEquals(setOf(ConnectionPhase.ERROR, ConnectionPhase.DISCONNECTED, ConnectionPhase.HOST_OFFLINE),
+            ConnectionPhase.entries.filter { it.canReconnect }.toSet())
     }
 
     @Test
@@ -128,7 +158,7 @@ class ConversationNavigationTest {
         assertEquals(Color(0xFF123456), light.runnerColor(codex.id, codex.brand))
         assertEquals(Color(0xFFABCDEF), dark.runnerColor(codex.id, codex.brand))
         assertEquals(Color.Black, light.runnerColor(agy.id, agy.brand))
-        assertEquals(dark.runnerAgy, dark.runnerColor(agy.id, agy.brand))
+        assertEquals(dark.textSecondary, dark.runnerColor(agy.id, agy.brand))
         assertEquals(null, legacy.brand)
         assertEquals(light.textSecondary, light.runnerColor(legacy.id, legacy.brand))
     }
@@ -184,7 +214,8 @@ class ConversationNavigationTest {
         assertEquals("LIANGdeMacBook-Pro", shortHostName("LIANGdeMacBook-Pro.local"))
         assertEquals("Studio", shortHostName("Studio.LOCAL."))
         assertEquals("office.local.net", shortHostName("office.local.net"))
-        val names = mapOf("other" to "任务面板")
+        val names = mapOf("other" to "任务面板", "agent-group" to "智能体群聊", "mobile-bridge" to "手机")
+        assertEquals("插件", promptSourceLabel("plugin:agent-group", emptyMap()))
         for (sender in listOf("plugin:agent-group", "plugin:agent-group:123", "plugin:agent-group:summary:abc")) {
             assertEquals("智能体群聊", promptSourceLabel(sender, names))
         }
@@ -214,21 +245,12 @@ class ConversationNavigationTest {
     }
 
     @Test
-    fun drawerReservesBothQuotaValuesIndependentlyOfNameLength() {
-        val runners = listOf(
-            RunnerInfo("agy", "Antigravity", true),
-            RunnerInfo("hidden", "不可用", false),
-            RunnerInfo("codex", "Codex", true),
-        )
-        val accounts = listOf(
-            RunnerAccountInfo("codex", limits = listOf(AccountLimit("a", "主要额度", usedPercent = 12.0))),
-            RunnerAccountInfo("agy", limits = listOf(AccountLimit("a", "主要额度", usedPercent = 1.0))),
-        )
-        val compact = drawerQuotas(runners, accounts)
-        assertEquals("Antigravity 99% · Codex 88%", compact.joinToString(" · ") { "${it.name} ${it.value}" })
-        val longName = runners.first().copy(displayName = "超长名称".repeat(10))
-        assertEquals(listOf("99%", "88%"), drawerQuotas(listOf(longName, runners.last()), accounts).map { it.value })
-        assertEquals(listOf("就绪", "未登录"), drawerQuotas(runners,
-            listOf(RunnerAccountInfo("codex", state = AccountState.SignedOut))).map { it.value })
+    fun inboxMatchesLegacyOriginAndCombinesWorkspaceAndSource() {
+        val origin = WireJson.decodeFromString<SessionOrigin>("""{"type":"brain","brain_id":"assistant"}""")
+        val session = Session("s", "会话", "repo", "runner", origin)
+        val filter = InboxFilter(workspace = "repo", source = "assistant")
+        assertTrue(filter.accepts(session))
+        assertFalse(filter.accepts(session.copy(workspaceId = "other")))
+        assertFalse(filter.accepts(session.copy(origin = SessionOrigin())))
     }
 }

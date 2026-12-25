@@ -26,6 +26,18 @@ class SessionApprovalTest {
     private val request = PendingApproval("approval", "session", "turn", "执行命令", options = options)
 
     @Test
+    fun swipingNeverSelectsAnAllowOptionAndQuickActionsShareTheRequest() {
+        assertNull(swipeDecision(request, 80f))
+        val reject = requireNotNull(swipeDecision(request, -80f))
+        assertNull(reject.optionId)
+        val store = ConversationStore()
+        val quick = store.session("mac", request.sessionId)
+        quick.question(request.controlKey)?.page = 2
+        assertEquals(2, store.session("mac", request.sessionId).question(request.controlKey)?.page)
+        assertEquals(0, quick.question(request.copy(requestId = "new").controlKey)?.page)
+    }
+
+    @Test
     fun labelsNeverDetermineDecisionsAndNullRejectionIsIndependent() {
         val choices = approvalChoices(request)
         assertEquals(options.map { it.id }, choices.filter { it.optionId != null }.map { it.optionId })

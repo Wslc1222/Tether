@@ -216,7 +216,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 }
                 val shape = RoundedCornerShape(50)
                 Box(Modifier.size(size.dp).background(palette.surfaceBg, shape)
-                    .background(palette.softBackground(color),shape).border(1.dp, palette.surfaceBg, shape),
+                    .background(palette.softBackground(color),shape),
                     contentAlignment = Alignment.Center) {
                     if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size((size * .7f).dp))
                     else Text(n.str("name").take(1), color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1)
@@ -315,7 +315,7 @@ internal fun Choice(value: String, options: Map<String,String>, placeholder: Str
     Box {
         Row(Modifier.clickable(enabled = enabled, role = Role.Button) { open = true }
             .padding(vertical = 4.dp).background(TetherPalette.insetBg, RoundedCornerShape(9.dp))
-            .border(1.dp, TetherPalette.controlBorder, RoundedCornerShape(9.dp))
+
             .sizeIn(minWidth = 40.dp, minHeight = 34.dp).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -363,7 +363,7 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     // reveal_on_hover 在触屏上保持容器和子操作常显。
     val row = kind == "row" || n.str("direction") in listOf("row","horizontal")
     val lane = n.str("surface") == "lane"
-    val shape = if (n.str("radius") == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(n.str("radius","md")))
+    val shape = if (n.str("radius") == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(n.str("radius", if (card || lane) "xl" else "md")))
     val surface = when {
         lane -> palette.sidebarBg
         card || n.str("surface") == "surface" -> palette.surfaceBg
@@ -373,7 +373,8 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     var frame: Modifier = if (card || lane) Modifier.fillMaxWidth() else Modifier
     val border = n.pluginBorder
     if (surface != Color.Transparent || border) frame = frame.clip(shape).background(surface)
-    if (border) frame = frame.border(1.dp,palette.hairline,shape)
+    if (border && n.flag("border")) frame = frame.border(1.dp,palette.hairline,shape)
+    else if (border) frame = frame.background(palette.insetBg.copy(.32f), shape)
     if (n.flag("accent_bar")) frame = frame.drawBehind { drawRect(color,size = size.copy(width = 3.dp.toPx())) }
     val header = slot.slot == "main_header"
     val compactHeader = header && pluginViewportWidth(LocalSlotMaxWidth.current) < 600.dp

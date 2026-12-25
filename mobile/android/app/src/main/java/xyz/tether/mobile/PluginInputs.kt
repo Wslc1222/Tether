@@ -399,7 +399,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 decorationBox = { inner ->
                     val frame = if (composer) Modifier.heightIn(min = 34.dp).padding(horizontal = 6.dp, vertical = 5.dp)
                         else Modifier.heightIn(min = 38.dp).clip(shape).background(palette.surfaceBg)
-                            .border(1.dp, if (focused) palette.accent else palette.controlBorder, shape)
+                            .background(if (focused) palette.accentSoft else palette.insetBg, shape)
                             .padding(horizontal = 10.dp)
                     Box(frame.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                         if (field.text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyMedium,

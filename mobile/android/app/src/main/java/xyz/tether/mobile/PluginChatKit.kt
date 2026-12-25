@@ -150,14 +150,14 @@ internal fun PluginUi.Message(n: JsonObject) {
     val palette = TetherPalette
     val cardTone = n.str("card_tone")
     val tint = tone(if (style == "danger" || style == "warning") style else cardTone)
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(18.dp)
     val bg = when {
         style == "danger" || style == "warning" || cardTone.isNotBlank() -> palette.softBackground(tint)
         user -> palette.accentSoft
         else -> Color.Transparent
     }
     Column(Modifier.fillMaxWidth(),horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
-        val card = if (cardTone.isNotBlank()) Modifier.border(1.dp, tint.copy(alpha = .28f), shape) else Modifier
+        val card = if (cardTone.isNotBlank()) Modifier.background(tint.copy(alpha = .035f), shape) else Modifier
         val dense = style == "compact" && cardTone.isBlank()
         Column(card.background(bg,shape).padding(horizontal = if (dense) 4.dp else 10.dp, vertical = if (dense) 4.dp else 7.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -292,7 +292,7 @@ internal fun PluginUi.Composer(n: JsonObject) {
                 }
             }
             Column(Modifier.fillMaxWidth().clip(shape).background(palette.surfaceBg)
-                .border(1.dp, palette.controlBorder, shape).padding(horizontal = 6.dp, vertical = 3.dp)) {
+                .padding(horizontal = 6.dp, vertical = 3.dp)) {
                 Editor(n)
                 val leading = n.nodes("leading_actions")
                 val trailing = n.nodes("trailing_actions")

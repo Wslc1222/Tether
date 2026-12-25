@@ -32,6 +32,8 @@ private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
         aliases.forEach { put(it, vector) }
     }
 
+    register("inbox", "M3 13L6 4H18L21 13V20H3ZM3 13H8L10 16H14L16 13H21")
+    register("monitor", "M3 4H21V16H3ZM12 16V20M8 20H16")
     register("wrap-text", "M3 6H21M3 12H17A3 3 0 0 1 17 18H13M15 16L13 18L15 20M3 18H7")
     register("file-text", file + "M8 8H10M8 13H16M8 17H14")
     register("file-diff", file + "M8 11H12M10 9V13M11 17H16", "diff")

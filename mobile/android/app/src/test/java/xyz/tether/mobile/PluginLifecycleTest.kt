@@ -147,7 +147,8 @@ class PluginLifecycleTest {
         assertEquals(PluginDestination.MainView("p"),route("""{"view":"plugin","plugin_id":"p"}"""))
         assertEquals(PluginDestination.Command("abc"),route("""{"view":"command","session_id":"abc"}"""))
         assertEquals(PluginDestination.Command(null),route("""{"view":"command"}"""))
-        assertEquals(PluginDestination.Settings,route("""{"view":"settings"}"""))
+        assertEquals(PluginDestination.Plugins,route("""{"view":"plugins"}"""))
+        assertEquals(PluginDestination.Hosts,route("""{"view":"settings"}"""))
     }
 
     @Test fun backgroundCommandTabKeepsMetadataAndCanBeRefocused() {
@@ -188,6 +189,7 @@ class PluginLifecycleTest {
         for ((i, width) in listOf(412, 768, 840, 1280, 1004, 412).withIndex()) {
             val layout = windows.layout(width.dp, listOf(tool), true)
             val place = when (width) {
+                412 -> SlotPlace.Stage
                 768 -> SlotPlace.Dialog
                 1280, 1004 -> SlotPlace.Right
                 else -> SlotPlace.Sheet
@@ -201,6 +203,41 @@ class PluginLifecycleTest {
         val empty = windows.layout(1280.dp, listOf(tool), true)
         assertEquals(setOf(panel), mounts.reconcile(connected, empty).unmount)
         assertTrue(mounts.reconcile(connected, empty).unmount.isEmpty())
+    }
+
+    @Test fun drawerDefersNativePluginWindowsUntilDismissed() {
+        val windows = PluginWindows()
+        val modal = PluginSlot(tool.id, "modal")
+        val plugins = listOf(tool.copy(slots = tool.slots + modal.slot))
+        windows.show(panel)
+        windows.show(modal)
+        assertTrue(windows.layout(680.dp, plugins, true, drawerOpen = true).positions.isEmpty())
+        val revealed = windows.layout(680.dp, plugins, true)
+        assertEquals(modal, revealed.at(SlotPlace.Modal))
+        assertEquals(panel, revealed.at(SlotPlace.Dialog))
+        fun back(open: Boolean) = homeBackAction(TopTab.Chat, false, open, true, true, overlayOpen = true)
+        assertEquals(HomeBack.Drawer, back(true))
+        assertEquals(HomeBack.PluginOverlay, back(false))
+    }
+
+    @Test fun compactStageAndDrawerKeepTheirDeclaredSlots() {
+        val owner = tool.copy(slots = listOf("main_view", "left_sidebar", "popover", "command_tab"))
+        val windows = PluginWindows()
+        windows.openMain(owner, false)
+        val sidebar = PluginSlot(owner.id, "left_sidebar")
+        windows.show(sidebar)
+        fun layout(width: Int) = windows.layout(width.dp, listOf(owner), false)
+        assertEquals(sidebar, layout(399).at(SlotPlace.Drawer))
+        assertEquals(sidebar, layout(1100).at(SlotPlace.Left))
+        windows.dismissSidebar()
+        val popover = PluginSlot(owner.id, "popover")
+        windows.show(popover)
+        assertEquals(mapOf(popover to SlotPlace.Stage), layout(399).positions)
+        windows.close(popover)
+        assertEquals("main_view", layout(399).at(SlotPlace.Main)?.slot)
+        val tab = PluginSlot(owner.id, "command_tab")
+        windows.show(tab)
+        assertEquals(tab, layout(399).at(SlotPlace.Tab))
     }
 
     @Test fun pluginSidebarReplacesSessionsAndRestoresAfterNarrowDock() {
@@ -309,6 +346,46 @@ class PluginLifecycleTest {
         assertFalse(sync(connection = newAuth).deactivate)
     }
 
+    @Test fun sidebarDefaultsAndOverridesAgreeOnPhoneAndTablet() {
+        fun checkMode(hasLeft: Boolean, declared: String?, expected: DrawerMode, dock: LeftPane) {
+            val rail = buildJsonObject {
+                put("target", "main_view")
+                declared?.let { put("sidebar_mode", it) }
+            }
+            val owner = tool.copy(
+                slots = if (hasLeft) listOf("main_view", "left_sidebar") else listOf("main_view"),
+                entries = buildJsonObject { put("rail", rail) },
+            )
+            assertEquals(expected, drawerMode(TopTab.PinnedPlugin(owner.id), owner))
+            val windows = PluginWindows()
+            windows.openMain(owner, true)
+            assertEquals(dock, windows.layout(1100.dp, listOf(owner), true).panes.dockedLeft)
+        }
+        checkMode(false, null, DrawerMode.Sessions, LeftPane.Sessions)
+        checkMode(true, null, DrawerMode.Plugin, LeftPane.Plugin)
+        checkMode(true, "none", DrawerMode.None, LeftPane.None)
+        checkMode(true, "sessions", DrawerMode.Sessions, LeftPane.Sessions)
+        checkMode(true, "plugin", DrawerMode.Plugin, LeftPane.Plugin)
+    }
+
+    @Test fun edgeDragRestoresDisplacedSidebarOnlyAfterThreshold() {
+        val owner = tool.copy(slots = tool.slots + listOf("main_view", "left_sidebar"))
+        val windows = PluginWindows()
+        val sidebar = PluginSlot(owner.id, "left_sidebar")
+        windows.openMain(owner, true)
+        windows.show(panel)
+        fun layout() = windows.layout(1100.dp, listOf(owner), true)
+        val displaced = layout()
+        assertEquals(panel, displaced.at(SlotPlace.Right))
+        assertFalse(sidebar in displaced.positions)
+        assertFalse(drawerGestureToggles(open = false, fraction = .15f))
+        assertFalse(drawerGestureToggles(open = true, fraction = .9f))
+        if (drawerGestureToggles(open = false, fraction = .5f)) windows.toggleSidebar(sidebar, displaced)
+        assertEquals(sidebar, layout().at(SlotPlace.Left))
+        assertNull(windows.right)
+        assertTrue(layout().panes.mainWidth >= MIN_MAIN_PANE_WIDTH)
+    }
+
     @Test fun reopeningAFittingSidebarDoesNotCloseTheRightPanel() {
         val owner = tool.copy(slots = tool.slots + listOf("main_view", "left_sidebar"))
         val windows = PluginWindows()
@@ -354,7 +431,7 @@ class PluginLifecycleTest {
 
     @Test fun backOnlyDismissesTheForemostVisiblePanelOrTab() {
         fun back(panel: Boolean, drawer: Boolean, tab: Boolean, inspector: Boolean = false) =
-            homeBackAction(HomePage.Conversation, false, drawer, false, inspector, panelOpen = panel, tabOpen = tab)
+            homeBackAction(TopTab.Chat, false, drawer, false, inspector, panelOpen = panel, tabOpen = tab)
         assertEquals(HomeBack.Drawer, back(true, true, true))
         assertEquals(HomeBack.PluginPanel, back(true, false, true))
         assertEquals(HomeBack.Tab, back(false, false, true, inspector = true))

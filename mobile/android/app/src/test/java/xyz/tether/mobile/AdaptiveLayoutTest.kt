@@ -25,10 +25,14 @@ class AdaptiveLayoutTest {
 
         val tablet = computePaneLayout(839.dp, pluginLeftOpen = true, supportingPane = plugin)
         assertEquals(TetherWindowClass.Medium, tablet.windowClass)
-        assertEquals(LeftPane.None, tablet.dockedLeft)
-        assertEquals(680.dp, tablet.readingWidth)
+        assertEquals(LeftPane.Plugin, tablet.dockedLeft)
+        assertEquals(503.dp, tablet.readingWidth)
         assertEquals(SupportingPanePlacement.Sheet, tablet.supportingPlacement)
 
+        val dock = computePaneLayout(812.dp, supportingPane = plugin, rightPaneWidth = 320.dp)
+        assertEquals(SupportingPanePlacement.Docked, dock.supportingPlacement)
+        assertEquals(MIN_MAIN_PANE_WIDTH, dock.mainWidth)
+        assertEquals(LeftPane.None, dock.dockedLeft)
         val expanded = computePaneLayout(840.dp)
         assertEquals(TetherWindowClass.Expanded, expanded.windowClass)
         assertEquals(64.dp, expanded.railWidth)
