@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <title>Tether · 浮空底栏工作台</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <div id="phone">
+      <div class="system"><strong>11:24</strong><i></i><span></span></div>
+      <aside id="drawer" inert>
+        <div class="row drawer-search">
+          <label
+            ><span></span><input placeholder="搜索会话或工作区" type="search" aria-label="搜索会话或工作区"
+          /></label>
+        </div>
+        <div id="sessions" class="scroll"></div>
+        <footer></footer>
+      </aside>
+      <main>
+        <header></header>
+        <div id="signal"></div>
+        <div id="sub"></div>
+        <div id="feed" class="scroll"></div>
+        <div id="composer"></div>
+        <nav>
+          <div id="pill"></div>
+          <div id="tabs"></div>
+        </nav>
+        <button id="restore" data-act="restore" aria-label="显示底栏"></button>
+        <div id="mask" data-act="closeDrawer"></div>
+      </main>
+      <div id="overlay"></div>
+      <div id="notice" role="status"></div>
+    </div>
+    <script src="ui.js"></script>
+    <script src="sample.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

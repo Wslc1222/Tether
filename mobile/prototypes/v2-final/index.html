@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tether · V2 浮空底栏工作台</title>
+    <link rel="stylesheet" href="shell.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand"><i></i>Tether <small>Android 远控端</small></div>
+      <div class="tools"><button id="theme"></button><button id="pure" title="全屏纯手机模式"></button></div>
+    </header>
+    <main>
+      <section id="stage">
+        <div class="device"><iframe title="Tether 远控端" src="app.html"></iframe></div>
+      </section>
+      <aside>
+        <div class="title">
+          <h1>浮空底栏工作台</h1>
+          <b>V2</b>
+        </div>
+        <p>右滑切换会话，底栏直达任务与插件。<br />轻点下方场景，在手机里试用。</p>
+        <section id="scenes"></section>
+        <div class="links">
+          <button id="reset">重置演示</button><a href="app.html" target="_blank" rel="noopener">独立打开</a>
+        </div>
+        <small>393 × 852　·　离线模拟数据</small>
+      </aside>
+    </main>
+    <button id="exit" title="退出纯手机模式" aria-label="退出纯手机模式"></button>
+    <script src="ui.js"></script>
+    <script>
+      const scenes = [
+        ['drawer', 'sidebar', '会话抽屉', '左滑关闭，点工作区 + 新建'],
+        ['new', 'new', '一句话新建', '横滑参数，点输入框收起底栏'],
+        ['context', 'sliders', '会话上下文', '点击标题查看用量、调整模型'],
+        ['quick', 'shield', '跨会话快批', '留在当前对话处理命令'],
+        ['tasks', 'layers', '任务流', '右滑批准，左滑拒绝'],
+        ['question', 'help', '多步提问', '选择选项或输入自定义回答'],
+        ['steer', 'pulse', '运行中插话', '发送插话或随时停止'],
+        ['plugins', 'pin', '插件钉选', '最多两个，长按底栏图标移除'],
+        ['agent-group', 'users', '智能体群聊', '横滑话题，切换后发送消息'],
+        ['workspace-diff', 'diff', '代码变更', '选文件，带入对话审阅'],
+      ]
+      const frame = $('iframe')
+      let dark = false
+      $('.brand i').innerHTML = icon('logo')
+      $('#pure').innerHTML = icon('full') + '<span>纯手机模式</span>'
+      $('#exit').innerHTML = icon('x')
+      $('#reset').insertAdjacentHTML('afterbegin', icon('reset'))
+      $('a').insertAdjacentHTML('beforeend', icon('external'))
+      $('#scenes').innerHTML = scenes
+        .map(([id, i, title, hint]) =>
+          b(id, icon(i) + '<span>' + title + '<small>' + hint + '</small></span>' + icon('chevronRight')),
+        )
+        .join('')
+      function setTheme(value) {
+        dark = value
+        document.body.classList.toggle('dark', dark)
+        $('#theme').innerHTML = icon(dark ? 'sun' : 'moon') + '<span>' + (dark ? '浅色' : '深色') + '</span>'
+        $('#theme').title = dark ? '切换浅色' : '切换深色'
+        $('a').href = 'app.html' + (dark ? '#dark' : '')
+      }
+      function fit() {
+        const pure = document.body.classList.contains('pure')
+        const s = Math.max(
+          0.25,
+          Math.min(
+            pure ? 1.35 : 1,
+            (innerHeight - (pure ? 18 : 96)) / 868,
+            (innerWidth - (pure || innerWidth < 760 ? 18 : 370)) / 409,
+          ),
+        )
+        $('#stage').style.setProperty('--s', s)
+      }
+      function toggle() {
+        document.body.classList.toggle('pure')
+        fit()
+        scrollTo(0, 0)
+      }
+      $('#theme').onclick = () => {
+        setTheme(!dark)
+        frame.contentWindow.postMessage({ theme: dark }, '*')
+      }
+      $('#pure').onclick = $('#exit').onclick = toggle
+      $('#scenes').onclick = (e) => {
+        const item = e.target.closest('button')
+        if (!item) return
+        all('#scenes button').forEach((node) => node.classList.toggle('active', item === node))
+        frame.contentWindow.postMessage({ scene: item.dataset.act }, '*')
+        if (innerWidth < 760) scrollTo({ top: 0, behavior: 'smooth' })
+      }
+      $('#reset').onclick = () => {
+        all('.active').forEach((el) => el.classList.remove('active'))
+        frame.src = 'app.html?reset=' + Date.now() + (dark ? '#dark' : '')
+      }
+      addEventListener('message', (e) => {
+        if (e.source === frame.contentWindow && typeof e.data?.theme === 'boolean') setTheme(e.data.theme)
+        if (e.source === frame.contentWindow && e.data?.escape && document.body.classList.contains('pure'))
+          toggle()
+      })
+      addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && document.body.classList.contains('pure')) toggle()
+      })
+      addEventListener('resize', fit)
+      setTheme(false)
+      fit()
+    </script>
+  </body>
+</html>
