@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS group_topics (
     title TEXT NOT NULL,
     title_auto INTEGER NOT NULL DEFAULT 1,
     title_custom INTEGER NOT NULL DEFAULT 0,
+    tab_order INTEGER,
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
     summary TEXT NOT NULL DEFAULT '',
     summary_until_msg_id INTEGER NOT NULL DEFAULT 0,
@@ -247,7 +248,7 @@ def message_text(message: dict[str, Any]) -> str:
 def _record(row: sqlite3.Row) -> dict[str, Any]:
     record = {
         key: row[key] for key in row.keys()
-        if key not in {"alias", "max_hops", "hops_used", "recent_speakers_json"}
+        if key not in {"alias", "max_hops", "hops_used", "recent_speakers_json", "tab_order"}
     }
     for name, column in JSON_COLUMNS.items():
         if column in record:
@@ -327,6 +328,7 @@ class Store:
             ("groups", "topic_start_msg_id", "INTEGER NOT NULL DEFAULT 0"),
             ("groups", "active_topic_id", "TEXT REFERENCES group_topics(id)"),
             ("group_topics", "title_custom", "INTEGER NOT NULL DEFAULT 0"),
+            ("group_topics", "tab_order", "INTEGER"),
             ("group_messages", "directed_name", "TEXT"),
             ("group_messages", "directed_start", "INTEGER"),
             ("group_messages", "topic_id", "TEXT REFERENCES group_topics(id)"),
@@ -628,10 +630,35 @@ class Store:
         return self._one("SELECT * FROM group_topics WHERE id = ?", (topic_id,))
 
     def list_topics(self, group_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+        # 仅活动标签采用手动顺序。旧库和新增话题的空序号按原 rowid 追加，
+        # 历史记录和搜索结果的话题编号继续按创建顺序计算。
+        if status == "active":
+            return self._many(
+                """SELECT * FROM group_topics WHERE group_id = ? AND status = 'active'
+                   ORDER BY tab_order IS NULL, tab_order, rowid""", (group_id,),
+            )
         return self._many(
             "SELECT * FROM group_topics WHERE group_id = ? AND (? IS NULL OR status = ?) ORDER BY rowid",
             (group_id, status, status),
         )
+
+    def reorder_topics(self, group_id, source, target, ids):
+        if not isinstance(ids, list) or not all(isinstance(key, str) for key in ids):
+            raise ValueError("话题顺序必须是 ID 列表")
+        with self.connection:
+            current = [topic["id"] for topic in self.list_topics(group_id, status="active")]
+            if source not in current or target not in current:
+                raise ValueError("拖动的话题已不在当前群聊中")
+            index = current.index(target)
+            current.remove(source)
+            current.insert(index, source)
+            if ids != current:
+                raise ValueError("话题列表已变化，请重新拖动")
+            self.connection.executemany(
+                """UPDATE group_topics SET tab_order = ?
+                   WHERE group_id = ? AND id = ? AND status = 'active'""",
+                ((rank, group_id, key) for rank, key in enumerate(ids)),
+            )
 
     def topic_messages_summary(self, group_id):
         return self._many(
@@ -730,7 +757,7 @@ class Store:
                 )
                 self.connection.execute("DELETE FROM group_topics WHERE id = ?", (topic_id,))
                 return {**topic, "status": "deleted"}
-            self._update("group_topics", topic_id, {"status": "archived"}, {"status"})
+            self._update("group_topics", topic_id, {"status": "archived", "tab_order": None}, {"status", "tab_order"})
             self._cancel_pending_decisions_locked(group_id, topic_id)
         return self.get_topic(topic_id)
 

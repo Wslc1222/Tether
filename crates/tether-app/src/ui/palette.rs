@@ -1,9 +1,13 @@
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
+use tether_plugins::{PluginAppearance, PluginMotionMode, PluginTheme, ThemePreference};
 
 use gpui_kit::{
-    base::apply_system_reduce_motion,
-    component::{ActiveTheme, Theme},
-    px, rgb, App, FontFeatures, Hsla, Pixels, Styled, Window,
+    black,
+    component::{ActiveTheme, Theme, ThemeMode},
+    px, rgb, white, App, BoxShadow, FontFeatures, Global, Hsla, Pixels, Styled, Window,
 };
 use tether_core::RunnerBrand;
 
@@ -27,6 +31,13 @@ pub(super) fn tabular_numbers() -> FontFeatures {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
+    pub(super) raw_accent: u32,
+    pub(super) preference: ThemePreference,
+    pub(super) island_bg: Hsla,
+    pub(super) island_border: Hsla,
+    pub(super) highlight_border: Hsla,
+    pub(super) accent_text: Hsla,
+    selected_bg: Hsla,
     pub(super) rail_bg: Hsla,
     pub(super) sidebar_bg: Hsla,
     pub(super) canvas_bg: Hsla,
@@ -61,28 +72,280 @@ pub(crate) struct Palette {
     pub(crate) reduce_motion: bool,
 }
 
+pub(super) const ACCENTS: [(&str, u32); 8] = [
+    ("墨黑（默认）", 0x111111),
+    ("翡翠青", 0x0D9488),
+    ("钴海蓝", 0x2563EB),
+    ("鸢尾紫", 0x6366F1),
+    ("赤陶琥珀", 0xD97706),
+    ("珊瑚玫瑰", 0xE11D48),
+    ("森苔绿", 0x16A34A),
+    ("深空蓝", 0x0284C7),
+];
+pub(super) const DEFAULT_ACCENT: u32 = ACCENTS[0].1;
+
+pub(super) fn parse_hex(input: &str) -> Option<u32> {
+    let digits = input.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+pub(super) fn hex_value(color: Hsla) -> u32 {
+    let c = color.to_rgb();
+    let byte = |channel: f32| (channel * 255.).round() as u32;
+    byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
+}
+
+pub(super) fn luminance(color: Hsla) -> f32 {
+    let c = color.to_rgb();
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Elevation {
+    None,
+    Card,
+    Raised,
+    Floating,
+}
+
+impl Elevation {
+    fn layers(self, dark: bool) -> impl Iterator<Item = (f32, f32, f32)> {
+        let (y, blur, opacity) = match self {
+            Self::None => (0., 0., 0.),
+            Self::Card => (2., 8., 0.06),
+            Self::Raised => (4., 14., 0.10),
+            Self::Floating => (8., 24., 0.18),
+        };
+        let alpha = if dark { opacity * 1.8 } else { opacity };
+        [(1., 3., alpha * 0.5), (y, blur, alpha)]
+            .into_iter()
+            .filter(|&(_, _, alpha)| alpha > 0.)
+    }
+
+    pub(super) fn shadows(self, dark: bool) -> Vec<BoxShadow> {
+        self.layers(dark)
+            .map(|(y, blur, alpha)| {
+                BoxShadow::new(px(0.), px(y), black().opacity(alpha)).blur_radius(px(blur))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AppearanceKey {
+    dark: bool,
+    accent: u32,
+    reduced: bool,
+    preference: ThemePreference,
+}
+
+#[cfg(target_os = "macos")]
+fn defaults(cx: &App) -> Option<objc2::rc::Retained<objc2_foundation::NSUserDefaults>> {
+    if cfg!(test)
+        || cx
+            .background_executor()
+            .scheduler_executor()
+            .scheduler()
+            .as_test()
+            .is_some()
+        || std::env::var("TETHER_PREFS_ISOLATED").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    Some(objc2_foundation::NSUserDefaults::standardUserDefaults())
+}
+
+pub(super) fn read_pref(key: &str, cx: &App) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return defaults(cx)?
+        .stringForKey(&objc2_foundation::NSString::from_str(key))
+        .map(|s| s.to_string());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (key, cx);
+        None
+    }
+}
+
+pub(super) fn save_pref(key: &str, value: &str, cx: &App) {
+    #[cfg(target_os = "macos")]
+    if let Some(defaults) = defaults(cx) {
+        use objc2_foundation::NSString;
+        // SAFETY: NSString 是有效的属性列表值。
+        unsafe {
+            defaults.setObject_forKey(Some(&NSString::from_str(value)), &NSString::from_str(key));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (key, value, cx);
+}
+
+impl Global for Palette {}
+
 pub(crate) fn sync(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
-    apply_system_reduce_motion(cx);
-    Palette::current(cx).apply(cx);
+    if let Some(palette) = cx.try_global::<Palette>() {
+        if palette.preference == ThemePreference::System {
+            change_theme(palette.preference, palette.raw_accent, window, cx);
+        }
+        return;
+    }
+    let mode = match read_pref("ThemePreference", cx).as_deref() {
+        Some("light") => ThemePreference::Light,
+        Some("dark") => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    };
+    let accent = read_pref("AccentHex", cx)
+        .as_deref()
+        .and_then(parse_hex)
+        .unwrap_or(DEFAULT_ACCENT);
+    change_theme(mode, accent, window, cx);
+}
+
+pub(super) fn set_theme(mode: ThemePreference, window: &mut Window, cx: &mut App) {
+    let value = match mode {
+        ThemePreference::System => "system",
+        ThemePreference::Light => "light",
+        ThemePreference::Dark => "dark",
+    };
+    save_pref("ThemePreference", value, cx);
+    change_theme(mode, Palette::current(cx).raw_accent, window, cx);
+}
+
+fn change_theme(mode: ThemePreference, accent: u32, window: &mut Window, cx: &mut App) {
+    match mode {
+        ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
+        ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
+    let mut palette = Palette::with_accent(cx.theme().is_dark(), accent);
+    palette.preference = mode;
+    palette.apply(cx);
 }
 
 impl Palette {
     pub(crate) fn new(dark: bool) -> Self {
+        Self::with_accent(dark, DEFAULT_ACCENT)
+    }
+
+    pub(crate) fn with_accent(dark: bool, raw_accent: u32) -> Self {
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
         let text_primary = color(0x1A1A19, 0xEFEFED);
-        let accent = color(0x235A96, 0x73AFE8);
+        // 极暗中性色在深色模式下用浅银显示，原始值仍供色板、偏好与协议使用。
+        let raw = rgb(raw_accent);
+        let max = raw.r.max(raw.g).max(raw.b);
+        let ink = max <= 48. / 255. && max - raw.r.min(raw.g).min(raw.b) <= 4. / 255.;
+        let seed = if dark && ink {
+            rgb(0xEEEEEE).into()
+        } else {
+            Hsla::from(raw)
+        };
+        let tint = |light, night, strength| {
+            let base = color(light, night);
+            if ink {
+                return base;
+            }
+            let mixed = base.blend(seed.opacity(strength));
+            Hsla::from(rgb(hex_value(mixed)))
+        };
+        let canvas_bg = tint(0xECEFF3, 0x0C0D10, 0.032);
+        let rail_bg = tint(0xF6F7FA, 0x14161B, 0.022);
+        let sidebar_bg = tint(0xF8F9FB, 0x15171D, 0.022);
+        let island_bg = tint(0xFFFFFF, 0x181B22, 0.012);
+        let surface_bg = tint(0xFFFFFF, 0x21252F, 0.008);
+        let soft_bg = tint(0xEFF2F6, 0x252A36, 0.020);
+        let inset_bg = tint(0xE5E9F0, 0x1D202A, 0.014);
+        let selected_bg = if ink {
+            color(0xE6EAF1, 0x303644)
+        } else {
+            tint(0xF6F7FA, 0x252A36, if dark { 0.13 } else { 0.10 })
+        };
+        let accent_foreground = color(0xFFFFFF, 0x141414);
+        let text_secondary = color(0x5D5D58, 0xABABA7);
+        // 使用最不利的合成底色求解同一强调色，兼容同时用于填充与文字的旧调用。
+        let worst = if dark { f32::max } else { f32::min };
+        let limit = [
+            rail_bg,
+            sidebar_bg,
+            canvas_bg,
+            island_bg,
+            surface_bg,
+            soft_bg,
+            inset_bg,
+            selected_bg,
+            accent_foreground,
+            sidebar_bg.blend(text_primary.opacity(0.065)),
+            inset_bg.blend(text_secondary.opacity(0.06)),
+            selected_bg.blend(text_secondary.opacity(0.06)),
+        ]
+        .into_iter()
+        .map(luminance)
+        .reduce(worst)
+        .unwrap();
+        let toward = color(0x000000, 0xFFFFFF);
+        // 重点色也会以 14% 透明度叠在表面上。每次校正都用候选色重新合成，
+        // 在 8 位 sRGB 色阶上二分查找满足 AA 的最小偏移，留少量像素取整余量。
+        let candidate = |step: u16| {
+            Hsla::from(rgb(hex_value(
+                seed.blend(toward.opacity(f32::from(step) / 255.)),
+            )))
+        };
+        let (mut low, mut high) = (0, 255);
+        while low < high {
+            let step = (low + high) / 2;
+            let accent = candidate(step);
+            let tint = accent.opacity(0.14);
+            let bg = worst(
+                limit,
+                worst(
+                    luminance(soft_bg.blend(tint)),
+                    luminance(inset_bg.blend(tint)),
+                ),
+            );
+            let l = luminance(accent);
+            let ratio = if dark {
+                (l + 0.05) / (bg + 0.05)
+            } else {
+                (bg + 0.05) / (l + 0.05)
+            };
+            if ratio >= 4.55 {
+                high = step;
+            } else {
+                low = step + 1;
+            }
+        }
+        let accent = candidate(low);
         Self {
-            rail_bg: color(0xEFEFED, 0x191919),
-            sidebar_bg: color(0xF5F5F3, 0x1B1B1B),
-            canvas_bg: color(0xFAF9F7, 0x141414),
-            surface_bg: color(0xFFFFFF, 0x222222),
-            soft_bg: color(0xF1F1EE, 0x282828),
-            inset_bg: color(0xE8E8E4, 0x303030),
-            hairline: color(0xE5E5E0, 0x2D2D2D),
-            control_border: color(0xD4D4CE, 0x3D3D3D),
+            raw_accent,
+            preference: ThemePreference::System,
+            rail_bg,
+            sidebar_bg,
+            canvas_bg,
+            island_bg,
+            surface_bg,
+            soft_bg,
+            inset_bg,
+            selected_bg,
+            island_border: if dark {
+                white().opacity(0.075)
+            } else {
+                black().opacity(0.07)
+            },
+            highlight_border: white().opacity(if dark { 0.06 } else { 0.75 }),
+            accent_text: accent,
+            hairline: color(0xE1E5EC, 0x303643),
+            control_border: color(0xCDD4DF, 0x414958),
             text_primary,
-            text_secondary: color(0x63635E, 0xA0A09B),
+            text_secondary,
             text_body: color(0x242422, 0xE3E3E0),
             md_heading: text_primary,
             md_table_head: text_primary,
@@ -97,7 +360,7 @@ impl Palette {
             syntax_constant: color(0x745328, 0xCDB68D),
             syntax_comment: color(0x60605B, 0xA0A09B),
             accent,
-            accent_foreground: color(0xFFFFFF, 0x141414),
+            accent_foreground,
             bot_accent: color(0x8A561D, 0xD8AA77),
             unread_dot: color(0xA8262D, 0xFF8082),
             status_ok: color(0x24734C, 0x7AC8A0),
@@ -109,17 +372,35 @@ impl Palette {
     }
 
     pub(super) fn current(cx: &App) -> Self {
-        Self {
-            reduce_motion: cx.reduce_motion(),
-            ..Self::new(cx.theme().is_dark())
+        static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette::new(false));
+        static DARK: LazyLock<Palette> = LazyLock::new(|| Palette::new(true));
+        let dark = cx.theme().is_dark();
+        let mut palette =
+            cx.try_global::<Self>()
+                .copied()
+                .unwrap_or_else(|| if dark { *DARK } else { *LIGHT });
+        if palette.is_dark != dark {
+            palette = Self {
+                preference: palette.preference,
+                ..Self::with_accent(dark, palette.raw_accent)
+            };
+        }
+        palette.reduce_motion = cx.reduce_motion();
+        palette
+    }
+
+    pub(crate) fn key(self) -> AppearanceKey {
+        AppearanceKey {
+            dark: self.is_dark,
+            accent: self.raw_accent,
+            reduced: self.reduce_motion,
+            preference: self.preference,
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn widget_theme(self) -> (&'static str, String) {
-        let mode = if self.is_dark { "dark" } else { "light" };
+    pub(crate) fn appearance(self) -> PluginAppearance {
+        let mut tokens = BTreeMap::new();
         let purple = Hsla::from(rgb(if self.is_dark { 0xC2A7D5 } else { 0x69537B }));
-        let mut css = format!(":root {{color-scheme: {mode};");
         for (name, color) in [
             ("background", self.canvas_bg),
             ("content", self.canvas_bg),
@@ -139,7 +420,14 @@ impl Palette {
             ("primary-foreground", self.accent_foreground),
             ("secondary", self.inset_bg),
             ("secondary-foreground", self.text_primary),
-            ("accent", self.inset_bg),
+            ("accent", self.accent),
+            ("accent-fg", self.accent_foreground),
+            ("accent-text", self.accent_text),
+            ("tint-canvas", self.canvas_bg),
+            ("tint-island", self.island_bg),
+            ("tint-soft", self.soft_bg),
+            ("tint-selected", self.selected_bg),
+            ("border-highlight", self.highlight_border),
             ("accent-foreground", self.text_primary),
             ("destructive", self.status_error),
             ("input", self.control_border),
@@ -167,21 +455,59 @@ impl Palette {
             ("viz-series-5", purple),
             ("viz-series-6", self.text_secondary),
         ] {
-            use std::fmt::Write;
-            let color = gpui_kit::Rgba::from(color);
-            let byte = |channel: f32| (channel * 255.).round() as u8;
-            write!(
-                css,
-                "--{name}:#{:02x}{:02x}{:02x};",
-                byte(color.r),
-                byte(color.g),
-                byte(color.b)
-            )
-            .expect("写入 CSS 字符串");
+            let mut css = format!("#{:06x}", hex_value(color));
+            if color.a < 1. {
+                css.push_str(&format!("{:02x}", (color.a * 255.).round() as u8));
+            }
+            tokens.insert(format!("--tether-{name}"), css);
         }
-        css.push_str(&web_motion_tokens(self.reduce_motion));
+        for (name, level) in [
+            ("card", Elevation::Card),
+            ("raised", Elevation::Raised),
+            ("floating", Elevation::Floating),
+        ] {
+            let shadows = level
+                .layers(self.is_dark)
+                .map(|(y, blur, alpha)| format!("0 {y}px {blur}px rgba(0,0,0,{alpha:.3})"))
+                .collect::<Vec<_>>();
+            tokens.insert(format!("--tether-shadow-{name}"), shadows.join(", "));
+        }
+        web_motion_tokens(self.reduce_motion, &mut tokens);
+        PluginAppearance {
+            theme_preference: self.preference,
+            theme: if self.is_dark {
+                PluginTheme::Dark
+            } else {
+                PluginTheme::Light
+            },
+            accent_hex: format!("#{:06X}", self.raw_accent),
+            motion_mode: PluginMotionMode::from_reduced(self.reduce_motion),
+            reduce_motion: self.reduce_motion,
+            tokens,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn web_css(self, appearance: &PluginAppearance, embedded: bool) -> String {
+        use std::fmt::Write;
+        let mode = if self.is_dark { "dark" } else { "light" };
+        let mut css = format!(":root {{color-scheme: {mode};");
+        for (key, value) in &appearance.tokens {
+            write!(css, "{key}:{value};").unwrap();
+            if embedded {
+                let name = key.trim_start_matches("--tether-");
+                if name == "accent" {
+                    write!(css, "--accent:#{:06x};", hex_value(self.inset_bg)).unwrap();
+                } else {
+                    write!(css, "--{name}:{value};").unwrap();
+                }
+            }
+        }
         css.push('}');
         css.push_str(CRISP_WEB_CSS);
+        if !embedded {
+            return css;
+        }
         css.push_str(concat!(
             "html,body{margin:0;background:transparent}",
             "body{display:flow-root;color:var(--foreground);font:14px system-ui,sans-serif}",
@@ -189,7 +515,15 @@ impl Palette {
             "::placeholder{color:var(--placeholder)}",
             ":focus-visible{outline-color:var(--primary)}"
         ));
-        (mode, css)
+        css
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn widget_theme(self) -> (&'static str, String) {
+        (
+            if self.is_dark { "dark" } else { "light" },
+            self.web_css(&self.appearance(), true),
+        )
     }
 
     pub(super) fn runner_brand_color(&self, brand: &RunnerBrand) -> Hsla {
@@ -202,7 +536,7 @@ impl Palette {
     }
 
     pub(super) fn selected_bg(self) -> Hsla {
-        rgb(if self.is_dark { 0x20354B } else { 0xEAF1F9 }).into()
+        self.selected_bg
     }
 
     pub(super) fn selection(self) -> Hsla {
@@ -213,11 +547,19 @@ impl Palette {
         self.text_secondary.opacity(0.06)
     }
 
+    fn segmented_bg(self) -> Hsla {
+        if self.is_dark {
+            self.rail_bg
+        } else {
+            self.inset_bg
+        }
+    }
+
     pub(super) fn segmented_track<T: Styled>(self, track: T) -> T {
         track
             .p(px(2.))
             .rounded(px(8.))
-            .bg(self.inset_bg)
+            .bg(self.segmented_bg())
             .border_1()
             .border_color(self.hairline)
     }
@@ -227,6 +569,7 @@ impl Palette {
     }
 
     pub(super) fn apply(self, cx: &mut App) {
+        cx.set_global(self);
         Theme::update(cx, |theme| {
             theme.radius = RADIUS_CONTROL;
             theme.background = self.canvas_bg;
@@ -271,11 +614,11 @@ impl Palette {
             theme.button_secondary_foreground = theme.secondary_foreground;
             theme.button_secondary_hover = theme.secondary_hover;
             theme.button_secondary_active = theme.secondary_active;
-            theme.link = self.accent;
+            theme.link = self.accent_text;
             theme.link_hover = theme.primary_hover;
             theme.link_active = theme.primary_active;
             theme.tab_bar = self.inset_bg;
-            theme.tab_bar_segmented = self.inset_bg;
+            theme.tab_bar_segmented = self.segmented_bg();
             theme.tab = self.soft_bg;
             theme.tab_foreground = self.text_secondary;
             theme.tab_active = self.surface_bg;
@@ -304,20 +647,18 @@ impl Palette {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn web_motion_tokens(reduced: bool) -> String {
+fn web_motion_tokens(reduced: bool, css: &mut BTreeMap<String, String>) {
     use gpui_kit::base::motion::Easing;
-    use std::fmt::Write;
 
     let tokens = gpui_kit::component::theme::MotionTokens::default();
-    let mut css = String::new();
+
     for (name, duration) in [
         ("fast", tokens.duration_fast),
         ("normal", tokens.duration_normal),
         ("slow", tokens.duration_slow),
     ] {
         let ms = if reduced { 0 } else { duration.as_millis() };
-        write!(css, "--tether-duration-{name}:{ms}ms;").unwrap();
+        css.insert(format!("--tether-duration-{name}"), format!("{ms}ms"));
     }
     for (name, easing) in [
         ("enter", tokens.easing_enter),
@@ -325,27 +666,97 @@ fn web_motion_tokens(reduced: bool) -> String {
         ("move", tokens.easing_move),
     ] {
         if let Easing::CubicBezier { x1, y1, x2, y2 } = easing {
-            write!(
-                css,
-                "--tether-ease-{name}:cubic-bezier({x1},{y1},{x2},{y2});"
-            )
-            .unwrap();
+            css.insert(
+                format!("--tether-ease-{name}"),
+                format!("cubic-bezier({x1},{y1},{x2},{y2})"),
+            );
         }
     }
-    css
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{base, component::ThemeMode, Rgba, TestAppContext};
+    use gpui_kit::{base, component::ThemeMode, TestAppContext};
 
     use super::*;
+
+    fn contrast(first: Hsla, second: Hsla) -> f32 {
+        let (first, second) = (luminance(first), luminance(second));
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
+    #[test]
+    fn ink_keeps_light_surfaces_clean_and_inverts_in_dark_mode() {
+        let light = Palette::new(false);
+        assert_eq!(hex_value(light.accent), 0x111111);
+        assert_eq!(hex_value(light.surface_bg), 0xFFFFFF);
+        assert_eq!(hex_value(light.canvas_bg), 0xECEFF3);
+        for hex in [0, 0x111111, 0x171819, 0x303030] {
+            let dark = Palette::with_accent(true, hex);
+            let snapshot = dark.appearance();
+            assert_eq!(snapshot.accent_hex, format!("#{hex:06X}"));
+            assert_eq!(snapshot.tokens["--tether-accent"], "#eeeeee");
+            assert_eq!(snapshot.tokens["--tether-accent-text"], "#eeeeee");
+            assert_eq!(snapshot.tokens["--tether-ring"], "#eeeeee");
+            assert_eq!(snapshot.tokens["--tether-accent-fg"], "#141414");
+            assert!(contrast(dark.accent, dark.accent_foreground) >= 4.5);
+            assert!(contrast(dark.accent_text, dark.selected_bg()) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn accent_contrast_on_tinted_and_composited_surfaces_meets_aa() {
+        for dark in [false, true] {
+            for hex in ACCENTS
+                .map(|(_, hex)| hex)
+                .into_iter()
+                .chain([0, 0x010101, 0xFFFFFF, 0xFFFF00, 0xFFFFFE, 0x0000FF])
+            {
+                let p = Palette::with_accent(dark, hex);
+                let levels = [p.canvas_bg, p.rail_bg, p.sidebar_bg, p.island_bg].map(luminance);
+                assert!(
+                    levels.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{hex:06X} dark={dark}"
+                );
+                if dark {
+                    assert!(luminance(p.surface_bg) > luminance(p.island_bg));
+                } else {
+                    assert!(luminance(p.surface_bg) >= luminance(p.island_bg));
+                }
+                assert!(
+                    contrast(p.accent_foreground, p.accent) >= 4.5,
+                    "{hex:06X} dark={dark}"
+                );
+                for bg in [
+                    p.canvas_bg,
+                    p.rail_bg,
+                    p.island_bg,
+                    p.sidebar_bg,
+                    p.surface_bg,
+                    p.soft_bg,
+                    p.inset_bg,
+                    p.selected_bg(),
+                    p.sidebar_bg.blend(p.selection()),
+                    p.selected_bg().blend(p.hover()),
+                    p.inset_bg.blend(p.hover()),
+                    p.soft_bg.blend(p.accent.opacity(0.14)),
+                    p.inset_bg.blend(p.accent.opacity(0.14)),
+                ] {
+                    let ratio = contrast(p.accent_text, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{hex:06X} dark={dark} {bg:?} contrast={ratio}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn widget_css_uses_palette_colors_and_includes_all_theme_variables() {
         for (dark, expected_mode, background, foreground, error) in [
-            (false, "light", "#faf9f7", "#1a1a19", "#a8262d"),
-            (true, "dark", "#141414", "#efefed", "#ff8082"),
+            (false, "light", "#eceff3", "#1a1a19", "#a8262d"),
+            (true, "dark", "#0c0d10", "#efefed", "#ff8082"),
         ] {
             let (mode, css) = Palette::new(dark).widget_theme();
             let mut crisp = Palette::new(dark);
@@ -361,6 +772,8 @@ mod tests {
             assert_eq!(mode, expected_mode);
             assert!(css.contains(&format!("color-scheme: {mode};")));
             assert!(css.contains(&format!("--background:{background};")));
+            let highlight = if dark { "#ffffff0f" } else { "#ffffffbf" };
+            assert!(css.contains(&format!("--tether-border-highlight:{highlight};")));
             assert!(css.contains(&format!("--foreground:{foreground};")));
             for name in ["destructive", "error", "red"] {
                 assert!(css.contains(&format!("--{name}:{error};")));
@@ -416,40 +829,11 @@ mod tests {
     fn palette_and_component_tokens_follow_both_appearances(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            for (mode, expected) in [
-                (
-                    ThemeMode::Light,
-                    [
-                        0xEFEFED, 0xF5F5F3, 0xFAF9F7, 0xFFFFFF, 0xF1F1EE, 0xE8E8E4, 0xE5E5E0,
-                        0xD4D4CE, 0x1A1A19, 0x63635E, 0x235A96,
-                    ],
-                ),
-                (
-                    ThemeMode::Dark,
-                    [
-                        0x191919, 0x1B1B1B, 0x141414, 0x222222, 0x282828, 0x303030, 0x2D2D2D,
-                        0x3D3D3D, 0xEFEFED, 0xA0A09B, 0x73AFE8,
-                    ],
-                ),
-            ] {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
                 Theme::change(mode, None, cx);
                 let palette = Palette::current(cx);
-                assert_eq!(
-                    [
-                        palette.rail_bg,
-                        palette.sidebar_bg,
-                        palette.canvas_bg,
-                        palette.surface_bg,
-                        palette.soft_bg,
-                        palette.inset_bg,
-                        palette.hairline,
-                        palette.control_border,
-                        palette.text_primary,
-                        palette.text_secondary,
-                        palette.accent,
-                    ],
-                    expected.map(|hex| rgb(hex).into())
-                );
+                assert_eq!(palette.raw_accent, DEFAULT_ACCENT);
+                assert_eq!(palette.is_dark, mode.is_dark());
                 assert_eq!(
                     [palette.md_heading, palette.md_table_head, palette.md_strong,],
                     [palette.text_primary; 3],
@@ -460,28 +844,13 @@ mod tests {
                 assert_eq!(theme.button_primary, palette.accent);
                 assert_eq!(theme.tokens.button_primary, palette.accent.into());
                 assert_eq!(theme.table_head, palette.soft_bg);
-                assert_eq!(theme.tab_bar_segmented, palette.inset_bg);
+                assert_eq!(theme.tab_bar_segmented, palette.segmented_bg());
                 assert_eq!(theme.tab_active, palette.surface_bg);
                 assert_eq!(theme.danger, palette.status_error);
                 let base = base::Theme::global(cx);
                 assert_eq!(base.tokens.colors.selection, theme.selection);
                 assert_eq!(base.tokens.colors.foreground, palette.text_primary);
 
-                let luminance = |color: Hsla| {
-                    let Rgba { r, g, b, .. } = color.into();
-                    let linear = |value: f32| {
-                        if value <= 0.04045 {
-                            value / 12.92
-                        } else {
-                            ((value + 0.055) / 1.055).powf(2.4)
-                        }
-                    };
-                    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-                };
-                let contrast = |first, second| {
-                    let (first, second) = (luminance(first), luminance(second));
-                    (first.max(second) + 0.05) / (first.min(second) + 0.05)
-                };
                 let surfaces = [
                     palette.rail_bg,
                     palette.sidebar_bg,

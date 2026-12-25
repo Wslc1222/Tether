@@ -916,3 +916,118 @@ async fn managed_sessions_and_uninstall_are_visible_to_subscribed_surfaces() {
     assert_eq!(&last.params, removed);
     assert!(host.stop_all().await.is_empty());
 }
+
+#[tokio::test]
+async fn remote_progressive_surface_maps_legacy_kinds_without_crossing_viewports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(
+        root,
+        "target",
+        r#"
+slots=["popover","right_panel","command_tab"]
+[[entries.header_actions]]
+id="preview"
+mode="popover"
+label="预览"
+icon="file"
+scope="context"
+views=["command"]
+surfaces=["card","panel","tab"]
+[[entries.header_actions]]
+id="other"
+mode="action"
+icon="file"
+label="其他"
+surfaces=["tab"]
+"#,
+    );
+    let host = discover(runtime(), root, [root]);
+    host.start_enabled_plugins().await;
+    let invoke = async |surface: &str, method: &str, params: Value| {
+        let mut changes = host.subscribe();
+        let reply = call(&host,"bridge","plugins.dispatch_action",json!({
+            "plugin_id":"target","surface_id":surface,"action_id":method,"source":"probe","payload":params
+        })).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        wait_change(&mut changes, "target", |c| *c == PluginChange::Logs).await;
+        let response: Value =
+            serde_json::from_slice(&fs::read(root.join("target/result.json")).unwrap()).unwrap();
+        let rest = call(&host, "bridge", "plugins.list", json!({})).await;
+        let events = events(&reply, "plugins.surface_event")
+            .chain(events(&rest, "plugins.surface_event"))
+            .map(|e| {
+                assert_eq!(e["surface_id"], surface);
+                (
+                    e["kind"].as_str().unwrap().to_owned(),
+                    e["params"]["open"] == true,
+                )
+            })
+            .collect::<Vec<_>>();
+        (response, events)
+    };
+    let (error, _) = invoke("a", "ui.set_surface", json!({"open":true})).await;
+    assert_eq!(error["error"]["code"], "invalid_params");
+    for (surface, method, params, expected) in [
+        (
+            "a",
+            "ui.set_surface",
+            json!({"open":true,"mode":"card"}),
+            vec![("popover", true)],
+        ),
+        (
+            "a",
+            "ui.set_surface",
+            json!({"open":true,"mode":"card"}),
+            vec![],
+        ),
+        (
+            "b",
+            "ui.set_right_panel",
+            json!({"open":true}),
+            vec![("right_panel", true)],
+        ),
+        (
+            "a",
+            "ui.set_right_panel",
+            json!({"open":true}),
+            vec![("popover", false), ("right_panel", true)],
+        ),
+        (
+            "a",
+            "ui.set_surface",
+            json!({"open":true,"mode":"tab","entry_id":"preview"}),
+            vec![("right_panel", false), ("command_tab", true)],
+        ),
+        (
+            "a",
+            "ui.set_surface",
+            json!({"open":false,"entry_id":"preview"}),
+            vec![("command_tab", false)],
+        ),
+    ] {
+        let (reply, events) = invoke(surface, method, params).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let changes: Vec<_> = self::events(&reply, "ui.surface_changed")
+            .map(|change| {
+                assert_eq!(change["entry_id"], "preview");
+                let mode: tether_plugins::SurfaceMode =
+                    serde_json::from_value(change["mode"].clone()).unwrap();
+                (mode.kind(), change["visible"] == true)
+            })
+            .collect();
+        assert_eq!(changes, expected);
+        assert_eq!(
+            events,
+            expected
+                .into_iter()
+                .map(|(k, b)| (k.to_owned(), b))
+                .collect::<Vec<_>>()
+        );
+    }
+    let (state, _) = invoke("b", "app.get_state", json!({})).await;
+    assert_eq!(state["result"]["right_surface"]["mode"], "panel");
+    assert_eq!(state["result"]["right_panel"]["mode"], "overlay");
+    assert!(host.stop_all().await.is_empty());
+}

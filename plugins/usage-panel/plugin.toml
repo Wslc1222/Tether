@@ -6,7 +6,7 @@ entry = "python3 main.py"
 description = "显示当前会话的上下文占用、缓存命中率、轮次性能及当前视图相关的执行器套餐额度。"
 icon = "gauge"
 subscribe = ["sessions", "usage", "runners", "accounts", "workspaces", "focus"]
-slots = ["popover", "command_tab"]
+slots = ["popover", "right_panel", "command_tab"]
 popover_size = "md"
 popover_header = false
 
@@ -18,6 +18,8 @@ id = "usage_summary"
 icon = "gauge"
 label = "用量面板"
 mode = "popover"
+scope = "context"
+surfaces = ["card", "panel", "tab"]
 requires = ["runners"]
 
 [[settings]]

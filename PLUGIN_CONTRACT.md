@@ -92,7 +92,9 @@ macOS 预览 PDF 时可在已授权的 PDF URL 后追加 `?page=N` 发起 GET（
 | `postMessage(payload)` | 调用 `webview.post_message({payload})` 向同插件的子进程发送消息。纯前端插件的 Promise 以 `unavailable` 拒绝。 |
 | `on(event, listener)` | 注册宿主事件监听器。监听器接收该事件的 `params`，调用返回的函数可取消监听。 |
 
-宿主在页面根元素上同步 `--tether-*` CSS 变量、`html.light` 或 `html.dark`，以及 `html[data-motion="crisp"|"lively"]`。亮暗主题变化时，宿主在 `window` 派发 `themechange` 事件，`event.detail.theme` 为 `light` 或 `dark`。动画偏好变化时，插件 WebView 和对话内 HTML 预览均在 `window` 派发 `motionchange`，`event.detail` 包含 `motion_mode` 和 `reduce_motion`。布局和样式可使用 `--tether-duration-fast`、`--tether-duration-normal`、`--tether-duration-slow`、`--tether-ease-enter`、`--tether-ease-exit` 和 `--tether-ease-move`。清爽档的三个时长为 `0ms`。
+宿主在页面根元素上同步 `--tether-*` CSS 变量、`html.light` 或 `html.dark`，以及 `html[data-motion="crisp"|"lively"]`。亮暗主题变化时，宿主在 `window` 派发 `themechange` 事件，`event.detail.theme` 为 `light` 或 `dark`。动画偏好变化时，插件 WebView 和对话内 HTML 预览均在 `window` 派发 `motionchange`，`event.detail` 包含 `motion_mode` 和 `reduce_motion`。布局和样式可使用 `--tether-duration-fast`、`--tether-duration-normal`、`--tether-duration-slow`、`--tether-ease-enter`、`--tether-ease-exit` 和 `--tether-ease-move`。简洁档的三个时长为 `0ms`。
+
+插件页可用 `window.tether.onBeforeDeactivate(handler)` 注册停用前同步函数，返回注销函数。同页 Panel 与 Tab 迁移复用页面和授权，无需同步。离开当前页面时等待已注册函数的 Promise。返回 false、抛错、拒绝或 3 秒超时会取消切换、保留编辑页并提示重试。等待期间拒绝新的切换操作，普通 RPC 仍可用于同步。未注册钩子时直接切换。
 
 ## 远程插件宿主（Remote Surface）
 
@@ -182,10 +184,11 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
-清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `motion`、`focus` 和 `plugins` 外的主题。初始化快照独立于订阅。
+清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `appearance`、`motion`、`focus` 和 `plugins` 外的主题。初始化快照独立于订阅。
 
 | 主题 | 推送事件 |
 | --- | --- |
+| `appearance` | `app.appearance_changed`（显式订阅） |
 | `sessions` | `core.session_updated`、`core.session_deleted`、`core.request_persistence_failed` |
 | `session_events` | `core.session_event`，含流式正文、思考和工具步骤 |
 | `usage` | `core.usage_updated`。宿主能读取该会话时还向 `sessions` 订阅者推送更新后的摘要 |
@@ -252,7 +255,14 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 `app.locate_active_session({})` 在侧栏展开并定位活动会话，主区维持当前视图。当前无活动会话时返回 `unavailable`。
 
-`host.init.app` 和 `app.changed.app` 使用严格 v3 `AppState`，包含 `theme` 和可选的 `active_view`、`active_session_id`、`active_workspace_id`。桌面宿主的 `app.get_state({})` 额外返回 `motion_mode` 与 `reduce_motion`。默认档位为 `lively`（灵动），`reduce_motion` 为 `false`。选中 `crisp`（清爽）时为 `true`。
+`host.init.app` 和 `app.changed.app` 使用严格 v3 `AppState`，包含 `theme` 和可选的 `active_view`、`active_session_id`、`active_workspace_id`。桌面宿主的 `app.get_state({})` 额外返回 `motion_mode` 与 `reduce_motion`。默认档位为 `lively`（灵动），`reduce_motion` 为 `false`。选中 `crisp`（简洁）时为 `true`。
+
+桌面外观使用独立快照，保持上述 v3 帧不变。
+
+- `app.get_appearance({})` 返回 `AppearanceState`，包含 `theme_preference`（system / light / dark）、实际 `theme`（light / dark）、原始 `accent_hex`（大写 #RRGGBB）、`motion_mode`、`reduce_motion` 和 `tokens`（CSS 变量名到字符串值的映射）。
+- `app.set_theme({mode})` 接受 `system`、`light`、`dark`。仅 system 跟随系统。`app.set_accent({hex})` 接受六位 #RRGGBB，传 null 恢复墨黑 `#111111`。深色模式下，墨黑和极暗中性色显示为浅银色，`accent_hex` 保留原始选色。渲染时请使用 `tokens` 中的实际颜色。两个设置方法返回 `{}`，字段缺失、未知字段或非法值返回 `invalid_params`。
+- 清单或 `events.subscribe` 须显式订阅 `appearance`，子进程和活跃 WebView 分别接收 `app.appearance_changed`，参数与查询结果相同。初值请主动查询。拖动色板只在松手时提交。
+- 插件 WebView、内嵌 HTML 和放大窗同步更新样式并在 window 派发 `appearancechange`，detail 为完整快照，独立于协议订阅。保留原有变量及事件。新增 `--tether-accent`、`--tether-accent-fg`、`--tether-accent-text`、`--tether-tint-canvas`、`--tether-tint-island`、`--tether-tint-soft`、`--tether-tint-selected`、`--tether-border-highlight` 和 `--tether-shadow-card` 等。主按钮和强调文字按合成底色校正对比度，可能与原始色值不同。
 
 插件可通过 `app.set_motion_mode({mode})` 切换宿主动画档位。通过清单或 `events.subscribe` 显式订阅 `motion` 后，子进程与活跃 WebView 会收到 `app.motion_changed`，载荷为 `{motion_mode, reduce_motion}`。通配订阅 `*` 不包含此主题。初始值通过 `app.get_state({})` 读取。
 
@@ -343,9 +353,11 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `chat_message.card_tone` 复用 `ChatMessageTone` 语义色，绘制淡色底和 1px 边框。`actions_visibility: "hover" | "always"` 控制时间与动作底栏，默认常显，悬停模式在左下角显示。
 - `composer_footer` 的 `StatusItem.active` 默认 false，为 true 时使用选中色高亮。
 
-八个槽位是 `left_sidebar`、`main_view`、`main_header`、`command_tab`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
+九个槽位是 `left_sidebar`、`main_view`、`main_header`、`header_tools`、`command_tab`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
 
 `main_header` 需要同时声明 `main_view` 和 `entries.rail.target = "main_view"`。该槽位随插件自己的主视图显示和隐藏，并接收对应的 `ui.slot_state`。宿主在主列顶部提供 40px 高、带底部分割线的通栏，内容由 `ui.render` 或 `ui.render_patch` 管理。槽位内容应能放入通栏高度，声明式内容可自行设置水平内边距。首帧到达前显示插件标题，混合 WebView 的紧凑提示在顶栏右侧显示。顶栏内的 `popover_trigger` 和 `right_panel_trigger` 参与宿主点击判定，动作以 `slot: "main_header"` 派发。该槽位可与 `hide_host_header = true` 和 `main_layout = "fixed"` 一起使用，主内容区的外层内边距仍由这两个字段控制。纯前端 WebView 插件继续只声明 `main_view`，混合 WebView 插件可通过子进程渲染 `main_header`。
+
+`header_tools` 与 `main_header` 的主视图和导航声明要求相同。它随主视图挂载至顶栏右侧，事件携带实际来源槽位。插件可在 `header_tools` 中用 `button` 或可点击 `box` 的 `action_id` 对应自己的上下文入口 ID，宿主不再重复生成该入口按钮。每次渲染只消费一次 `context_actions`，按 header_tools、main_header、顶栏末尾的顺序回退。未声明该槽位的旧插件沿用原布局。
 
 仅声明 `right_panel` 的插件可设置清单顶层整数 `right_panel_width`，范围 280 到 720px，缺省 280px。右侧面板贴齐窗口右缘，和窗口等高。左边缘可拖拽调宽，宿主在运行期间按插件记忆宽度，窗口较窄时限制实际宽度。声明了该槽位的插件的顶栏 `action` 按钮也计入面板触发区。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
@@ -369,7 +381,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?, role?})`。默认以 `role = "panel"` 操作持久辅栏。`open: true` 选中调用方并打开面板。停用、未声明槽位或不适用的视图时返回 `unavailable`。`open: false` 在当前选中调用方或没有选定插件时关闭面板。兼容旧版调用中的可选 `mode` 字符串 `overlay` 或 `docked`，宿主统一按窗口宽度自动决定模式。
 
-`role = "inspector"` 允许在 Bot 网页以外的视图临时借用右侧区域。最多同时有一个检视器，替换时不叠栈。调用方已占据打开的持久辅栏时，检视器请求直接复用该辅栏，单次关闭即可收起。已打开的 Inspector 不因业务焦点变化而被强制自动关闭，用户可继续查看当前内容或手动关闭。持久辅栏保留原有控件和滚动状态，恢复时必须仍有效。省略 role 关闭时优先关闭调用方自己的检视器，否则按原持久辅栏归属处理。显式 role 只关闭对应层。关闭按钮、覆盖模式下的 Escape 或外部点击仅关闭最上层。切换主视图清除两层。桌面 `app.get_state.right_panel` 反映物理上可见的一层，检视中附加 `role:"inspector"`。声明式检视器只遮挡底层 WebView，保留挂载、事件、DOM 与文件授权。仅当检视器需要其他插件的 WebView 时才切换单实例网页。关闭时不恢复与已激活网页标签或主视图冲突的持久辅栏。
+`role = "inspector"` 允许在 Bot 网页以外的视图临时借用右侧区域。最多同时有一个检视器，替换时不叠栈。调用方已占据打开的持久辅栏时，检视器请求直接复用该辅栏，单次关闭即可收起。已打开的 Inspector 不因业务焦点变化而被强制自动关闭，用户可继续查看当前内容或手动关闭。持久辅栏保留原有控件和滚动状态，恢复时必须仍有效。省略 role 关闭时优先关闭调用方自己的检视器，否则按原持久辅栏归属处理。显式 role 只关闭对应层。关闭按钮、覆盖模式下的 Escape 或外部点击仅关闭最上层。切换主视图清除检视器，按一级视图分别暂存持久辅栏。桌面 `app.get_state.right_panel` 反映物理上可见的一层，检视中附加 `role:"inspector"`。声明式检视器只遮挡底层 WebView，保留挂载、事件、DOM 与文件授权。仅当检视器需要其他插件的 WebView 时才切换单实例网页。关闭时不恢复与已激活网页标签或主视图冲突的持久辅栏。
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
@@ -381,9 +393,20 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `placement` 默认 `context`。有主视图且无需求的入口只属于自己的主视图。其余入口属于上下文工具，指挥台显示满足所有需求的工具。可选 `requires` 数组中 `workspace`、`session` 分别要求有效工作区、会话，`runners` 要求非空执行器列表，不能重复。
 - 仅 `entries.rail.target = "main_view"` 可设置 `context_actions = true`，默认 false。开启后默认在主视图标题栏最右侧显示符合该视图业务焦点的外部工具。外部业务浮卡与指挥台遵循相同规则，宽窗停靠、窄窗悬浮，与持久辅栏和检视器互斥。业务焦点不再满足 `requires` 时，宿主关闭对应浮卡。设置、插件管理和 Bot 网页不显示业务工具。
 
+可选的入口范围与形态字段保持协议版本 3。省略时沿用旧推导。
+
+- `scope = "view_local"` 需要 main_view，只有 `plugin:<本插件 ID>` 可见。`context` 允许指挥台和接受上下文工具的主视图。`global` 仅限系统入口，仍排除 Bot 网页。`views` 是精确视图名白名单，只能收窄范围，不能跳过 requires。
+- `surfaces` 是非空、无重复的形态列表。card、panel、tab 依次要求 popover、right_panel、command_tab 槽位。系统浮卡仅支持 card。popover 动作须包含 card。旧清单按入口模式和已有槽位推导。action 仍只派发动作，由插件决定是否打开。
+- `ui.set_surface({entry_id?, open, mode?})` 只操作调用方声明的入口，按形态筛选后仍有多个候选或无匹配时返回 `invalid_params`。缺省 mode 优先沿用当前形态，桌面其次使用本视图该入口的形态偏好，最后按声明顺序选择。重复打开同一目标幂等，关闭只影响匹配目标。旧的三个槽位控制方法继续可用。
+- `app.get_state.right_surface` 为 null 或 `{plugin_id,entry_id,mode,visible}`，没有关联入口的旧槽位 entry_id 为 null。检视器优先于持久辅栏，业务浮卡与当前标签按实际可见性投影。旧 popover 优先投影系统浮卡，关闭后显示业务浮卡。系统浮卡有独立触发区和覆盖层，Escape 在模态框之后、业务浮卡和面板之前处理。
+- `ui.surface_changed({entry_id,mode,visible})` 是单向通知，插件据此刷新内容，不应回调打开方法。桌面按入口变化通知进程和当前页面。远程按来源视口向进程和对应活跃网页通知，不向其他页面转发。共享进程应以入口和当前操作来源处理，不能据此推断其他视口已关闭。`ui.slot_state` 仍按所有视口首次挂载和最后卸载聚合。
+- 远程沿用 Desktop、Remote、Unknown 来源路由，按视口将 card、panel、tab 映射到 popover、right_panel、command_tab。迁移先关闭旧槽位再打开新槽位。`right_panel.mode` 保留 overlay / docked 布局语义。
+
 宽窗首次进入视图或恢复停靠条件时，宿主从满足业务焦点和宽度要求的动作中自动展开一张业务浮卡，并派发一次对应的 `ui.action`。优先恢复当前视图最近打开的动作，其次选择该插件主视图的私有浮卡，同优先级按插件 ID 和清单顺序选择。已有浮卡、右侧面板、插件弹窗或表单可见时暂停自动展开。
 
 主动关闭业务浮卡后，宿主保留该视图的动作偏好并暂停自动展开。再次显式打开业务浮卡会解除当前视图的暂停状态。从不可停靠变为可停靠时，宿主清除所有视图的关闭记录并重新选择浮卡。当前视图没有候选动作时，按导航栏、次级侧栏和 288px 浮卡计算阈值。
+
+显式声明 card 和 panel 的业务入口可通过底部把手下拉展开、上拉回缩，松手阈值为 56px，双击也可切换。每次切换都会重新检查入口资格。
 
 顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
 
@@ -398,9 +421,10 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
 - 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。`full` 弹窗宽度为视口的 90%（上限 1360px），高度为视口的 88%。内容区采用固定布局，插件可用 `grow: true` 的容器、`scroll` 和 `diff_editor` 分配剩余高度并独立滚动。点击遮罩、关闭按钮或按 Esc 关闭后，插件收到 `ui.slot_state({slot:"modal",visible:false})`。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
 - 关闭按钮、遮罩、Escape、视图切换和插件停止、重启或禁用都会关闭弹窗。弹窗可见性变化会发送 `ui.slot_state`。弹窗内的下拉层可先关闭，`ui.show_dialog` 可叠在弹窗上方并优先响应 Escape。
-- 45 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`tab_strip`、`context_actions`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`diff_editor`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
-- `context_actions` 是仅接受可选 `key` 的叶子节点。开启 `entries.rail.context_actions` 后，桌面宿主在 `main_header` 中首个实际渲染的该节点处内联显示匹配业务上下文的外部工具。未声明或尚未渲染该节点时，工具仍追加到顶栏末尾。无可用工具、重复占位、其他槽位或使用独立顶栏的宿主（如 Android）会忽略该节点，不占容器间距。
+- 47 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`tab_strip`、`context_actions`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `chart`、`vector`、`text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`diff_editor`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
+- `context_actions` 是仅接受可选 `key` 的叶子节点。开启 `entries.rail.context_actions` 后，桌面宿主优先在 `header_tools`、其次在 `main_header` 中首个实际渲染的该节点处内联显示匹配业务上下文的外部工具。未声明或尚未渲染该节点时，工具仍追加到顶栏末尾。无可用工具、重复占位、其他槽位或使用独立顶栏的宿主（如 Android）会忽略该节点，不占容器间距。
 - `tab_strip` 渲染单行浏览器式标签栏，可用于 `main_header` 等槽位。必填 `items` 数组可为空，必填 `select_action_id` 指定切换动作。可选 `key` 用于整栏补丁，`active_id` 由插件控制当前项，`grow` 默认 true，`tab_max_width` 默认 200px，范围 80 至 480px。标签溢出时横向滚动。可选 `add_action_id` 在标签末尾显示固定于滚动区外的新建按钮，提示 `add_tooltip` 默认「新建」，点击发送 `add_payload`，省略时发送 null。
+- 可选 `tab_strip.reorder_action_id` 为非空白字符串。声明后桌面允许拖排，释放时按该动作发送 `ui.action`，载荷 `{id, target_id, ids}` 分别为被拖标签 ID、目标标签 ID 和重排后的完整 ID 数组。插件据此更新 `items` 并重新渲染，未声明时不启用拖排。
 - 每项必填栏内唯一的非空字符串 `id` 和标题 `label`，可选左侧 `icon`、`tooltip`（默认完整标题）、状态点 `dot_tone`、呼吸效果 `dot_pulse`（默认 false）、角标 `badge` 和 `badge_tone`（默认 danger）。两种 tone 均支持 info、warning、success、danger、accent、muted。仅当该项 `closable` 为 true（默认 false）且栏配置了 `close_action_id` 时才提供关闭按钮，`close_icon` 默认 close，`close_tooltip` 默认「关闭」。
 - 单击非激活标签立即发送 `select_action_id`。仅双击当前激活标签时，第二击发送可选的 `rename_action_id`。从非激活标签开始的连击只切换一次，第三击及后续点击不重复派发重命名。关闭仅发送 `close_action_id`。动作 ID 均须为非空字符串。三种动作均保留该项对象型 `payload` 的原字段并覆写 `id` 为标签 ID，其他载荷仅发送 `{"id": 标签 ID}`。标签项不含子节点，遍历及按键更新将整栏视为一个节点。
 - `model_picker` 以执行器元数据联动选择执行器、模型、思考档位和服务档位。必填字符串 `action_id` 指定动作。可选字符串 `key` 用于按键更新，`runner_id`、`model`、`thinking_level`、`service_tier` 指定当前值，`placeholder` 指定未选择时的文案。`allow_runner_switch` 默认 `true`，`allow_default`、`disabled`、`full_width` 默认 `false`。布尔属性省略或传 null 时使用默认值。`allow_default` 允许由执行器决定模型和档位，`disabled` 禁用选择，`full_width` 让控件填满可用宽度。
@@ -408,11 +432,11 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。
 - `box.padding_x` 和 `box.padding_y` 分别覆盖水平和垂直内边距，未设置的轴沿用 `padding`。启用 `accent_bar` 时，在实际左内边距上额外留出 7px。`divider.orientation` 默认 `horizontal`，设为 `vertical` 时绘制 1px 宽的分割线，在横排中拉伸至容器的内容高度。
 - `skeleton` 接受可选的 `key`、`width`、`height`、`radius`、`lines` 和 `secondary`。宽、高、圆角以像素计，`height` 是每行高度，`lines` 默认 1，`secondary: true` 使用更浅的占位底色。
-- `text.shimmer: true` 为非选择文本启用扫光。 `badge.pulse: true` 显示呼吸状态点，`dot.pulse: true` 为点启用相同的呼吸效果。循环动效按 24 FPS 采样，清爽档显示静态状态。
+- `text.shimmer: true` 为非选择文本启用扫光。 `badge.pulse: true` 显示呼吸状态点，`dot.pulse: true` 为点启用相同的呼吸效果。循环动效按 24 FPS 采样，简洁档显示静态状态。
 - 通用语义色 `tone: "neutral"` 跟随主题主文字色，浅色主题为深炭色，深色主题为亮白色。
 - `progress.variant` 默认 `bar`，`circle` 显示居中的圆环卡片。`value` 范围为 0 至 1，省略或传 null 时显示未定态脉冲。可选 `color` 仅接受 `#RRGGBB` 六位十六进制颜色，优先于 `tone`。圆环的 `size` 可选 `sm`（40px）或默认的 `md`（48px），`value_label` 显示在环心，`label` 位于圆环下方。两种进度样式都支持底部辅助文案 `caption` 和整块悬停提示 `tooltip`。
-- `box`、`card`、`alert` 和 `section` 支持 `enter: "none" | "fade" | "slide_up"`，默认 `none`。宿主在节点首次出现时播放入场，插件应为需要跨整树更新保留身份的节点填写稳定 `key`。可通过 `visible` 更新显示状态（默认 `true`），保留节点以完成展开或收起。清爽档直接应用最终状态。
-- `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#235A96`，深色主题背景为 `#73AFE8`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#141414`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
+- `box`、`card`、`alert` 和 `section` 支持 `enter: "none" | "fade" | "slide_up"`，默认 `none`。宿主在节点首次出现时播放入场，插件应为需要跨整树更新保留身份的节点填写稳定 `key`。可通过 `visible` 更新显示状态（默认 `true`），保留节点以完成展开或收起。简洁档直接应用最终状态。
+- `box.surface` 可设为 `primary`。背景使用当前调色盘的重点色。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#141414`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
 - `box`、`card` 可设置固定像素高度 `height` 和悬停提示 `tooltip`。`box.surface: "lane"` 配合 `tone: "muted" | "info" | "warning" | "success" | "accent" | "danger"` 使用淡色背景和语义边框，`border: false` 隐藏边框。
 - `box`、`card` 同时提供 `drag_type`（字符串）和 `drag_payload`（任意 JSON）时可拖动。目标同时提供 `drop_accept`（字符串）和 `drop_action_id`（字符串）。同插件同槽位、类型匹配时高亮目标并派发 `ui.action`，`action_id` 取目标的 `drop_action_id`，`source` 为 `"slot"`，`slot` 为目标槽位，`payload` 为 `{"drag": <drag_payload>, "drop": <drop_payload>}`。省略可选的 `drop_payload` 时 `drop` 为 null。内层匹配目标接收一次，外层目标不再接收。
 - `grid.grow: true` 让列拉伸至剩余高度。在 `main_layout = "fixed"` 下可在每个列容器中放置独立的 `scroll.grow: true` 区域。`text.max_lines` 为 0–255 的整数，最少渲染一行，超出设定行数的内容会被截断。
@@ -453,6 +477,51 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。桌面点击文件会将该插件本次操作来源设为桌面，后续打开槽位不沿用之前的远端操作来源。用户点击匹配的现有本地文件时，宿主先按插件 ID 和清单顺序选取首个已启用的精确扩展名匹配项，未匹配再按相同顺序选择 `extensions = ["*"]` 兜底（每份清单至多一个，含无后缀及点文件），发送 `ui.open_file({handler_id,path,anchor,context?,presentation?})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。可选 `context` 快照包含 `{view,workspace_id?,session_id?}`，优先取消息的 `source_turn` 会话和工作区（含 actions、tags 内的嵌套图片和 Markdown），仅在未指定来源时继承外层或取视图业务焦点，仅指挥台使用活动会话或草稿作为默认值。显式来源会话已失效时禁用相对路径，绝对路径仍可打开，两个 ID 均为 null。无关联时两个 ID 为空，按只读单文件处理。此信息不授予文件权限。`presentation` 可为 `inspector`、`panel` 或 `tab`，只表达建议。桌面在非指挥台或持久辅栏已由其他插件打开时建议 inspector，其余建议 panel。文件预览收到普通 panel 建议时复用已有槽位，尚未打开时遵循用户设置的默认位置。声明式 `image` 的本地文件也走此流程，未接管时由系统打开。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，对话图片交给系统打开，其他路径在 Finder 中定位。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
 
+### 节点样式、图表和矢量
+
+`box`、`card`、`section`、`row`、`column`、`grid`、`text`、`badge`、`button`、`stat`、`progress`、`chart`、`vector` 可选 `node_style`。按宿主默认值、原有节点属性、`node_style`、`hover`、`active` 的顺序逐项覆盖。原 `text.style` 仍接受字符串，保留字号、字重等语义。以下例子可作为 `ui.render` 的 `root`。
+
+```json
+{
+  "kind": "card",
+  "node_style": {
+    "padding": [12, 16], "radius": [10, 10, 6, 6], "elevation": "card",
+    "gradient": {"from": "$surface.island", "to": "$tint.soft", "angle_deg": 90},
+    "hover": {"elevation": "raised", "translate_y": -1},
+    "transition": {"duration": "normal", "easing": "ease"}
+  },
+  "children": [
+    {"kind": "text", "style": "heading", "value": "用量", "node_style": {"text_color": "$accent.text"}},
+    {"kind": "chart", "variant": "sparkline", "key": "trend", "points": [2, 5, 3, 8], "color": "$accent", "area": true},
+    {"kind": "vector", "width": 24, "height": 24, "view_box": [0, 0, 12, 12],
+     "commands": [{"kind": "circle", "cx": 6, "cy": 6, "r": 4, "fill": "$status.ok"}]}
+  ]
+}
+```
+
+所有新增数值必须有限，区间含端点。未知样式、绘图指令和越界输入在反序列化时拒绝。
+
+- `padding`、`margin` 为单值、`[纵,横]` 或 `[上,右,下,左]`。内边距、`gap`、`width`、`height`、`min_width`、`max_width`、`min_height`、`max_height`、`radius` 为 0 到 4096px。圆角也接受 `[左上,右上,右下,左下]`。外边距和偏移为 −4096 到 4096px。`flex_grow` 和 `flex_shrink` 为 0 到 100。
+- `position` 为 `relative` 或 `absolute`，偏移字段为 `top/right/bottom/left`。`overflow` 为 `visible` 或 `hidden`，不能突破宿主槽位裁剪。无全局 `z_index` 或子树 `scale`。
+- `bg`、`border_color`、`text_color` 和图形颜色均为 `ColorRef`。优先使用随主题和环境微染变化的 `$canvas`、`$surface.island`、`$surface.elevated`、`$surface.inset`、`$surface.soft`、`$tint.soft`、`$tint.selected`、`$accent`、`$accent.fg`、`$accent.text`、`$border.hairline`、`$border.highlight`、`$text.primary`、`$text.secondary`、`$status.ok`、`$status.warning`、`$status.error`。也接受完整明暗色对，例如 `{"light":"#1567A1","dark":"#70BCE5CC"}`，两色各自为 `#RRGGBB` 或 `#RRGGBBAA`。
+- `gradient: {from, to, angle_deg}` 为两个 ColorRef 的线性渐变，优先于静态 `bg`，角度 −360 到 360 度。`elevation` 为 `none/card/raised/floating`，`border_width` 为 0 到 128px，`inner_highlight: true` 添加 1px 顶沿内高光，`opacity` 为 0 到 1。
+- `hover` 和 `active` 可覆盖三种颜色、`elevation`、`opacity` 和偏移 `translate_x/translate_y`。`transition: {duration, easing}` 控制交互变化。时长 `fast/normal/slow` 分别为 120/200/320ms，缓动为 `ease/spring`。省略过渡或宿主为 `crisp` 时为 0ms。
+
+`chart` 和 `vector` 由桌面 GPUI 原生绘制，均为可按 `key` 整体替换的叶节点。以下图形尺寸为 1 到 4096，比例为 0 到 1，每个数据数组最多 256 项。宿主还会校验单个柱图各组系列合计最多 256 项、单个矢量节点各路径的 points 合计最多 256 个。`chart.variant` 必填。
+
+| variant | 字段与行为 |
+| --- | --- |
+| `ring` | 必填比例 `value` 和 `color`。可选 `size`（直径，默认 96）、`ring_width`（1 到 128，默认 8，最多半径）、`value_label`（默认百分比）、`subtitle`。 |
+| `bar` | 非空 `groups: [{label, series: [{value, color, label?}]}]`，每组至少一个系列。值为 0 到 10⁹。默认并排，`stacked: true` 堆叠。可选 `height`（默认 112）、`max_value`（1 到 10⁹，默认取最大柱值或堆叠总高，超出截断）。 |
+| `sparkline` | 必填 `points`（至少两点，每点 −10⁹ 到 10⁹）和 `color`，可选 `height`（默认 48）和 `area`（默认 false）。等值序列居中。 |
+| `meter` | 非空 `items: [{title, value, color, value_label?, reset?}]`，比例 `value` 决定条长，右侧数值默认百分比，`reset` 为下方重置说明。 |
+
+`vector` 必填 `width`、`height`、`commands`（最多 256 条）。`view_box: [x,y,width,height]` 默认 `[0,0,width,height]`，等比居中并裁剪。仅接受以下类型化指令，不接收 SVG 或任意路径字符串。坐标 −4096 到 4096，指令尺寸使用视框单位。各指令可选 `fill`、`stroke`、`stroke_width`（0 到 128，默认 1）与 `opacity`（默认 1），省略颜色即不绘制对应部分。
+
+- `kind: "rect"` 需要 `x,y,width,height`，`round_rect` 另需 `radius`（0 到 4096）。
+- `circle` 需要 `cx,cy,r`，`arc` 另需 `start_deg,end_deg`（−360 到 360，向右为零，顺时针为正，最多一圈）。填充弧线时以弦闭合。
+- `line` 需要 `x1,y1,x2,y2`，只画描边。`polyline` 与 `polygon` 需要 `points: [[x,y], …]`，分别至少 2 点与 3 点，后者闭合描边。
+
 ## 能力对齐与演进约束
 
 遵循 [AGENTS.md](AGENTS.md) 铁律 6：凡在 `tether-core`、`tether-bots`、`tether-app` 新增用户可见或可编排能力，默认须同步暴露到 v3 插件协议（`core.*` / `bots.*` / `app.*` / `runner.*` / `mcp.*` / `ui.*` 或事件主题），仅安全红线或纯内部实现可显式豁免。每次协议或清单扩展必须同步更新本契约文档、对应 Draft 2020-12 JSON Schema 及 `crates/tether-plugins/tests/` 中的契约与对齐测试。
@@ -465,4 +534,4 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 ./scripts/dev-preview.sh --plugin <插件名或目录> --open-plugins
 ```
 
-脚本默认复用现有 `tether-app` 二进制（只改插件脚本时无需重新编译 Rust），并自动隔离数据库、插件设置/数据/缓存与 Bot 配置。更多选项见 `./scripts/dev-preview.sh --help` 与 [AGENTS.md](AGENTS.md) 第 5 节。
+脚本默认复用现有 `tether-app` 二进制（只改插件脚本时无需重新编译 Rust），并通过 `TETHER_PREFS_ISOLATED=1` 使外观与动画偏好仅在当前进程有效，并自动隔离数据库、插件设置/数据/缓存与 Bot 配置。更多选项见 `./scripts/dev-preview.sh --help` 与 [AGENTS.md](AGENTS.md) 第 5 节。

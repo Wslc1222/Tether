@@ -16,8 +16,9 @@ use tether_core::{RuntimeEvent, TetherRuntime};
 #[cfg(target_os = "macos")]
 use tether_plugins::PluginWebViewEvent;
 use tether_plugins::{
-    FileContext, FilePresentation, HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost,
-    PluginHostEvent, PluginMotionMode, PluginSlot, PluginSnapshot, RichBlockOutput, RpcError,
+    FileContext, FilePresentation, HostBridge, PluginAppState, PluginAppearance,
+    PluginDiscoveryIssue, PluginHost, PluginHostEvent, PluginSlot, PluginSnapshot, RichBlockOutput,
+    RpcError,
 };
 use tokio::{
     runtime::Builder,
@@ -77,6 +78,7 @@ enum Request {
     ),
     ClearSetting(String, String, oneshot::Sender<RequestResult>),
     Visible(String, PluginSlot, bool),
+    Surface(String, String, tether_plugins::SurfaceMode, bool),
     Render(
         String,
         String,
@@ -92,7 +94,7 @@ enum Request {
     ),
     Runtime(Box<RuntimeEvent>),
     App(PluginAppState),
-    Motion(PluginMotionMode),
+    Appearance(PluginAppearance),
     #[cfg(target_os = "macos")]
     ActiveWebView(Option<String>, u64),
     #[cfg(target_os = "macos")]
@@ -111,7 +113,7 @@ pub(crate) struct PluginStartup {
 pub(crate) struct PluginWorker {
     requests: Sender<Request>,
     app: PluginAppState,
-    motion_mode: PluginMotionMode,
+    appearance: Option<crate::ui::palette::AppearanceKey>,
     #[cfg(target_os = "macos")]
     pub(crate) webview_events: Receiver<(u64, PluginWebViewEvent)>,
 }
@@ -231,6 +233,7 @@ impl PluginWorker {
                                             let _ = reply.send(result.map_err(|e| e.to_string()));
                                         });
                                     }
+                                    Request::Surface(id, entry, mode, visible) => host.surface_changed(&id, &entry, mode, visible),
                                     Request::Visible(id, slot, visible) => {
                                         if visible { let _ = host.ensure_started(&id).await; }
                                         let _ = host.set_slot_visible(&id, slot, visible);
@@ -266,7 +269,7 @@ impl PluginWorker {
                                     }
                                     Request::Runtime(event) => host.push_runtime_event(*event),
                                     Request::App(state) => host.push_app_state(state),
-                                    Request::Motion(mode) => host.push_motion_mode(mode),
+                                    Request::Appearance(value) => host.push_appearance(value),
                                     #[cfg(target_os = "macos")]
                                     Request::ActiveWebView(id, generation) => {
                                         // 清空切换前的广播积压，避免快速往返同一插件时交付旧事件。
@@ -307,7 +310,7 @@ impl PluginWorker {
             worker: Self {
                 requests,
                 app: PluginAppState::default(),
-                motion_mode: PluginMotionMode::default(),
+                appearance: None,
                 #[cfg(target_os = "macos")]
                 webview_events,
             },
@@ -315,6 +318,18 @@ impl PluginWorker {
             calls,
             stopped,
         })
+    }
+
+    pub(crate) fn surface_changed(
+        &self,
+        id: &str,
+        entry: &str,
+        mode: tether_plugins::SurfaceMode,
+        visible: bool,
+    ) {
+        let _ = self
+            .requests
+            .try_send(Request::Surface(id.into(), entry.into(), mode, visible));
     }
 
     pub(crate) fn set_visible(&self, id: &str, slot: PluginSlot, visible: bool) {
@@ -445,10 +460,13 @@ impl PluginWorker {
         }
     }
 
-    pub(crate) fn push_motion_mode(&mut self, mode: PluginMotionMode) {
-        if self.motion_mode != mode {
-            self.motion_mode = mode;
-            let _ = self.requests.try_send(Request::Motion(mode));
+    pub(crate) fn push_appearance(&mut self, palette: crate::ui::palette::Palette) {
+        let key = palette.key();
+        if self.appearance != Some(key) {
+            self.appearance = Some(key);
+            let _ = self
+                .requests
+                .try_send(Request::Appearance(palette.appearance()));
         }
     }
 

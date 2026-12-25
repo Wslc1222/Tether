@@ -22,19 +22,19 @@ pub use host::{
     PluginState, PluginWebViewEvent,
 };
 pub use manifest::{
-    ActivationMode, ContextRequirement, HeaderActionMode, HeaderActionPlacement, HeaderActionSpec,
-    MainLayout, MenuItemSpec, PluginBotFieldSpec, PluginBotSpec, PluginBotWebNotification,
-    PluginBotWebPresentation, PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp,
-    PluginMenus, PluginRunnerSpec, PluginWebViewSpec, PopoverSize, RailEntrySpec, RailTarget,
-    SettingFieldSpec, SettingKind, SidebarMode,
+    ActionScope, ActivationMode, ContextRequirement, HeaderActionMode, HeaderActionPlacement,
+    HeaderActionSpec, MainLayout, MenuItemSpec, PluginBotFieldSpec, PluginBotSpec,
+    PluginBotWebNotification, PluginBotWebPresentation, PluginDiscoveryIssue, PluginEntries,
+    PluginManifest, PluginMcp, PluginMenus, PluginRunnerSpec, PluginWebViewSpec, PopoverSize,
+    RailEntrySpec, RailTarget, SettingFieldSpec, SettingKind, SidebarMode,
 };
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
     BadgeState, DialogSpec, DiffEditor, DiffEditorMode, DiffEditorSyncMode, KeyValueItem, ListItem,
     ModalSize, PluginSlot, RichBlockOutput, RightPanelMode, RightPanelRole, SelectOption,
-    SessionNotificationRoute, SetCommandTabParams, SetModalParams, SetRightPanelParams, StatusItem,
-    TabItem, TabStrip, TabStripItem, UiNode,
+    SessionNotificationRoute, SetCommandTabParams, SetModalParams, SetRightPanelParams,
+    SetSurfaceParams, StatusItem, SurfaceMode, TabItem, TabStrip, TabStripItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -70,6 +70,26 @@ impl PluginMotionMode {
             Self::Lively => "lively",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginAppearance {
+    pub theme_preference: ThemePreference,
+    pub theme: PluginTheme,
+    pub accent_hex: String,
+    pub motion_mode: PluginMotionMode,
+    pub reduce_motion: bool,
+    pub tokens: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

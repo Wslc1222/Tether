@@ -80,12 +80,11 @@ class AgentGroupPlugin:
         self.runners = {}
         self.view_context = None
         self.context_dirty = False
-        self.popover_visible = False
         self.bots = {}
         self.active_workspace_id = None
         self.visible = False
         self.slot_visibility = {}
-        self.right_panel_visible = False
+        self.surfaces = {}  # 按物理槽位记录入口，兼容桌面与远端分别挂载。
         self.panel_tab = "members"
         self.panel_member_form = None
         self.panel_group_settings = {}
@@ -116,7 +115,7 @@ class AgentGroupPlugin:
         self.member_filter = None
         self.expanded_messages = set()
         self.needs_render = False
-        self.dirty_slots = {"main_view", "main_header", "right_panel"}
+        self.dirty_slots = {"main_view", "main_header", "header_tools", "right_panel"}
         self.render_requests = 0
         self.patch_ids = set()
         self.next_patch_at = 0.0
@@ -215,7 +214,7 @@ class AgentGroupPlugin:
         self.needs_render = True
         if group_id is None or group_id == self.group_id:
             self.context_dirty = True
-            self.dirty_slots.update(("main_view", "main_header", "right_panel", "popover"))
+            self.dirty_slots.update(("main_view", "main_header", "header_tools", "right_panel", "popover"))
 
     def message_changed(self, group_id, message_id):
         if self.visible and group_id == self.group_id and message_id in self.displayed:
@@ -343,7 +342,7 @@ class AgentGroupPlugin:
             self.store.mark_topic_read(self.topic_id)
             self.clear_session_unread(self.group_id, topic_id=self.topic_id)
             self.group_changed()
-        self.dirty_slots.update(("main_view", "main_header"))
+        self.dirty_slots.update(("main_view", "main_header", "header_tools"))
         if not visible:
             self.patch_ids.clear()
             self.displayed.clear()
@@ -471,13 +470,15 @@ class AgentGroupPlugin:
     def render_views(self, sidebar, selection):
         main_visible = self.visible and "main_view" in self.dirty_slots
         header_visible = self.slot_visibility.get("main_header", self.visible) and "main_header" in self.dirty_slots
-        panel_visible = self.right_panel_visible and "right_panel" in self.dirty_slots
-        popover_visible = self.popover_visible and "popover" in self.dirty_slots
+        tools_visible = self.slot_visibility.get("header_tools", self.visible) and "header_tools" in self.dirty_slots
+        surfaces = {slot: entry for slot, entry in self.surfaces.items() if slot in self.dirty_slots}
+        filters = "view_options" in surfaces.values()
+        panel_visible = surfaces.get("right_panel") == "members"
         group, members = None, []
-        if main_visible or header_visible or panel_visible or popover_visible:
+        if main_visible or header_visible or tools_visible or surfaces:
             group, members = selection or self.selected_group()
         topics, topic_states, active_ids = [], {}, set()
-        if sidebar or header_visible:
+        if sidebar or header_visible or tools_visible:
             groups = self.store.list_groups() if sidebar else ([group] if group else [])
             for item in groups:
                 item_topics = self.store.list_topics(item["id"], status="active")
@@ -501,10 +502,10 @@ class AgentGroupPlugin:
             }
         queue_items = []
         queued_keys = set()
-        if main_visible or popover_visible:
+        if main_visible or filters:
             for member in members:
                 for entry in self.orchestrator.queued_for_member(self.group_id, member["id"], topic_id=topic_id):
-                    if popover_visible:
+                    if filters:
                         queued_keys.add(execution_key(member["id"], entry["instance_slot"]))
                     if main_visible:
                         trigger = self.store.get_message(entry["trigger_msg_id"]) if entry["trigger_msg_id"] else None
@@ -599,6 +600,7 @@ class AgentGroupPlugin:
                 group, members, [self.display_message(message) for message in messages],
                 member_states=member_states,
                 controls=controls, active_control_index=self.control_index,
+                decisions=self.store.list_pending_decisions(self.group_id, topic_id),
                 composer_revision=self.composer_revision, composer_initial_value=self.composer_initial_value,
                 reply_to=reply_to,
                 recipient_name=execution_name(recipient, recipient_slot) if recipient else None,
@@ -626,33 +628,43 @@ class AgentGroupPlugin:
             self.send_render("ui.render", {"slot": "left_sidebar", "root": root})
         if header_visible:
             root = ui.build_main_header(
-                group, members, topics=topics, topic_states=topic_states,
+                group, topics=topics, topic_states=topic_states,
                 empty_topic_ids=self.store.empty_topic_ids(group["id"]) if group else set(),
-                popover_visible=self.popover_visible, view_mode=self.view_mode, member_filter=self.member_filter,
             )
             self.send_render("ui.render", {"slot": "main_header", "root": root})
             self.dirty_slots.remove("main_header")
+        if tools_visible:
+            tools = ui.build_header_tools(
+                group, members, active=topic_states.get(topic_id),
+                view_active="view_options" in self.surfaces.values(),
+                members_active="members" in self.surfaces.values(),
+                view_mode=self.view_mode, member_filter=self.member_filter,
+            )
+            self.send_render("ui.render", {"slot": "header_tools", "root": tools})
+            self.dirty_slots.remove("header_tools")
         if main_visible:
             self.send_render("ui.render", {"slot": "main_view", "root": main})
             self.dirty_slots.remove("main_view")
-        if panel_visible:
-            panel = ui.build_right_panel(
-                group, members, workspaces=self.workspaces, runners=self.runners,
-                member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
-                group_settings=self.panel_group_settings, revision=self.panel_revision,
-                context_warn_percent=self.settings["context_warn_percent"],
-                executions=executions, templates=templates,
-                topic_count=len(self.store.list_topics(self.group_id)) if group and self.panel_tab == "settings" else 0,
-            )
-            self.send_render("ui.render", {"slot": "right_panel", "root": panel})
-            self.dirty_slots.remove("right_panel")
-        if popover_visible:
-            latest = self.store.latest_track_messages(self.group_id, topic_id=topic_id) if group else {}
-            root = ui.build_filter_popover(
-                group, members, member_states, queued_keys, latest, self.view_mode, self.member_filter,
-            )
-            self.send_render("ui.render", {"slot": "popover", "root": root})
-            self.dirty_slots.remove("popover")
+        latest = self.store.latest_track_messages(self.group_id, topic_id=topic_id) if group and filters else {}
+        for slot, entry in surfaces.items():
+            if entry == "view_options":
+                root = ui.build_view_options(
+                    group, members, member_states, queued_keys, latest, self.view_mode, self.member_filter,
+                    compact=slot == "popover",
+                )
+            elif slot == "popover":
+                root = ui.build_members_card(group, members, executions, member_states)
+            else:
+                root = ui.build_right_panel(
+                    group, members, workspaces=self.workspaces, runners=self.runners,
+                    member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
+                    group_settings=self.panel_group_settings, revision=self.panel_revision,
+                    context_warn_percent=self.settings["context_warn_percent"],
+                    executions=executions, templates=templates,
+                    topic_count=len(self.store.list_topics(self.group_id)) if group and self.panel_tab == "settings" else 0,
+                )
+            self.send_render("ui.render", {"slot": slot, "root": root})
+            self.dirty_slots.remove(slot)
         if sidebar and self.modal_kind == "templates":
             modal = ui.build_templates_modal(templates, self.runners, self.modal_template_form, self.modal_revision)
             self.send_render("ui.render", {"slot": "modal", "root": modal})
@@ -738,10 +750,9 @@ class AgentGroupPlugin:
         if self.render_requests:
             return
         refresh_main = self.visible and "main_view" in self.dirty_slots
-        refresh_header = self.slot_visibility.get("main_header", self.visible) and "main_header" in self.dirty_slots
-        refresh_panel = self.right_panel_visible and "right_panel" in self.dirty_slots
-        if (self.needs_render or refresh_main or refresh_header or refresh_panel
-                or (self.popover_visible and "popover" in self.dirty_slots)
+        refresh_header = any(self.slot_visibility.get(slot, self.visible) and slot in self.dirty_slots
+                             for slot in ("main_header", "header_tools"))
+        if (self.needs_render or refresh_main or refresh_header or self.dirty_slots.intersection(self.surfaces)
                 or (self.modal_kind == "history" and "modal" in self.dirty_slots)):
             sidebar = self.needs_render
             self.needs_render = False
@@ -847,19 +858,19 @@ class AgentGroupPlugin:
             group = self.store.create_group(values["name"], workspace_id, description="")
             self.select_group(group["id"])
             mcp.register_resources(self)
-            self.set_right_panel(True)
+            self.set_surface("members", True, "panel")
 
         self.show_dialog(
             ui.group_dialog(self.workspaces, self.active_workspace_id),
             create,
         )
 
-    def set_right_panel(self, open_panel):
+    def set_surface(self, entry_id, opened, mode):
         def updated(ok, _result, error):
             if not ok:
                 self.toast(error.get("message", "无法切换群聊面板"), "warning")
 
-        self.rpc("ui.set_right_panel", {"open": open_panel}, updated)
+        self.rpc("ui.set_surface", {"entry_id": entry_id, "open": opened, "mode": mode}, updated)
 
     def switch_panel_tab(self, tab):
         if tab not in ("members", "settings") or tab == self.panel_tab:
@@ -1182,10 +1193,36 @@ class AgentGroupPlugin:
         action = params["action_id"]
         slot = params.get("slot")
         payload = params.get("payload") or {}
-        if action == "toggle_view_options":
-            self.notify("ui.set_popover", open=not self.popover_visible, action_id="view_options")
-        elif action == "view_options":
-            self.dirty_slots.add("popover")
+        if action in ("view_options", "members"):
+            if slot == "header_tools":
+                if payload.get("group_id", self.group_id) != self.group_id:
+                    return
+                opened = action not in self.surfaces.values()
+                if not opened or "right_panel" in self.surfaces:
+                    mode = "panel" if "right_panel" in self.surfaces else "card"
+                    self.set_surface(action, opened, mode)
+                else:
+                    target_group_id = self.group_id
+
+                    def open_from_state(ok, result, _error):
+                        if self.group_id != target_group_id:
+                            return
+                        surface = result.get("right_surface") if ok and isinstance(result, dict) else None
+                        mode = (
+                            "panel"
+                            if isinstance(surface, dict) and surface.get("visible") and surface.get("mode") == "panel"
+                            else "card"
+                        )
+                        self.set_surface(action, True, mode)
+
+                    self.rpc("app.get_state", {}, open_from_state)
+            # 宿主入口已完成切换，不能再反向开关一次。
+            elif slot in self.surfaces:
+                self.surfaces[slot] = action
+                self.dirty_slots.update((slot, "header_tools"))
+        elif action == "reorder_topics" and slot == "main_header" and self.group_id:
+            self.store.reorder_topics(self.group_id, payload["id"], payload["target_id"], payload["ids"])
+            self.dirty_slots.add("main_header")
         elif action == "new_group":
             self.new_group()
         elif action == "select_group":
@@ -1301,8 +1338,10 @@ class AgentGroupPlugin:
                     return
             elif payload.get("topic_id", topic_id) != topic_id:
                 return
-            if action == "toggle_right_panel":
-                self.set_right_panel(not self.right_panel_visible)
+            if action == "expand_surface":
+                entry = payload["entry_id"]
+                if slot == "popover" and self.surfaces.get(slot) == entry:
+                    self.set_surface(entry, True, "panel")
             elif action == "new_topic":
                 result = self.orchestrator.start_new_topic(group_id)
                 self.select_group(group_id, result["topic_id"])
@@ -1333,7 +1372,7 @@ class AgentGroupPlugin:
             elif action == "add_member":
                 self.open_member_form()
                 if params.get("slot") != "right_panel":
-                    self.set_right_panel(True)
+                    self.set_surface("members", True, "panel")
             elif action in ("edit_member", "remove_member", "reset_member", "save_member_as_template"):
                 member = self.store.get_member(payload["member_id"])
                 if member and member["group_id"] == group_id:
@@ -1567,22 +1606,34 @@ class AgentGroupPlugin:
             elif event == "app.changed":
                 self.update_app(params["app"])
             elif event == "ui.slot_state":
-                if params["slot"] in ("main_view", "main_header"):
+                if params["slot"] in ("main_view", "main_header", "header_tools"):
                     slot = params["slot"]
                     self.slot_visibility[slot] = params["visible"]
                     if slot == "main_view":
                         self.set_visible(params["visible"])
                     elif params["visible"]:
                         self.dirty_slots.add(slot)
-                elif params["slot"] == "right_panel":
-                    if self.right_panel_visible != params["visible"]:
-                        self.right_panel_visible = params["visible"]
-                        self.dirty_slots.add("right_panel")
-                elif params["slot"] == "popover" and self.popover_visible != params["visible"]:
-                    self.popover_visible = params["visible"]
-                    self.dirty_slots.update(("main_header", "popover"))
+                elif params["slot"] in ("right_panel", "popover"):
+                    slot = params["slot"]
+                    self.slot_visibility[slot] = params["visible"]
+                    if params["visible"]:
+                        self.surfaces.setdefault(slot, "members" if slot == "right_panel" else "view_options")
+                    else:
+                        self.surfaces.pop(slot, None)
+                    self.dirty_slots.update(("header_tools", slot))
                 elif params["slot"] == "modal" and not params["visible"]:
                     self.reset_modal()
+            elif event == "ui.surface_changed":
+                slot = {"card": "popover", "panel": "right_panel"}.get(params["mode"])
+                entry = params["entry_id"]
+                if slot and entry in ("view_options", "members"):
+                    if params["visible"]:
+                        self.surfaces[slot] = entry
+                        self.dirty_slots.update(("header_tools", slot))
+                    elif self.surfaces.get(slot) == entry and not self.slot_visibility.get(slot):
+                        # 另一视口仍挂载时不能因单个视口隐藏而清空共享槽位。
+                        del self.surfaces[slot]
+                        self.dirty_slots.add("header_tools")
             elif event == "ui.action":
                 try:
                     self.handle_action(params)

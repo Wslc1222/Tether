@@ -674,20 +674,56 @@ function theme(value) {
   if(!value) return;
   for(const name of ["dark","light"]) document.documentElement.classList.toggle(name,value===name);
 }
-window.addEventListener("themechange",e=>theme(e.detail.theme));
-window.addEventListener("motionchange",e=>document.documentElement.dataset.motion=e.detail.motion_mode);
+function applyAppearance(appearance) {
+  if(!appearance || typeof appearance!=="object") return;
+  const root=document.documentElement;
+  if(appearance.theme) theme(appearance.theme);
+  if(appearance.motion_mode && root.dataset) root.dataset.motion=appearance.motion_mode;
+  if(appearance.accent_hex && root.dataset) root.dataset.accent=appearance.accent_hex;
+  if(appearance.tokens && typeof appearance.tokens==="object") {
+    for(const [key,value] of Object.entries(appearance.tokens)) {
+      if(key.startsWith("--tether-") && typeof value==="string") root.style.setProperty(key,value);
+    }
+  }
+}
+window.addEventListener("appearancechange",e=>applyAppearance(e.detail));
+window.addEventListener("themechange",e=>theme(e.detail?.theme));
+window.addEventListener("motionchange",e=>{
+  if(e.detail?.motion_mode && document.documentElement.dataset) {
+    document.documentElement.dataset.motion=e.detail.motion_mode;
+  }
+});
 window.addEventListener("blur",flush);
 window.addEventListener("pagehide",()=>{ flush(); disposePicture?.(); releasePreviewUrl(); });
+function draftEntries(scope) {
+  const prefix=fileKey(scope,""), entries=[];
+  for(const [key,{editSeq,revision,content,conflict}] of edits) {
+    if(key.startsWith(prefix)) entries.push({path:key.slice(prefix.length),editSeq,revision,content,conflict});
+  }
+  return entries;
+}
+
 if(bridge) {
+  bridge.onBeforeDeactivate?.(() => {
+    if(saves.size) return false;
+    const scope=state.scope, entries=draftEntries(scope), seq=editSeq;
+    if(!entries.length) return true;
+    const id="deactivate:"+(++request);
+    return new Promise(resolve=>{
+      const finish=ok=>{ clearTimeout(timer); off(); resolve(ok && seq===editSeq && !saves.size); };
+      const timer=setTimeout(()=>finish(false),2500);
+      const off=bridge.on("webview.message",({payload:m})=>{
+        if(m.type==="sync_draft.done" && m.id===id && m.scope===scope) finish(m.ok);
+      });
+      bridge.postMessage({type:"sync_draft.ack",scope,id,entries,deactivating:true})
+        .catch(()=>finish(false));
+    });
+  });
   bridge.on("webview.message",({payload:m})=>{
     switch(m.type) {
       case "sync_draft": {
         if(m.scope===state.scope) { clearTimeout(draftTimer); draftTimer=null; }
-        const prefix=fileKey(m.scope,""), entries=[];
-        for(const [key,{editSeq,revision,content}] of edits) {
-          if(key.startsWith(prefix)) entries.push({path:key.slice(prefix.length),editSeq,revision,content});
-        }
-        send("sync_draft.ack",{scope:m.scope,id:m.id,entries});
+        send("sync_draft.ack",{scope:m.scope,id:m.id,entries:draftEntries(m.scope)});
         break;
       }
       case "scope.evict":
@@ -747,5 +783,9 @@ if(bridge) {
       }
     }
   });
-  bridge.ready().then(init=>{theme(init.app.theme);send("ready");}).catch(e=>notice(e.message));
+  bridge.ready().then(init=>{
+    theme(init.app.theme);
+    bridge.invoke?.("app.get_appearance",{}).then(applyAppearance).catch(()=>{});
+    send("ready");
+  }).catch(e=>notice(e.message));
 } else notice("请在 Tether 中打开文件预览");

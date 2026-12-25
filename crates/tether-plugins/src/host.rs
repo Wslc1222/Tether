@@ -9,8 +9,8 @@ use crate::{
     rpc::{RpcClient, RpcError, RpcFrame},
     settings::{visible_settings, PluginSettingsError, PluginSettingsStore, Settings},
     ui::{BadgeState, PluginSlot, RichBlockOutput, StatusItem, UiNode},
-    ActivationMode, PluginAppState, PluginDiscoveryIssue, PluginManifest, PluginMotionMode,
-    PluginSessionSummary, PROTOCOL_VERSION,
+    ActivationMode, PluginAppState, PluginAppearance, PluginDiscoveryIssue, PluginManifest,
+    PluginMotionMode, PluginSessionSummary, PROTOCOL_VERSION,
 };
 use process::{
     dispatch_shared, parse, webview_message_payload, PluginChild, RpcDispatcher, SubscribeParams,
@@ -137,6 +137,7 @@ pub struct HostInner {
     app: Mutex<PluginAppState>,
     focus: Mutex<crate::FocusContext>,
     motion_mode: Mutex<PluginMotionMode>,
+    appearance: Mutex<Option<PluginAppearance>>,
     events: broadcast::Sender<PluginHostEvent>,
     webviews: Arc<WebViewEvents>,
 }
@@ -282,6 +283,7 @@ impl PluginHost {
                 ..Default::default()
             }),
             motion_mode: Mutex::default(),
+            appearance: Mutex::default(),
             events,
             webviews,
         }))
@@ -706,6 +708,17 @@ impl PluginHost {
         }
     }
 
+    pub fn push_appearance(&self, appearance: PluginAppearance) {
+        self.push_motion_mode(appearance.motion_mode);
+        let mut previous = self.appearance.lock().unwrap();
+        if previous.as_ref() != Some(&appearance) {
+            self.broadcast_topic(&["appearance"], "app.appearance_changed", || {
+                json!(appearance)
+            });
+            *previous = Some(appearance);
+        }
+    }
+
     pub fn push_motion_mode(&self, mode: PluginMotionMode) {
         let mut previous = self.motion_mode.lock().unwrap();
         if *previous != mode {
@@ -929,6 +942,27 @@ impl PluginHost {
                 });
             }
         }
+    }
+
+    /// 桌面形态按入口通知，独立于跨视口聚合的槽位可见性。
+    pub fn surface_changed(
+        &self,
+        plugin_id: &str,
+        entry_id: &str,
+        mode: crate::SurfaceMode,
+        visible: bool,
+    ) {
+        let Ok(plugin) = self.plugin(plugin_id) else {
+            return;
+        };
+        let params = json!({"entry_id": entry_id, "mode":mode, "visible":visible});
+        self.webviews
+            .notify_desktop(Some(plugin_id), &[], "ui.surface_changed", || {
+                params.clone()
+            });
+        if let Some(rpc) = &plugin.view.data.lock().unwrap().rpc {
+            rpc.try_notify("ui.surface_changed", params);
+        };
     }
 
     pub fn set_slot_visible(
@@ -1548,7 +1582,7 @@ fn subscribes_any(subscriptions: &BTreeSet<String>, topics: &[&str]) -> bool {
     topics.is_empty()
         || topics.iter().any(|topic| {
             subscriptions.contains(*topic)
-                || (!matches!(*topic, "motion" | "plugins" | "focus")
+                || (!matches!(*topic, "motion" | "appearance" | "plugins" | "focus")
                     && subscriptions.contains("*"))
         })
 }

@@ -593,7 +593,9 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertIn('popover_header = false', config)
         self.assertIn('name = "代码变更"', config)
         self.assertIn('"focus"', config)
+        self.assertIn('scope = "context"', header)
         self.assertIn('requires = ["workspace"]', header)
+        self.assertIn('surfaces = ["card", "panel", "tab"]', header)
         self.assertIn('mode = "popover"', header)
         self.assertIn('icon = "file-diff"', header)
         self.assertIn('label = "代码变更"', header)
@@ -603,20 +605,26 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.frames[0]["params"]["slot"], POPOVER)
         self.assertIsNone(self.plugin.slot)
         self.assertFalse(self.nodes("diff_editor"))
+        self.assertFalse(self.nodes("scroll"))
         self.assertIn("2 个文件", [n["label"] for n in self.nodes("badge")])
         values = [(n["value"], n.get("tone")) for n in self.nodes("text")]
         self.assertIn(("+2", "success"), values)
         self.assertIn(("−1", "danger"), values)
-        self.assertTrue(self.nodes("scroll")[0]["max_height"] > 0)
         first = self.frames[0]["params"]["root"]["children"][0]
         self.assertEqual(next(n["value"] for n in walk(first) if n["kind"] == "text"), "代码变更")
         self.assertIn("测试", [n["value"] for n in self.nodes("text")])
         buttons = [n for n in walk(first) if n["kind"] == "button"]
-        self.assertEqual(buttons, self.nodes("button"))
         self.assertEqual([n["icon"] for n in buttons], ["refresh-cw", "panel-right", "maximize-2", "close"])
         self.assertTrue(all(n["icon_only"] for n in buttons))
         self.assertTrue(buttons[1]["right_panel_trigger"])
         self.assertEqual(buttons[2]["tooltip"], "在新标签页打开")
+        footer = next(n for n in self.nodes("row") if n.get("key") == "overview-footer")
+        footer_buttons = [n for n in walk(footer) if n["kind"] == "button"]
+        self.assertEqual([n["action_id"] for n in footer_buttons], ["overview.panel", "overview.tab"])
+        self.assertTrue(footer_buttons[0]["right_panel_trigger"])
+        self.assertEqual(footer_buttons[1]["label"], "在新标签页打开")
+        self.assertTrue(all("node_style" in b for b in footer_buttons))
+        self.assertEqual(buttons + footer_buttons, self.nodes("button"))
         self.event("ui.action", action_id=buttons[-1]["action_id"])
         self.assertEqual(self.frames[-1], {"event": "ui.set_popover", "params": {"open": False}})
         self.assertFalse(self.plugin.popover_visible)
@@ -917,6 +925,11 @@ class WorkspaceDiffTests(unittest.TestCase):
             target.write_text("content")
         self.event("ui.action", action_id="overview.refresh")
         labels = {n["value"] for n in self.nodes("text")}
+        self.assertIn("1 / 2 页 · 6 项", labels)
+        self.assertFalse(self.nodes("scroll"))
+        self.event("ui.action", action_id="overview.page", payload={"delta": 1})
+        labels |= {n["value"] for n in self.nodes("text")}
+        self.assertIn("2 / 2 页 · 6 项", labels)
         self.assertTrue({"src/index.ts", "test/index.ts", "a/lib/view.py", "b/lib/view.py", "new"} <= labels)
 
     def test_root_repository_and_its_subdirectory_skip_recursion(self):
@@ -1183,3 +1196,165 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertIn("当前文件不在筛选结果中，已保留未保存草稿", [n["value"] for n in self.nodes("text")])
         self.event("ui.action", action_id="diff.filter", payload={"value": ""})
         self.assertFalse(any("不在筛选结果" in n["value"] for n in self.nodes("text")))
+
+    def test_sticky_header_action_does_not_reopen_hidden_card(self):
+        self.start_plugin(slot=None)
+        for mode, slot in (("panel", PANEL), ("tab", TAB)):
+            self.event("ui.slot_state", slot=slot, visible=True)
+            self.event("ui.surface_changed", entry_id="toggle_diff", mode=mode, visible=True)
+            self.frames.clear()
+            self.event("ui.action", source="header_action", slot=slot, action_id="toggle_diff")
+            self.assertFalse(self.plugin.popover_visible)
+            self.assertEqual(self.plugin.slot, slot)
+            self.assertEqual(self.frames, [])
+            self.event("ui.slot_state", slot=slot, visible=False)
+
+    def test_surface_changed_switches_progressive_modes_without_callbacks(self):
+        self.start_plugin(slot=None)
+        self.frames.clear()
+        self.event("ui.surface_changed", entry_id="other_entry", mode="card", visible=True)
+        self.assertEqual(self.frames, [])
+        self.event("ui.surface_changed", entry_id="toggle_diff", mode="invalid", visible=True)
+        self.assertEqual(self.frames, [])
+
+        for mode, expected_slot in (("card", POPOVER), ("panel", PANEL), ("tab", TAB)):
+            start = len(self.frames)
+            self.event("ui.surface_changed", entry_id="toggle_diff", mode=mode, visible=True)
+            batch = self.frames[start:]
+            self.assertEqual(self.plugin.surface_mode, mode)
+            self.assertFalse(any(f.get("event", "").startswith("ui.set_") for f in batch))
+            rendered_slots = [f["params"]["slot"] for f in batch if f.get("event") == "ui.render"]
+            self.assertIn(expected_slot, rendered_slots)
+            if mode == "tab":
+                self.assertTrue(self.plugin.tab_open)
+                self.assertEqual(self.plugin.tab_workspace["id"], "one")
+
+        # 过期形态的 visible=False 不应误清除当前活跃形态，且不得回调宿主打开/关闭。
+        self.frames.clear()
+        self.event("ui.surface_changed", entry_id="toggle_diff", mode="card", visible=False)
+        self.assertEqual(self.plugin.surface_mode, "tab")
+        self.assertEqual(self.frames, [])
+        self.event("ui.surface_changed", entry_id="toggle_diff", mode="tab", visible=False)
+        self.assertIsNone(self.plugin.surface_mode)
+        self.assertEqual(self.frames, [])
+
+    def test_card_categories_and_horizontal_pagination(self):
+        (self.root / "deleted.txt").write_text("bye\n")
+        self.start_plugin(POPOVER)
+        (self.root / "deleted.txt").unlink()
+        for i in range(4):
+            (self.root / f"extra_{i}.py").write_text(f"print({i})\n")
+        self.event("ui.action", action_id="overview.refresh")
+        self.assertFalse(self.nodes("scroll"))
+        seg, = self.nodes("segmented")
+        self.assertEqual(seg["action_id"], "overview.category")
+        self.assertEqual(seg["selected"], "all")
+        self.assertEqual([opt["value"] for opt in seg["options"]], ["all", "modified", "added", "other"])
+        self.assertIn("已删除 1", [opt["label"] for opt in seg["options"]])
+
+        # 全部 7 项（1 M + 5 ? + 1 D）分 2 页，每页最多 4 个文件微卡。
+        rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        self.assertEqual(len(rows), 4)
+        self.assertIn("1 / 2 页 · 7 项", [n["value"] for n in self.nodes("text")])
+
+        self.event("ui.action", action_id="overview.page", payload={"delta": 1})
+        rows_p2 = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        self.assertEqual(len(rows_p2), 3)
+        self.assertIn("2 / 2 页 · 7 项", [n["value"] for n in self.nodes("text")])
+
+        # 越界翻页被钳制在有效范围。
+        self.event("ui.action", action_id="overview.page", payload={"delta": 99})
+        self.assertEqual(self.plugin.overview_page, 1)
+
+        # 分类切换自动归零页码并过滤文件。
+        self.event("ui.action", action_id="overview.category", payload={"value": "added"})
+        self.assertEqual(self.plugin.overview_page, 0)
+        added_rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        self.assertEqual(len(added_rows), 4)
+        self.assertIn("1 / 2 页 · 5 项", [n["value"] for n in self.nodes("text")])
+
+        self.event("ui.action", action_id="overview.category", payload={"value": "modified"})
+        mod_rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        self.assertEqual([r["payload"]["path"] for r in mod_rows], ["a"])
+        self.assertFalse(any(n.get("key") == "overview-pagination" for n in self.nodes("row")))
+
+        # 恢复删除分类下唯一文件后刷新，自动回退到全部。
+        self.event("ui.action", action_id="overview.category", payload={"value": "other"})
+        self.assertEqual([r["payload"]["path"] for r in self.nodes("box")
+                          if r.get("action_id") == "overview.select"], ["deleted.txt"])
+        self.git("checkout", "--", "deleted.txt")
+        self.event("ui.action", action_id="overview.refresh")
+        self.assertEqual(self.plugin.overview_category, "all")
+
+    def test_node_style_schema_semantic_tokens_and_text_styles(self):
+        schema_path = Path(__file__).resolve().parents[3] / "schemas/plugin-protocol-v3.schema.json"
+        schema = json.loads(schema_path.read_text())
+        node_style_props = set(schema["$defs"]["NodeStyle"]["properties"].keys())
+        interaction_props = set(schema["$defs"]["InteractionStyle"]["properties"].keys())
+        color_tokens = set(schema["$defs"]["ColorRef"]["oneOf"][0]["enum"])
+        allowed_styled_kinds = {
+            "box", "card", "section", "row", "column", "grid",
+            "text", "badge", "button", "stat", "progress", "chart", "vector",
+        }
+
+        def check_color(value):
+            self.assertIn(value, color_tokens, f"必须使用语义 ColorToken 而非 {value!r}")
+
+        def check_node_style(style: dict):
+            self.assertLessEqual(set(style.keys()), node_style_props)
+            for key in ("bg", "border_color", "text_color"):
+                if key in style and style[key] is not None:
+                    check_color(style[key])
+            if style.get("gradient"):
+                self.assertEqual(set(style["gradient"].keys()), {"from", "to", "angle_deg"})
+                check_color(style["gradient"]["from"])
+                check_color(style["gradient"]["to"])
+            for state in ("hover", "active"):
+                if style.get(state):
+                    self.assertLessEqual(set(style[state].keys()), interaction_props)
+                    for key in ("bg", "border_color", "text_color"):
+                        if key in style[state] and style[state][key] is not None:
+                            check_color(style[state][key])
+
+        def assert_tree(root: dict):
+            styled_count = 0
+            for node in walk(root):
+                if node["kind"] == "text" and "style" in node:
+                    self.assertIsInstance(node["style"], str)
+                if "node_style" in node:
+                    styled_count += 1
+                    self.assertIn(node["kind"], allowed_styled_kinds)
+                    check_node_style(node["node_style"])
+            self.assertGreater(styled_count, 0)
+
+        self.start_plugin(POPOVER)
+        popover_root = next(f["params"]["root"] for f in reversed(self.frames)
+                            if f.get("event") == "ui.render" and f["params"]["slot"] == POPOVER)
+        assert_tree(popover_root)
+        self.assertIn("node_style", popover_root["children"][0])
+        card_rows = [n for n in walk(popover_root) if n.get("action_id") == "overview.select"]
+        self.assertTrue(all("node_style" in r and "hover" in r["node_style"] for r in card_rows))
+        self.assertTrue(all(r["node_style"]["hover"].get("translate_y") == -1 for r in card_rows))
+
+        self.event("ui.action", action_id="overview.panel")
+        self.event("ui.action", action_id="diff.picker")
+        panel_root = next(f["params"]["root"] for f in reversed(self.frames)
+                          if f.get("event") == "ui.render" and f["params"]["slot"] == PANEL)
+        assert_tree(panel_root)
+        self.assertIn("node_style", panel_root["children"][0])
+
+        self.event("ui.action", action_id="diff.expand")
+        tab_root = next(f["params"]["root"] for f in reversed(self.frames)
+                        if f.get("event") == "ui.render" and f["params"]["slot"] == TAB)
+        assert_tree(tab_root)
+        sidebar = next(n for n in walk(tab_root) if n.get("kind") == "box" and n.get("width") == 240)
+        self.assertIn("node_style", sidebar)
+        tab_rows = [n for n in walk(tab_root) if n.get("action_id") == "diff.select"]
+        self.assertTrue(all("node_style" in r and "hover" in r["node_style"] for r in tab_rows))
+
+        # 校验冲突横幅仍符合 Schema 与语义 Token。
+        (self.root / "a").write_text("external")
+        self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="draft"))
+        conflict_root = next(f["params"]["root"] for f in reversed(self.frames)
+                             if f.get("event") == "ui.render" and f["params"]["slot"] == TAB)
+        assert_tree(conflict_root)

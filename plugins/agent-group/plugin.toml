@@ -6,7 +6,7 @@ entry = "python3 main.py"
 icon = "messages-square"
 activation = "startup"
 subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces"]
-slots = ["left_sidebar", "main_view", "main_header", "right_panel", "modal", "popover"]
+slots = ["left_sidebar", "main_view", "main_header", "header_tools", "right_panel", "modal", "popover"]
 popover_size = "md"
 
 [entries]
@@ -27,6 +27,16 @@ id = "view_options"
 icon = "layers"
 label = "群聊视图"
 mode = "popover"
+scope = "view_local"
+surfaces = ["card", "panel"]
+
+[[entries.header_actions]]
+id = "members"
+icon = "bot"
+label = "群聊成员"
+mode = "popover"
+scope = "view_local"
+surfaces = ["card", "panel"]
 
 [mcp]
 targets = ["bots", "runners"]

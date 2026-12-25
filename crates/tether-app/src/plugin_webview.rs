@@ -39,7 +39,7 @@ use tether_plugins::{PluginWebViewEvent, RpcError};
 #[cfg(not(test))]
 use crate::webview::WebView;
 use crate::{
-    ui::palette::{Palette, CRISP_WEB_CSS},
+    ui::palette::{AppearanceKey, Palette},
     webview::{detach_webview, install_webview_key_equivalent_guard, layout_webview},
 };
 
@@ -98,6 +98,13 @@ struct BridgeMessage {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum MessageKind {
     Hello,
+    Guard {
+        enabled: bool,
+    },
+    Flushed {
+        token: u64,
+        ok: bool,
+    },
     Init {
         id: u64,
     },
@@ -131,6 +138,9 @@ pub(crate) struct PluginWebViewHost {
     generation: u64,
     document: Option<String>,
     document_loaded: bool,
+    guarded: bool,
+    flush_token: u64,
+    flush: Option<tokio::sync::oneshot::Sender<bool>>,
     loading_events: VecDeque<PluginWebViewEvent>,
     native: Option<Native>,
     store: Option<Retained<WKWebsiteDataStore>>,
@@ -161,6 +171,9 @@ impl PluginWebViewHost {
             generation: 0,
             document: None,
             document_loaded: false,
+            guarded: false,
+            flush_token: 0,
+            flush: None,
             loading_events: VecDeque::new(),
             native: None,
             store: None,
@@ -177,9 +190,48 @@ impl PluginWebViewHost {
         }
     }
 
+    pub(crate) fn set_deactivation_guard(&mut self, enabled: bool) {
+        self.guarded = enabled;
+        if let Some(redraw) = &self.redraw {
+            redraw();
+        }
+    }
+
+    pub(crate) fn needs_flush(&self, target: Option<&PluginPage>) -> bool {
+        self.guarded && self.page.as_ref() != target
+    }
+
+    pub(crate) fn begin_flush(&mut self) -> Option<(u64, tokio::sync::oneshot::Receiver<bool>)> {
+        if !self.guarded || self.flush.is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.flush_token += 1;
+        self.flush = Some(tx);
+        self.deliver(json!({"flush":self.flush_token}));
+        Some((self.flush_token, rx))
+    }
+
+    pub(crate) fn finish_flush(&mut self, token: u64, confirmed: bool) -> bool {
+        if self.flush_token != token {
+            return false;
+        }
+        self.flush = None;
+        if confirmed {
+            self.guarded = false;
+        }
+        confirmed
+    }
+
+    fn reset_guard(&mut self) {
+        self.flush = None;
+        self.flush_token += 1;
+        self.guarded = false;
+    }
+
     pub(crate) fn activate(host: &Rc<RefCell<Self>>, page: Option<PluginPage>) -> Option<u64> {
         let mut state = host.borrow_mut();
-        if state.page == page {
+        if state.page == page || state.needs_flush(page.as_ref()) || state.flush.is_some() {
             return None;
         }
         if let Some(timer) = state.idle.take() {
@@ -193,6 +245,7 @@ impl PluginWebViewHost {
         if let Some(previous) = state.page.take() {
             state.revoke_files(&previous.id, None);
         }
+        state.reset_guard();
         state.generation += 1;
         state.document = None;
         state.document_loaded = false;
@@ -291,10 +344,7 @@ impl PluginWebViewHost {
             };
             native.load(&url, generation, palette);
         } else if state.document.is_some()
-            && native
-                .appearance
-                .replace(Some((palette.is_dark, palette.reduce_motion)))
-                != Some((palette.is_dark, palette.reduce_motion))
+            && native.appearance.replace(Some(palette.key())) != Some(palette.key())
         {
             state.deliver(json!({ "theme": theme(palette) }));
         }
@@ -363,7 +413,7 @@ struct Native {
     controller: Retained<WKUserContentController>,
     _delegate: Retained<Delegate>,
     generation: Cell<Option<u64>>,
-    appearance: Cell<Option<(bool, bool)>>,
+    appearance: Cell<Option<AppearanceKey>>,
 }
 
 impl Native {
@@ -440,8 +490,7 @@ impl Native {
 
     fn load(&self, url: &NSURL, generation: u64, palette: Palette) {
         self.generation.set(Some(generation));
-        self.appearance
-            .set(Some((palette.is_dark, palette.reduce_motion)));
+        self.appearance.set(Some(palette.key()));
         let source = NSString::from_str(&format!(
             "(() => {{ const generation = '{generation}'; const initialTheme = {}; {}\n }})();",
             script_json(&theme(palette)),
@@ -719,6 +768,7 @@ define_class!(
                 let mut host = host.borrow_mut();
                 if let Some(native) = host.native.as_ref().filter(|native| &*native.view == view) {
                     native.hide();
+                    host.reset_guard();
                     host.document = None;
                     host.document_loaded = false;
                 }
@@ -751,6 +801,7 @@ define_class!(
                     .as_ref()
                     .is_some_and(|native| &*native.view == view)
                 {
+                    state.reset_guard();
                     state.document = None;
                     state.document_loaded = false;
                     state.loading_events.clear();
@@ -862,10 +913,26 @@ define_class!(
                 MessageKind::Hello => {
                     layout_webview(&native.view, &native.gpui, state.bounds, !state.occluded);
                     native.appearance.set(None);
+                    state.reset_guard();
                     state.document = Some(message.page);
                     state.flush_loading_events();
                     if let Some(redraw) = &state.redraw {
                         redraw();
+                    }
+                    return;
+                }
+                MessageKind::Guard { enabled } => {
+                    if state.document.as_ref() == Some(&message.page) {
+                        state.set_deactivation_guard(enabled);
+                    }
+                    return;
+                }
+                MessageKind::Flushed { token, ok } => {
+                    if state.document.as_ref() == Some(&message.page) && token == state.flush_token
+                    {
+                        if let Some(ack) = state.flush.take() {
+                            let _ = ack.send(ok);
+                        }
                     }
                     return;
                 }
@@ -1045,22 +1112,8 @@ fn script_json(value: &Value) -> String {
 }
 
 fn theme(palette: Palette) -> Value {
-    let (mode, css) = palette.widget_theme();
-    let tokens = css
-        .split_once('}')
-        .map_or(css.as_str(), |(tokens, _)| tokens);
-    let css = format!(
-        "{}}}{CRISP_WEB_CSS}",
-        tokens
-            .replace("--", "--tether-")
-            .replace("--tether-tether-", "--tether-")
-    );
-    json!({
-        "theme": mode,
-        "css": css,
-        "motion_mode": tether_plugins::PluginMotionMode::from_reduced(palette.reduce_motion),
-        "reduce_motion": palette.reduce_motion,
-    })
+    let appearance = palette.appearance();
+    json!({"appearance": appearance, "css": palette.web_css(&appearance, false)})
 }
 
 #[cfg(test)]
@@ -1163,6 +1216,11 @@ entry = "index.html"
         impl HostBridge for Bridge {
             fn call_app(&self, id: &str, method: &str, params: Value) -> BridgeFuture {
                 assert_eq!(id, "file-preview");
+                // WebKit 主线程同步等待页面的 invoke，外层泵无法同时为它消费 calls。
+                if method == "app.get_appearance" {
+                    assert_eq!(params, json!({}));
+                    return Box::pin(async { Ok(json!(Palette::new(false).appearance())) });
+                }
                 let (send, recv) = oneshot::channel();
                 self.0.send((method.into(), params, send)).unwrap();
                 Box::pin(async move { recv.await.unwrap() })
@@ -1285,6 +1343,14 @@ entry = "index.html"
                     == "true")
                     .then_some(())
             });
+        };
+        let flush = |pump: &mut dyn FnMut(&str)| {
+            let (token, mut ack) = host.borrow_mut().begin_flush().unwrap();
+            let confirmed = wait_on_main_run_loop("预览草稿同步", || {
+                pump("true");
+                ack.try_recv().ok()
+            });
+            assert!(host.borrow_mut().finish_flush(token, confirmed));
         };
         wait("document.querySelector('article img')?.naturalWidth===12");
         // 持久右栏编辑时，声明式 Inspector 临时接管右栏，不再有底层 canvas 的 paint。
@@ -1415,6 +1481,7 @@ entry = "index.html"
                 let original =
                     evaluate_editor_script(&view, "document.querySelector('.stage img').src");
                 let before = granted_png.borrow().len();
+                flush(&mut wait);
                 plugins_host
                     .set_slot_visible(id, CommandTab, false)
                     .unwrap();
@@ -1472,6 +1539,23 @@ entry = "index.html"
         }
         assert!(executor.block_on(plugins_host.open_file(&markdown, Some("L2C1"))));
         wait("document.querySelector('.row.target b')?.textContent==='2'");
+        evaluate_editor_script(
+            &view,
+            r#"
+            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='源码编辑').click();
+            window.field=document.querySelector('textarea');
+            window.field.value='离开前的最后一次输入';
+            window.field.dispatchEvent(new Event('input'));
+            window.tether.on("webview.message",({payload})=>{
+                if(payload.type==="sync_draft.done") window.confirmed=payload.ok;
+            });
+            'ok'"#,
+        );
+        flush(&mut wait);
+        assert_eq!(
+            evaluate_editor_script(&view, "String(window.confirmed)"),
+            "true"
+        );
         executor.block_on(plugins_host.stop_all());
         PluginWebViewHost::activate(&host, None);
         window.close();
@@ -2021,6 +2105,21 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
             "window.motionChanges = []; window.addEventListener('motionchange', event => motionChanges.push(event.detail)); 'ready';");
         crate::webview::tests::install_motion_style_fixture(&view);
         crate::webview::tests::assert_web_motion_style(&view, false);
+        evaluate_editor_script(&view, "window.accents=[]; window.addEventListener('appearancechange', e=>accents.push(e.detail.accent_hex)); 'ready'");
+        let custom = Palette::with_accent(false, 0xFF0055);
+        for _ in 0..2 {
+            PluginWebViewHost::paint(
+                &host,
+                gpui.clone(),
+                Bounds::new(point(px(10.), px(20.)), size(px(400.), px(280.))),
+                custom,
+                false,
+                dispatch.clone(),
+                Rc::new(|| {}),
+            );
+        }
+        assert_eq!(evaluate_editor_script(&view, "JSON.stringify([accents,themeChanges,getComputedStyle(document.documentElement).getPropertyValue('--tether-accent')])"),
+            json!([["#FF0055"],["light"],custom.appearance().tokens["--tether-accent"]]).to_string());
         let mut crisp = Palette::new(false);
         crisp.reduce_motion = true;
         PluginWebViewHost::paint(
@@ -2045,6 +2144,61 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
             serde_json::from_str::<Value>(&motion).unwrap(),
             json!(["crisp", "0ms", [{"motion_mode":"crisp","reduce_motion":true}]]),
         );
+        // 同页换槽无需同步。离开前等待异步钩子，拒绝、抛错和超时都保留旧页和授权。
+        let generation = host.borrow().generation;
+        let grant = host
+            .borrow_mut()
+            .grant_file(
+                "second",
+                &root
+                    .path()
+                    .join("second/index.html")
+                    .canonicalize()
+                    .unwrap(),
+            )
+            .unwrap();
+        let url = grant["url"].as_str().unwrap();
+        evaluate_editor_script(
+            &view,
+            r#"window.answer = false;
+            window.unsubscribe = tether.onBeforeDeactivate(async () => {
+                await Promise.resolve();
+                if (answer === 'reject') throw Error('未保存');
+                if (answer === 'timeout') return new Promise(() => {});
+                return answer;
+            }); 'ready'"#,
+        );
+        wait_on_main_run_loop("预停用钩子注册", || {
+            host.borrow().guarded.then_some(())
+        });
+        {
+            let state = host.borrow();
+            assert!(!state.needs_flush(state.page.as_ref()));
+        }
+        for (answer, expected) in [
+            ("false", false),
+            ("'reject'", false),
+            ("'timeout'", false),
+            ("true", true),
+        ] {
+            evaluate_editor_script(&view, &format!("window.answer={answer}; 'ok'"));
+            let (token, mut ack) = host.borrow_mut().begin_flush().unwrap();
+            assert!(host.borrow_mut().begin_flush().is_none());
+            assert!(PluginWebViewHost::activate(&host, None).is_none());
+            let ok = if answer == "'timeout'" {
+                false
+            } else {
+                wait_on_main_run_loop("草稿确认", || ack.try_recv().ok())
+            };
+            assert_eq!(host.borrow_mut().finish_flush(token, ok), expected);
+            assert!(host.borrow().is_current("second", generation));
+            assert!(host.borrow().has_grant("second", url));
+            if !expected {
+                assert!(PluginWebViewHost::activate(&host, None).is_none());
+            }
+        }
+        assert!(PluginWebViewHost::activate(&host, None).is_some());
+        assert!(!host.borrow().has_grant("second", url));
         window.close();
     }
 

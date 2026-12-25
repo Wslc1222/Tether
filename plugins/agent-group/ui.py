@@ -8,6 +8,15 @@ from zlib import crc32
 
 
 COMPOSER_KEY = "composer_input"
+CARD_STYLE = {
+    "bg": "$surface.elevated", "border_color": "$border.highlight", "border_width": 1,
+    "radius": 12, "inner_highlight": True, "elevation": "card",
+}
+INTERACTIVE_STYLE = {
+    "hover": {"bg": "$tint.soft", "elevation": "raised", "translate_y": -1},
+    "active": {"bg": "$tint.selected", "translate_y": 0},
+    "transition": {"duration": "fast", "easing": "ease"},
+}
 IDENTITY_TONES = ("info", "accent", "success", "bot")
 PERMISSION_PRESENTATION = {
     "read_only": ("只读", "muted"),
@@ -89,10 +98,7 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
     now = datetime.now()
     for workspace_id, workspace_groups in grouped.items():
         workspace = workspaces.get(workspace_id)
-        rows = [_row([
-            {"kind": "icon", "name": "folder-open", "size": 13, "tone": "muted"},
-            _text(workspace["name"] if workspace else "工作区已移除", "caption", "muted", truncate=True),
-        ], gap="xs", wrap=False)]
+        rows = [_text(workspace["name"] if workspace else "工作区已移除", "caption", "muted", truncate=True)]
         for group in workspace_groups:
             group_id = group["id"]
             selected = group_id == selected_group_id
@@ -125,7 +131,9 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
                 status.append({"kind": "badge", "label": str(group["unread_count"]), "tone": "danger"})
 
             rows.append({
-                "kind": "box", "key": f"group-{group_id}", "padding": "sm", "gap": "sm",
+                "kind": "box", "key": f"group-{group_id}", "padding": "xs", "gap": "xs",
+                "node_style": {**INTERACTIVE_STYLE, "radius": 10, "padding": [6, 7],
+                               **({**CARD_STYLE, "bg": "$tint.selected"} if selected else {})},
                 "direction": "row", "align": "center", "radius": "md", "border": False,
                 **({"surface": "accent", "tone": "accent"} if selected else {}),
                 "action_id": "select_group", "payload": {"group_id": group_id},
@@ -144,8 +152,6 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
                     ]},
                 ],
             })
-        if sections:
-            sections.append({"kind": "divider"})
         sections.append({
             "kind": "column", "key": f"workspace-{workspace_id}", "gap": "xs", "children": rows,
         })
@@ -527,10 +533,11 @@ def build_history_topic(
     return {"kind": "column", "key": "history-topic-view", "gap": "sm", "children": cards}
 
 
-def build_filter_popover(group, members, member_states, queued_keys, latest, view_mode, member_filter):
+def build_view_options(group, members, member_states, queued_keys, latest, view_mode, member_filter, *, compact):
     heading = [_text("视图筛选", "label")]
     controls = [_row(heading, justify="between", wrap=False)]
-    root = {"kind": "box", "min_height": 168, "gap": "sm", "children": controls}
+    root = {"kind": "box", "key": "group-view-options", "gap": "sm", "children": controls,
+            **({"min_height": 168} if compact else {"grow": True, "node_style": {**CARD_STYLE, "padding": 12}})}
     if not group:
         controls.append(_text("先在左侧选择一个群聊", "caption", "muted", align="center"))
         return root
@@ -580,6 +587,7 @@ def build_filter_popover(group, members, member_states, queued_keys, latest, vie
                 "direction": "row", "align": "center", "gap": "xs", "grow": True, "radius": "md",
                 "padding": "xs", "border": False, "children": identity,
                 "tooltip": f"{'取消筛选' if selected else '查看'} {name} 的相关消息 · {hint}",
+                "node_style": {**INTERACTIVE_STYLE, "radius": 8},
                 **({"surface": "accent", "tone": "accent"} if selected else {}),
             }]
             session_id = state.get("session_id") or latest.get(key, {}).get("session_id")
@@ -592,10 +600,52 @@ def build_filter_popover(group, members, member_states, queued_keys, latest, vie
                 actions.append(_button(
                     f"停止 {name}", "stop_member", payload=target, icon="square", tone="danger", size="xs",
                 ))
-            rows.append(_row(actions, key=f"member-status-{key}", gap="none", wrap=False))
+            row = _row(actions, key=f"member-status-{key}", gap="none", wrap=False)
+            rows.append((0 if selected else 1 if status != "idle" else 2, row))
     if rows:
         controls.append(_text("成员与活跃槽位", "caption", "muted"))
-        controls.append({"kind": "scroll", "key": "filter-members", "max_height": 300, "children": rows})
+        if compact and len(rows) > 4:
+            rows.sort(key=lambda item: item[0])
+            rows = rows[:4]
+        controls.extend(row for _, row in rows)
+    if compact:
+        controls.append(_button("展开全部筛选", "expand_surface", payload={**group_payload, "entry_id": "view_options"},
+                                icon="panel-right", icon_only=False, tone="ghost", size="sm", full_width=True))
+    return root
+
+
+def build_members_card(group, members, executions, member_states):
+    children = []
+    root = {"kind": "column", "key": "members-card", "gap": "sm", "children": children}
+    if not group:
+        children.append(_text("先在左侧选择一个群聊", "caption", "muted"))
+        return root
+    payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
+    active = {}
+    for execution in executions:
+        key = execution_key(execution["id"], execution.get("instance_slot"))
+        state = member_states.get(key, {})
+        if state.get("status") in ("running", "waiting") or state.get("status_hint") == "排队中":
+            active[execution["id"]] = state
+    children.append(_row([_text(f"{len(members)} 位成员", "label"),
+                          _text(f"{len(active)} 位活跃", "caption", "muted")], justify="between"))
+    for member in sorted(members, key=lambda m: m["id"] not in active)[:4]:
+        state = active.get(member["id"], member_states.get(member["id"], {}))
+        name = member["display_name"]
+        children.append({
+            "kind": "box", "key": f"member-preview-{member['id']}", "direction": "row",
+            "node_style": {**CARD_STYLE, **INTERACTIVE_STYLE, "padding": [6, 8]},
+            "gap": "xs", "align": "center", "action_id": "filter_member",
+            "tooltip": f"筛选 {name} 的消息", "payload": {**payload, "member_id": member["id"]},
+            "children": [
+                {"kind": "avatar", "name": name, "size": "xs", "tone": _identity(member)[0]},
+                {"kind": "box", "grow": True, "children": [_text(name, "label", truncate=True)]},
+                _text(state.get("status_hint") or "空闲", "caption",
+                      "accent" if member["id"] in active else "muted", truncate=True),
+            ],
+        })
+    children.append(_button("管理全部成员", "expand_surface", payload={**payload, "entry_id": "members"},
+                            icon="panel-right", icon_only=False, tone="secondary", full_width=True, size="sm"))
     return root
 
 
@@ -623,36 +673,14 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode):
     return _row(send_buttons, key="composer-actions", gap="xs", wrap=False)
 
 
-def build_main_header(
-    group, members=(), *, topics=(), topic_states=None, empty_topic_ids=(), popover_visible=False,
-    view_mode="all", member_filter=None,
-):
+def build_main_header(group, *, topics=(), topic_states=None, empty_topic_ids=()):
     root = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
         "justify": "between", "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
     }
-    current_filter = "主线" if view_mode == "main" else None
-    if member_filter is not None:
-        member_id, slot = member_filter
-        member = next(member for member in members if member["id"] == member_id)
-        current_filter = execution_name(member, slot)
-    view_button = _button(
-        "群聊视图", "toggle_view_options", icon="layers", size="md", popover_trigger=True,
-        tone="secondary" if popover_visible or current_filter else "ghost",
-        tooltip=f"群聊视图（当前筛选：{current_filter}）" if current_filter else "群聊视图",
-    )
     if group is None:
-        return {**root, "children": [_text("智能体群聊", "title"), view_button]}
-
+        return {**root, "children": [_text("智能体群聊", "title")]}
     group_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
-    overview = []
-    if members:
-        overview.append(_row([
-            {"kind": "avatar", "name": member["display_name"], "size": "xs", "tone": _identity(member)[0],
-             **({"overlap": True} if index else {})}
-            for index, member in enumerate(members[:3])
-        ], gap="none", wrap=False))
-    overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
     topic_states = topic_states or {}
     items = []
     for topic in topics:
@@ -681,23 +709,51 @@ def build_main_header(
         "kind": "tab_strip", "key": "topic-tabs", "grow": True, "items": items,
         "active_id": group["topic_id"], "select_action_id": "select_topic",
         "close_action_id": "archive_topic", "rename_action_id": "rename_topic",
-        "add_action_id": "new_topic", "add_tooltip": "新建并行话题", "add_payload": group_payload,
+        "reorder_action_id": "reorder_topics", "add_action_id": "new_topic", "add_tooltip": "新建并行话题", "add_payload": group_payload,
     }
-    if topic_states.get(group["topic_id"]):
+    return {**root, "children": [tabs]}
+
+
+def build_header_tools(group, members, *, active, view_active, members_active, view_mode, member_filter):
+    current_filter = "主线" if view_mode == "main" else None
+    if member_filter is not None:
+        member_id, slot = member_filter
+        member = next(member for member in members if member["id"] == member_id)
+        current_filter = execution_name(member, slot)
+    view_button = _button(
+        "群聊视图", "view_options", icon="layers", size="md", popover_trigger=True, right_panel_trigger=True,
+        tone="secondary" if view_active or current_filter else "ghost",
+        tooltip=f"群聊视图（当前筛选：{current_filter}）" if current_filter else "群聊视图",
+    )
+    if group is None:
+        return _row([view_button, {"kind": "context_actions"}], gap="xs", wrap=False)
+
+    group_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
+    overview = []
+    if members:
+        overview.append(_row([
+            {"kind": "avatar", "name": member["display_name"], "size": "xs", "tone": _identity(member)[0],
+             **({"overlap": True} if index else {})}
+            for index, member in enumerate(members[:3])
+        ], gap="none", wrap=False))
+    overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
+    if active:
         overview.append({"kind": "dot", "tone": "info", "size": 6, "pulse": True})
     member_overview = {
         "kind": "box", "key": "member-overview", "direction": "row",
         "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
-        "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
-        "children": overview,
+        "action_id": "members", "payload": group_payload, "right_panel_trigger": True,
+        "node_style": {**INTERACTIVE_STYLE, "bg": "$tint.selected" if members_active else "$tint.soft",
+                       "inner_highlight": True, "elevation": "card"},
+        "popover_trigger": True, "children": overview,
     }
     tools = _row([view_button, {"kind": "context_actions"}], gap="xs", wrap=False)
-    return {**root, "children": [tabs, _row([tools, member_overview], gap="sm", wrap=False)]}
+    return _row([tools, member_overview], key="group-tools", gap="sm", wrap=False)
 
 
 def build_main_view(
     group, members=(), messages=(), *, member_states=None,
-    controls=(), composer_revision=0, composer_initial_value="", reply_to=None,
+    controls=(), decisions=(), composer_revision=0, composer_initial_value="", reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
     executions=None, earlier_message=None, reading_revision=0,
     member_filter=None, hidden_replies=0, pinned_streaming=(), queue_items=(),
@@ -727,6 +783,24 @@ def build_main_view(
     today = datetime.now().date()
     timeline_header = []
     timeline_footer = []
+    # 决策通过外部助手提交，桌面只展示当前话题尚未解决的请求。
+    for decision in decisions:
+        details = [_row([_text("待拍板", "label", "accent"),
+                         _text(decision["requester_name"], "caption", "muted", truncate=True)], wrap=False),
+                   _text(decision["title"], "heading")]
+        if decision["summary"]:
+            details.append(_text(decision["summary"], max_lines=3))
+        for option in decision["options"]:
+            details.append({
+                "kind": "box", "tooltip": option.get("description", ""),
+                "children": [_text(("推荐 · " if option.get("recommended") else "· ") + option["label"],
+                                   "caption", "accent" if option.get("recommended") else "muted")],
+            })
+        details.append(_text("请在外部助手中确认选择", "caption", "muted"))
+        timeline_footer.append({
+            "kind": "box", "key": f"decision-{decision['decision_id']}", "gap": "xs",
+            "node_style": {**CARD_STYLE, "padding": 12, "elevation": "raised"}, "children": details,
+        })
     if earlier_count > 0:
         timeline_header.append(_row([
             _button(
@@ -1311,6 +1385,7 @@ def build_right_panel(
         ], justify="between", wrap=False))
         children.append({
             "kind": "box", "key": f"panel-member-{member_id}", "surface": "surface", "border": True,
+            "node_style": {**CARD_STYLE, **INTERACTIVE_STYLE},
             "radius": "md", "padding": "sm", "gap": "xs", "children": [*card, *bottom],
         })
     if members:

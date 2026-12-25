@@ -25,7 +25,7 @@
       "required": ["entry"],
       "additionalProperties": false
     },
-    "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}, "uniqueItems": true, "description": "声明使用的槽位。顶栏标签可在 main_header 中通过 ui.render 渲染 tab_strip。"},
+    "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}, "uniqueItems": true, "description": "声明使用的槽位。九个槽位共用 47 个原语，ui.render / ui.render_patch 支持 node_style、chart、vector。main_header 可渲染 tab_strip，重排动作 reorder_action_id 由节点声明。"},
     "description": {"type": "string"},
     "icon": {"type": "string"},
     "settings_section_position": {"enum": ["top", "bottom"], "default": "bottom"},
@@ -96,7 +96,7 @@
       "additionalProperties": false
     },
     "activation": {"enum": ["startup", "on_demand"], "description": "启用后 startup 子进程立即启动，on_demand 等待首次使用。静态 bots 描述符在宿主重启后生效。"},
-    "subscribe": {"type": "array", "items": {"type": "string"}},
+    "subscribe": {"type": "array", "items": {"type": "string"}, "description": "appearance、motion、focus 和 plugins 须显式订阅，* 不包含这些主题。"},
     "rich_blocks": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
     "file_handlers": {
       "type": "array",
@@ -129,6 +129,10 @@
       "if": {"required": ["remote_surface"], "properties": {"remote_surface": {"const": true}}},
       "then": {"required": ["entry"]}
     },
+    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["scope"], "properties": {"scope": {"const": "view_local"}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_view"}}}}},
+    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "card"}}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "popover"}}}}},
+    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "panel"}}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}},
+    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "tab"}}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "command_tab"}}}}},
     {
       "if": {"required": ["right_panel_width"]},
       "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}
@@ -144,8 +148,10 @@
               "header_actions": {
                 "contains": {
                   "type": "object",
-                  "required": ["mode"],
-                  "properties": {"mode": {"const": "popover"}}
+                  "anyOf": [
+                    {"properties": {"mode": {"const": "popover"}}},
+                    {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "card"}}}}
+                  ]
                 }
               }
             }
@@ -232,7 +238,7 @@
       "if": {
         "anyOf": [
           {"required": ["webview"], "properties": {"webview": {"properties": {"slots": {"anyOf": [{"maxItems": 0}, {"contains": {"const": "main_view"}}]}}}}},
-          {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_header"}}}}
+          {"required": ["slots"], "properties": {"slots": {"contains": {"enum": ["main_header","header_tools"]}}}}
         ]
       },
       "then": {
@@ -327,7 +333,7 @@
       "required": ["name", "description", "source"],
       "additionalProperties": false
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "command_tab", "popover", "right_panel", "settings_section", "modal"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "header_tools", "command_tab", "popover", "right_panel", "settings_section", "modal"]},
     "HeaderAction": {
       "type": "object",
       "properties": {
@@ -336,11 +342,18 @@
         "label": {"type": "string", "pattern": "\\S"},
         "mode": {"enum": ["action", "popover"]},
         "placement": {"enum": ["context","system"],"default":"context"},
+        "scope": {"enum": ["view_local","context","global"]},
+        "views": {"type":"array","items":{"type":"string","pattern":"\\S"},"uniqueItems":true},
+        "surfaces": {"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["card","panel","tab"]}},
         "requires": {"type": "array", "items": {"enum": ["workspace", "session", "runners"]}, "uniqueItems": true}
       },
       "additionalProperties": false,
       "if": {"required": ["placement"], "properties": {"placement": {"const": "system"}}},
-      "then": {"properties": {"requires": false}},
+      "then": {"properties": {"requires": false, "surfaces":{"items":{"const":"card"}}}},
+      "allOf": [
+        {"if":{"required":["scope"],"properties":{"scope":{"const":"global"}}},"then":{"required":["placement"],"properties":{"placement":{"const":"system"}}}},
+        {"if":{"properties":{"mode":{"const":"popover"}}},"then":{"properties":{"surfaces":{"contains":{"const":"card"}}}}}
+      ],
       "required": ["id", "icon", "label", "mode"]
     },
     "SelectOption": {

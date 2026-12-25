@@ -232,6 +232,23 @@ impl Bridge {
     }
 
     pub(super) fn live_plugin_event(&mut self, event: String, mut data: Value) {
+        // 先校验再分流，未知形态既不广播，也不投递给定向连接。
+        if event == "plugins.surface_event"
+            && !matches!(
+                data["kind"].as_str(),
+                Some(
+                    "modal"
+                        | "right_panel"
+                        | "popover"
+                        | "command_tab"
+                        | "toast"
+                        | "navigate"
+                        | "dialog"
+                )
+            )
+        {
+            return;
+        }
         // 定向消息不占用 Feed 的全局序号，也不保留视图树。
         if event == "plugins.webview_event" || event == "plugins.surface_event" {
             let surface = data.as_object_mut().and_then(|v| v.remove("surface_id"));
@@ -284,6 +301,25 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_surface_kind_is_ignored_even_for_targeted_delivery() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut bridge = Bridge {
+            outgoing: Some(tx),
+            ..Default::default()
+        };
+        let conn = ConnKey::Relay("mobile".into());
+        bridge.authenticate_surface(conn.clone(), "device".into(), true);
+        let id = bridge.target(conn).surface_id();
+        for surface in [json!(id), Value::Null] {
+            bridge.live_plugin_event(
+                "plugins.surface_event".into(),
+                json!({"kind":"future","plugin_id":"test","surface_id":surface,"params":{}}),
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn revocation_disconnect_and_late_replies_release_only_their_own_mounts() {

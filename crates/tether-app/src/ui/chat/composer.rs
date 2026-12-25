@@ -16,7 +16,7 @@ use crate::icons::AppIcon;
 
 use super::super::{
     icon_button, motion,
-    palette::{tabular_numbers, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG},
+    palette::{tabular_numbers, Elevation, RADIUS_CARD, RADIUS_CONTROL},
     Palette, CHROME_TOP, READING_WIDTH,
 };
 
@@ -65,7 +65,7 @@ impl Dock {
             .w_full()
             .min_h_0()
             // 固定输入区只使用视口的一部分，超额内容在控制卡区域滚动。
-            .max_h((viewport_height - px(CHROME_TOP)) * 0.75)
+            .max_h((viewport_height - px(crate::ui::ISLAND_TOP + CHROME_TOP)) * 0.75)
             .flex_shrink_0()
             .px(relative(0.03))
             .pb(px(28.))
@@ -140,7 +140,7 @@ pub(in crate::ui) fn frame(
         if focused {
             palette.accent
         } else {
-            palette.control_border
+            palette.island_border
         },
         gpui_kit::base::motion::Transition::new(motion::HOVER)
             .easing(cx.theme().motion_tokens().easing_move.clone()),
@@ -154,8 +154,7 @@ pub(in crate::ui) fn frame(
         .min_h(px(48.))
         .mx_auto()
         .pb(px(5.))
-        .rounded(RADIUS_DIALOG)
-        .border_1()
+        .map(|shell| crate::ui::raised(shell, palette, 18., Elevation::Raised))
         .border_color(color)
         .bg(palette.surface_bg)
 }
@@ -360,9 +359,7 @@ pub(in crate::ui) fn approval_card(
         .flex_shrink_0()
         .gap_2()
         .p_3()
-        .rounded(RADIUS_CARD)
-        .border_1()
-        .border_color(palette.hairline)
+        .map(|card| crate::ui::raised(card, palette, 14., Elevation::Card))
         .bg(palette.surface_bg)
         .child(
             h_flex()

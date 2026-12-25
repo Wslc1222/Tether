@@ -1102,6 +1102,19 @@ pub(crate) fn layout_webview(
     // 插件握手前也要按实际槽位布局，让首屏脚本读到正确尺寸。
     let viewport = gpui.convertRect_toView(gpui.bounds(), Some(&parent));
     let frame = appkit_frame(bounds, viewport, parent.isFlipped());
+    // GPUI 的裁剪只作用于自己的绘制层，AppKit 子视图还需要独立的图层蒙版。
+    if !view.wantsLayer() {
+        view.setWantsLayer(true);
+    }
+    view.setClipsToBounds(true);
+    // SAFETY: 在主线程上访问当前 WKWebView 持有的 CALayer，cornerRadius 为 CGFloat。
+    unsafe {
+        let layer: *mut objc2::runtime::AnyObject = msg_send![view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: 19.0_f64];
+            let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+        }
+    }
     if view.frame() != frame {
         view.setFrame(frame);
     }
@@ -1947,6 +1960,15 @@ pub(crate) mod tests {
         );
         web.show(bounds);
         assert_eq!(native.view.frame(), frame);
+        // SAFETY: 与 layout_webview 相同的主线程 CALayer 访问约束。
+        unsafe {
+            let layer: *mut objc2::runtime::AnyObject = msg_send![&*native.view, layer];
+            assert!(!layer.is_null());
+            let radius: f64 = msg_send![layer, cornerRadius];
+            let clipped: Bool = msg_send![layer, masksToBounds];
+            assert_eq!(radius, 19.);
+            assert!(clipped.as_bool());
+        }
         assert!(window.makeFirstResponder(Some(&native.view)));
         let responder = window
             .firstResponder()

@@ -272,7 +272,7 @@ items = [{"id":"a","label":"文档 A","closable":True,"payload":{"id":"stale","f
          {"id":"b","label":"文档 B","closable":True,"payload":[2]}]
 strip = dict(kind="tab_strip",key="docs",items=items,active_id="a",select_action_id="select",
              rename_action_id="rename",close_action_id="close",add_action_id="add",add_payload=[3],
-             tab_max_width=135)
+             tab_max_width=135,reorder_action_id="reorder")
 actions = []
 for line in sys.stdin:
     frame = json.loads(line)
@@ -280,7 +280,10 @@ for line in sys.stdin:
         p = frame["params"]
         action, payload = p["action_id"], p["payload"]
         assert p["slot"] == "main_header" and p["source"] == "slot"
-        assert payload == {"select":{"id":"b"},"rename":{"id":"b"},"close":{"id":"a","folder":1},"add":[3]}[action]
+        assert payload == {"select":{"id":"b"},"rename":{"id":"b"},"close":{"id":"a","folder":1},"add":[3],
+                           "reorder":{"id":"a","target_id":"b","ids":["b","a"]}}[action]
+        if action=="reorder":
+            items.reverse()
         actions.append(action)
         if action == "select":
             strip["active_id"] = payload["id"]
@@ -334,15 +337,31 @@ for line in sys.stdin:
     visual.simulate_mouse_move(close.center(), None, Default::default());
     click(&mut visual, "plugin-tab-close:a");
     wait_for_plugin_text(&mut visual, "select,rename,close");
+    let start = visual.debug_bounds("plugin-tab:a").unwrap().center();
+    let end = visual.debug_bounds("plugin-tab:b").unwrap().center();
+    visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(
+        start + point(px(10.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    wait_for_plugin_text(&mut visual, "select,rename,close,reorder");
+    assert!(
+        visual.debug_bounds("plugin-tab:a").unwrap().left()
+            > visual.debug_bounds("plugin-tab:b").unwrap().left()
+    );
     click(&mut visual, "plugin-tab-strip:add");
-    wait_for_plugin_text(&mut visual, "select,rename,close,add");
+    wait_for_plugin_text(&mut visual, "select,rename,close,reorder,add");
     // 切换激活项时，右侧控件同时变宽；标签应按新视口重新定位。
     visual.update(|window, cx| window.simulate_next_frame(cx));
     draw(&mut visual);
     let viewport = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
     let pinned = visual.debug_bounds("plugin-tab-strip:add").unwrap();
     let last = visual.debug_bounds("plugin-tab:19").unwrap();
-    assert!(last.size.width <= px(135.) && last.right() <= viewport.right() + px(1.));
+    assert_eq!(last.size.width, px(84.));
+    assert!(last.right() <= viewport.right() + px(1.));
     assert!(viewport.right() <= pinned.left() && pinned.right() <= header.right());
     assert!(pinned.left() > add.left() + px(100.));
     visual.simulate_event(ScrollEvent {
@@ -634,7 +653,7 @@ for line in sys.stdin:
 }
 
 #[gpui_kit::test]
-fn desktop_motion_rpc_reads_and_changes_the_actual_preference(cx: &mut TestAppContext) {
+fn desktop_appearance_rpc_reads_and_changes_the_actual_preference(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
         TetherWindow::loading(window, cx, View::Settings, false)
@@ -645,6 +664,45 @@ fn desktop_motion_rpc_reads_and_changes_the_actual_preference(cx: &mut TestAppCo
             .try_recv()
             .unwrap()
     };
+    for (method, params) in [
+        ("app.get_appearance", json!({"x":0})),
+        ("app.set_theme", json!({"mode":"auto"})),
+        ("app.set_theme", json!(["dark"])),
+        ("app.set_accent", json!({})),
+        ("app.set_accent", json!({"hex":false})),
+        ("app.set_accent", json!({"hex":"#000"})),
+        ("app.set_accent", json!({"hex":"#+12345"})),
+        ("app.set_accent", json!({"hex":"#AAaaAA","other":0})),
+    ] {
+        assert_eq!(
+            call(&mut visual, method, params).unwrap_err().code,
+            "invalid_params"
+        );
+    }
+    for mode in ["dark", "light", "system"] {
+        call(&mut visual, "app.set_theme", json!({"mode":mode})).unwrap();
+        visual.update(crate::ui::palette::sync);
+        let state = call(&mut visual, "app.get_appearance", json!({})).unwrap();
+        assert_eq!(state["theme_preference"], mode);
+        if mode != "system" {
+            assert_eq!(state["theme"], mode);
+        }
+    }
+    let before = call(&mut visual, "app.get_appearance", json!({})).unwrap();
+    assert_eq!(before["accent_hex"], "#111111");
+    call(&mut visual, "app.set_accent", json!({"hex":"#ff00bb"})).unwrap();
+    let after = call(&mut visual, "app.get_appearance", json!({})).unwrap();
+    assert_eq!(after["accent_hex"], "#FF00BB");
+    assert_eq!(before["theme"], after["theme"]);
+    assert_ne!(
+        before["tokens"]["--tether-tint-canvas"],
+        after["tokens"]["--tether-tint-canvas"]
+    );
+    call(&mut visual, "app.set_accent", json!({"hex":null})).unwrap();
+    assert_eq!(
+        call(&mut visual, "app.get_appearance", json!({})).unwrap(),
+        before
+    );
     for (mode, reduced) in [("crisp", true), ("lively", false)] {
         call(&mut visual, "app.set_motion_mode", json!({"mode":mode})).unwrap();
         let state = call(&mut visual, "app.get_state", json!({})).unwrap();
@@ -1085,7 +1143,8 @@ for line in sys.stdin:
     }
     let handle = start_panel_fixture(cx, directory.path(), View::Plugin("zeta".into()), px(1000.));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::PLUGIN_PANEL_WIDTH + 640.);
+    let threshold =
+        px(crate::ui::RAIL_WIDTH + 2. * crate::ui::GAP + crate::ui::PLUGIN_PANEL_WIDTH + 640. + 2.);
     let resize = |visual: &mut VisualTestContext, width| {
         visual.simulate_resize(size(width, px(600.)));
         draw(visual);
@@ -1142,8 +1201,8 @@ for line in sys.stdin:
     assert_eq!(visual.debug_bounds("plugin-main-view"), Some(main));
     assert_eq!(overlay.size.width, px(280.));
     assert_eq!(overlay.top(), px(0.));
-    assert_eq!(overlay.right(), viewport.width);
-    assert_eq!(overlay.size.height, viewport.height);
+    assert_eq!(overlay.right(), viewport.width - px(crate::ui::GAP));
+    assert_eq!(overlay.bottom(), viewport.height - px(crate::ui::GAP));
     assert_eq!(overlay_header.top(), overlay.top());
     assert_eq!(overlay_header.size.height, px(crate::ui::CHROME_TOP));
 
@@ -1188,11 +1247,12 @@ for line in sys.stdin:
     resize(&mut visual, threshold);
     assert_panel(&mut visual, true, "docked", Some("zeta"));
     let docked = visual.debug_bounds("plugin-right-panel").unwrap();
-    assert_eq!(docked.size, overlay.size);
-    assert_eq!(
-        visual.debug_bounds("plugin-main-view").unwrap().right(),
-        docked.left()
-    );
+    assert_eq!(docked.size.width, overlay.size.width);
+    assert_eq!(docked.top(), px(crate::ui::ISLAND_TOP));
+    assert_eq!(docked.bottom(), overlay.bottom());
+    let body = visual.debug_bounds("plugin-main-view").unwrap();
+    assert_eq!(body.size.width, px(640.));
+    assert_eq!(body.right() + px(1. + crate::ui::GAP), docked.left());
     for removed in [
         "plugin-panel-mode",
         "plugin-panel-prev",
@@ -1424,10 +1484,13 @@ label = "打开"
 
     click(&mut visual, "plugin-status-item:sample:context");
     draw(&mut visual);
+    visual.executor().advance_clock(Duration::from_millis(200));
+    draw(&mut visual);
     let popover = visual.debug_bounds("plugin-popover").unwrap();
     assert_eq!(popover.size.width, px(288.));
-    assert_eq!(popover.size.height, px(468.));
-    assert!(popover.bottom() < visual.debug_bounds("composer-footer").unwrap().top());
+    let main = visual.debug_bounds("main-island").unwrap();
+    assert_eq!(popover.bottom(), main.bottom() - px(1. + crate::ui::GAP));
+    assert_eq!(popover.right(), main.right() - px(1. + crate::ui::GAP));
     assert!(visual.debug_bounds("plugin-panel-header").is_none());
     for selector in [
         "plugin-node:grid",
@@ -1443,7 +1506,7 @@ label = "打开"
         handle
             .update(visual, |view, _, _| {
                 assert_eq!(
-                    view.plugins.popover.is_some(),
+                    view.plugins.right.popover.is_some(),
                     view.open_overlays.contains("plugin-popover")
                 );
                 view.open_overlays.contains("plugin-popover")
@@ -1644,7 +1707,12 @@ for line in sys.stdin:
         )
         .unwrap();
     }
-    let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
+    let threshold = px(crate::ui::RAIL_WIDTH
+        + crate::ui::SIDEBAR_WIDTH
+        + 288.
+        + 3. * crate::ui::GAP
+        + 640.
+        + 2.);
     let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 1");
@@ -1655,7 +1723,7 @@ for line in sys.stdin:
         assert!(visual.debug_bounds("plugin-popover").is_none());
         handle
             .read_with(visual, |view, _| {
-                assert!(view.plugins.popover.is_none());
+                assert!(view.plugins.right.popover.is_none());
                 assert!(!view.open_overlays.contains("plugin-popover"));
             })
             .unwrap();
@@ -1709,9 +1777,14 @@ for line in sys.stdin:
     assert_eq!(visual.debug_bounds(first).unwrap(), initial_trigger);
     assert_eq!(
         dock.top(),
-        visual.debug_bounds("command-header").unwrap().bottom() + px(6.)
+        visual.debug_bounds("command-tabs").unwrap().bottom() + px(crate::ui::GAP)
     );
-    assert_eq!(dock.right() + px(12.), threshold);
+    let main = visual.debug_bounds("main-island").unwrap();
+    assert_eq!(dock.right() + px(1. + crate::ui::GAP), main.right());
+    assert_eq!(
+        dock.left() - main.left() - px(1. + crate::ui::GAP),
+        px(640.)
+    );
     assert!(dock.size.height < px(100.));
     visual.simulate_click(
         point(composer.left() + px(90.), composer.top() + px(18.)),
@@ -1772,12 +1845,12 @@ for line in sys.stdin:
     wait_for_plugin_text(&mut visual, "archive / header_action / popover / 2");
     assert_docked(&mut visual, "first", "archive");
     resize(&mut visual, threshold - px(1.));
-    closed(&mut visual);
-    assert!(state(&mut visual).is_null());
+    assert_eq!(state(&mut visual)["mode"], "overlay");
+    assert_eq!(state(&mut visual)["action_id"], "archive");
     resize(&mut visual, threshold);
-    wait_for_plugin_text(&mut visual, "archive / header_action / popover / 3");
     assert_docked(&mut visual, "first", "archive");
     resize(&mut visual, threshold - px(1.));
+    visual.simulate_keystrokes("escape");
     closed(&mut visual);
 
     click(&mut visual, "plugin-header-action:last:notes");
@@ -2042,7 +2115,12 @@ for line in sys.stdin:
         )
         .unwrap();
     }
-    let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
+    let threshold = px(crate::ui::RAIL_WIDTH
+        + crate::ui::SIDEBAR_WIDTH
+        + 288.
+        + 3. * crate::ui::GAP
+        + 640.
+        + 2.);
     let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     wait_for_plugin_text(&mut visual, "summary");
@@ -2072,7 +2150,7 @@ for line in sys.stdin:
     let active = |visual: &mut VisualTestContext| {
         handle
             .read_with(visual, |view, _| {
-                view.plugins.popover.as_ref().map(|popover| {
+                view.plugins.right.popover.as_ref().map(|popover| {
                     (
                         popover.plugin_id.clone(),
                         popover.action_id.clone(),
@@ -2102,14 +2180,17 @@ for line in sys.stdin:
     assert_active(&mut visual, "plugin-card", "summary", true);
     let assert_dock_alignment = |visual: &mut VisualTestContext, has_header| {
         let dock = visual.debug_bounds("plugin-popover").unwrap();
-        assert_eq!(dock.top(), px(crate::ui::CHROME_TOP + 6.));
+        assert_eq!(
+            dock.top(),
+            px(crate::ui::ISLAND_TOP + 1. + crate::ui::CHROME_TOP + crate::ui::GAP)
+        );
         let header = visual.debug_bounds("plugin-main-header");
         if has_header {
             let header = header.unwrap();
             assert_eq!(header.size.height, px(crate::ui::CHROME_TOP));
-            assert_eq!(dock.top(), header.bottom() + px(6.));
-            assert_eq!(header.right(), threshold);
-            assert_eq!(dock.right() + px(12.), header.right());
+            assert_eq!(dock.top(), header.bottom() + px(crate::ui::GAP));
+            assert_eq!(header.right(), threshold - px(crate::ui::GAP + 1.));
+            assert_eq!(dock.right() + px(crate::ui::GAP), header.right());
             let main = visual.debug_bounds("plugin-main-view").unwrap();
             assert!(main.right() <= dock.left());
             assert_eq!(header.left(), main.left());
@@ -2235,10 +2316,11 @@ for line in sys.stdin:
         let inset_trigger = panel_trigger(&mut visual);
         assert!(trigger.right() > panel.left());
         assert!(inset_trigger.right() <= panel.left());
-        assert_eq!(
-            visual.debug_bounds("plugin-main-header").unwrap().right(),
-            panel.left()
-        );
+        let header = visual.debug_bounds("plugin-main-header").unwrap();
+        assert!(header.contains(&inset_trigger.center()));
+        if mode == "docked" {
+            assert_eq!(header.right() + px(1. + crate::ui::GAP), panel.left());
+        }
         visual.simulate_click(inset_trigger.center(), Default::default());
         wait_for_panel(&mut visual, false, mode);
         assert_eq!(active(&mut visual), None);
@@ -3457,15 +3539,25 @@ sidebar_mode = "{mode}"
     }
 
     for (selector, sidebar, main_left) in [
-        ("plugin-rail:plugin-test", true, 288.),
-        ("plugin-rail:sessions-test", false, 288.),
-        ("plugin-rail:none-test", false, 52.),
+        (
+            "plugin-rail:plugin-test",
+            true,
+            crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH,
+        ),
+        (
+            "plugin-rail:sessions-test",
+            false,
+            crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH,
+        ),
+        ("plugin-rail:none-test", false, crate::ui::RAIL_WIDTH),
     ] {
         click(&mut visual, selector);
         draw(&mut visual);
+        let island = visual.debug_bounds("main-island").unwrap();
+        assert_eq!(island.left(), px(main_left));
         assert_eq!(
             visual.debug_bounds("plugin-main-view").unwrap().left(),
-            px(main_left)
+            island.left() + px(1.)
         );
         assert!(visual.debug_bounds("plugin-main-scroll").is_some());
         assert_eq!(
@@ -3479,7 +3571,7 @@ sidebar_mode = "{mode}"
                     .unwrap()
                     .size
                     .width,
-                px(236.)
+                px(236. - 2.)
             );
         }
         for node in [
@@ -3566,7 +3658,7 @@ main_layout = "fixed"
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     draw(&mut visual);
     let viewport = visual.debug_bounds("plugin-main-fixed").unwrap();
-    assert_eq!(viewport.bottom(), px(600.));
+    assert_eq!(viewport.bottom(), px(600. - crate::ui::GAP - 1.));
     let bounds = visual.debug_bounds("plugin-node:scroll").unwrap();
     let input = visual.debug_bounds("plugin-node:textarea").unwrap();
     assert!(bounds.size.height > px(400.));
@@ -3739,7 +3831,7 @@ hide_host_header = true
 
     visual.simulate_resize(size(px(650.), px(600.)));
     visual.run_until_parked();
-    let content_width = 650. - crate::ui::RAIL_WIDTH;
+    let content_width = 650. - crate::ui::RAIL_WIDTH - crate::ui::GAP - 2.;
     assert_width(&mut visual, content_width);
     for hide_header in [Some(false), None] {
         handle
@@ -4530,7 +4622,7 @@ sidebar_mode = "plugin"
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
-    let handle = cx.open_window(size(px(1120.), px(800.)), |window, cx| {
+    let handle = cx.open_window(size(px(1120.), px(900.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Plugin("extended-ui".into()), true);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
@@ -4573,7 +4665,7 @@ sidebar_mode = "plugin"
     use crate::ui::palette::Palette;
     use gpui_kit::{
         component::{ActiveTheme, Theme, ThemeMode},
-        rgb, Bounds, Hsla, Pixels,
+        Bounds, Hsla, Pixels,
     };
 
     handle
@@ -4585,10 +4677,7 @@ sidebar_mode = "plugin"
             flat.update(cx, |input, cx| input.focus(window, cx));
         })
         .unwrap();
-    for (mode, primary, on_primary) in [
-        (ThemeMode::Light, 0x235A96, 0xFFFFFF),
-        (ThemeMode::Dark, 0x73AFE8, 0x141414),
-    ] {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
         visual.update(|window, cx| {
             Theme::change(mode, None, cx);
             Palette::current(cx).apply(cx);
@@ -4633,8 +4722,8 @@ sidebar_mode = "plugin"
                     assert!(edges.next().is_none(), "{label}");
                 }
             }
-            let bubble = quad_at_text("短消息", rgb(primary).into());
-            let wrapped = quad_at_text(long_message.as_str(), rgb(primary).into());
+            let bubble = quad_at_text("短消息", palette.accent);
+            let wrapped = quad_at_text(long_message.as_str(), palette.accent);
             let reference = quad_at_text("宽度参考", palette.inset_bg);
             assert_eq!(reference.size.width, px(420.).scale(scale));
             assert!(bubble.size.width * 2. < reference.size.width);
@@ -4652,7 +4741,7 @@ sidebar_mode = "plugin"
             assert_eq!(stripe.size.width, px(2.).scale(scale));
             assert!(quads.iter().any(|quad| {
                 let bounds = quad.bounds;
-                quad.background == rgb(on_primary).into()
+                quad.background == palette.accent_foreground.into()
                     && bounds.size == size(px(7.), px(7.)).scale(scale)
                     && bubble.contains(&bounds.center())
             }));
@@ -5352,7 +5441,7 @@ hide_host_header = true
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     draw(&mut visual);
     let viewport = visual.debug_bounds("plugin-main-fixed").unwrap();
-    assert_eq!(viewport.bottom(), px(720.));
+    assert_eq!(viewport.bottom(), px(720. - crate::ui::GAP - 1.));
     let text_at = |visual: &mut VisualTestContext, label: &str| {
         visual.update(|window, _| {
             texts(window)
@@ -5485,7 +5574,7 @@ for line in sys.stdin:
     wait_for_plugin_text(&mut visual, "选择回传 0");
     let panel = visual.debug_bounds("plugin-right-panel").unwrap();
     let capsule = visual.debug_bounds("model-picker").unwrap();
-    assert_eq!(capsule.size.width, panel.size.width - px(25.));
+    assert_eq!(capsule.size.width, panel.size.width - px(2. + 5. + 24.));
     click(&mut visual, "model-picker");
     let popup = visual.debug_bounds("model-picker-menu").unwrap();
     let models = visual.debug_bounds("model-picker-models").unwrap();
@@ -6836,6 +6925,18 @@ for i in range(1, 34):
     cx.update(|cx| cx.set_reduce_motion(true));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     wait_for_plugin_text(&mut visual, "A-33");
+    wait_for_plugin_element(&mut visual, "plugin-header-tools");
+    assert!(visual
+        .debug_bounds("plugin-header-action:agent-group:view_options")
+        .is_none());
+    assert!(visual
+        .debug_bounds("plugin-header-action:agent-group:members")
+        .is_none());
+    assert!(visual.update(|window, _| snapshots(window)
+        .iter()
+        .filter(|s| s.visible() && s.label() == Some("群聊视图"))
+        .count()
+        == 1));
     for wanted in ["A-23", "A-13"] {
         hover_minimap(&mut visual);
         click(&mut visual, "turn-minimap:0");
@@ -7132,8 +7233,13 @@ for line in sys.stdin:
     };
     let limit = drag(&mut visual, 1.);
     assert!(limit > px(360.) && limit < px(720.));
-    assert_eq!(drag(&mut visual, 1050.), px(280.));
-    assert_eq!(drag(&mut visual, 700.), px(400.));
+    assert_eq!(drag(&mut visual, 1050.), px(260.));
+    let resized = drag(&mut visual, 700.);
+    let grip = visual.debug_bounds("resize-plugin-panel").unwrap();
+    assert!(
+        (grip.center().x - px(700.)).abs() <= px(1.),
+        "{resized:?} {grip:?}"
+    );
     click(&mut visual, "plugin-header-action:review:toggle");
     let deadline = Instant::now() + Duration::from_secs(5);
     while visual.debug_bounds("plugin-right-panel").is_some() {
@@ -7150,16 +7256,22 @@ for line in sys.stdin:
             .unwrap()
             .size
             .width,
-        px(400.)
+        resized
     );
-    assert_eq!(drag(&mut visual, 10.), px(720.));
-    visual.simulate_resize(size(px(1647.), px(600.)));
+    assert_eq!(drag(&mut visual, 10.), px(600.));
+    let threshold = px(crate::ui::RAIL_WIDTH
+        + crate::ui::SIDEBAR_WIDTH
+        + 2. * crate::ui::GAP
+        + 600.
+        + 640.
+        + 2.);
+    visual.simulate_resize(size(threshold - px(1.), px(600.)));
     draw(&mut visual);
     assert_eq!(
         call(&mut visual, "app.get_state", json!({}))["right_panel"]["mode"],
         "overlay"
     );
-    visual.simulate_resize(size(px(1648.), px(600.)));
+    visual.simulate_resize(size(threshold, px(600.)));
     draw(&mut visual);
     assert_eq!(
         call(&mut visual, "app.get_state", json!({}))["right_panel"]["mode"],
@@ -7526,8 +7638,12 @@ fn overlay_toast_is_clickable_above_the_right_panel(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
     let host = PluginHost::discover_in_with_settings(
-        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        runtime.clone(),
         [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
         PluginSettingsStore::new(
             dir.path().join("settings.json"),
@@ -7554,6 +7670,9 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
     cx.update(|cx| cx.set_reduce_motion(true));
     let handle = cx.open_window(size(px(900.), px(650.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.begin_session(window, cx);
         view.sync_plugin_catalog(catalog(snapshot.clone()), window, cx);
         view
     });
@@ -7653,6 +7772,67 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
     }
     let file = dir.path().canonicalize().unwrap().join("readme.txt");
     fs::write(&file, "hello").unwrap();
+    handle
+        .read_with(&visual, |v, _| {
+            v.plugin_webview.borrow_mut().set_deactivation_guard(true)
+        })
+        .unwrap();
+    // 到同页的面板无需等待。声明式回缩未确认时仍保留面板及文件授权。
+    plugin_call(
+        handle,
+        &mut visual,
+        id,
+        "ui.set_right_panel",
+        json!({"open":true}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    draw(&mut visual);
+    let grant = handle
+        .read_with(&visual, |v, _| {
+            v.plugin_webview.borrow_mut().grant_file(id, &file).unwrap()
+        })
+        .unwrap();
+    let mut closing = plugin_call(
+        handle,
+        &mut visual,
+        id,
+        "ui.set_right_panel",
+        json!({"open":false}),
+    );
+    assert!(matches!(
+        closing.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(plugin_call(
+        handle,
+        &mut visual,
+        id,
+        "ui.set_command_tab",
+        json!({"open":true})
+    )
+    .try_recv()
+    .unwrap()
+    .is_err());
+    visual.executor().advance_clock(Duration::from_secs(4));
+    visual.run_until_parked();
+    draw(&mut visual);
+    assert!(closing.try_recv().unwrap().is_err());
+    handle
+        .read_with(&visual, |v, _| {
+            assert_eq!(
+                v.plugin_webview_target(),
+                Some((id, PluginSlot::RightPanel))
+            );
+            assert!(v
+                .plugin_webview
+                .borrow()
+                .has_grant(id, grant["url"].as_str().unwrap()));
+            assert!(v.toast.is_some());
+            v.plugin_webview.borrow_mut().set_deactivation_guard(false);
+        })
+        .unwrap();
     handle
         .update(&mut visual, |view, window, cx| {
             let grant = view
@@ -7958,8 +8138,12 @@ fn main_header_places_context_actions_once_and_skips_empty_placeholders(cx: &mut
     wait_for_plugin_text(&mut visual, "可用");
     let (runner, tools, members) = buttons(&mut visual);
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].left() - runner.right(), px(8.));
-    assert_eq!(members.left() - tools[0].right(), px(8.));
+    assert_eq!(members.left() - runner.right(), px(8.));
+    assert!(visual
+        .debug_bounds("window-chrome")
+        .unwrap()
+        .contains(&tools[0].center()));
+    assert!(tools[0].bottom() < runner.top());
 }
 
 #[gpui_kit::test]
@@ -8009,7 +8193,7 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
             assert_eq!(badges["summary"].count, 88);
         })
         .unwrap();
-    let header = visual.debug_bounds("plugin-main-header").unwrap();
+    let header = visual.debug_bounds("plugin-header-tools").unwrap();
     assert!(header.contains(&visual.debug_bounds(summary).unwrap().center()));
     // 本视图没有私有浮卡，唯一满足条件的业务浮卡自动停靠。
     let assert_summary = |visual: &mut VisualTestContext, mode: &str| {
@@ -8061,7 +8245,7 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
     click(&mut visual, system);
     wait_for_plugin_text(&mut visual, "连接状态");
     let bounds = visual.debug_bounds("plugin-popover").unwrap();
-    assert_eq!(bounds.left(), px(crate::ui::RAIL_WIDTH + 10.));
+    assert_eq!(bounds.left(), px(crate::ui::RAIL_WIDTH));
     assert!(bounds.bottom() > visual.debug_bounds(system).unwrap().top());
     assert_eq!(state(&mut visual)["popover"]["mode"], "overlay");
     assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
@@ -8153,6 +8337,13 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
     )
     .unwrap();
     wait_for_plugin_text(&mut visual, "检视内容");
+    assert_eq!(state(&mut visual)["popover"]["action_id"], "status");
+    assert_eq!(state(&mut visual)["right_panel"]["role"], "inspector");
+    visual.simulate_keystrokes("escape");
+    draw(&mut visual);
+    assert!(state(&mut visual)["popover"].is_null());
+    assert_eq!(state(&mut visual)["right_panel"]["role"], "inspector");
+    assert_eq!(field(&mut visual), draft);
     // 窄窗中打开业务浮卡应同时收起检视器及其下的持久辅栏。
     for escape in [false, true] {
         click(&mut visual, summary);
@@ -8286,8 +8477,12 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
 #[gpui_kit::test]
 fn webview_inspector_switches_one_host_and_restores_main_target(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let workspace = runtime
+        .add_workspace(root.path(), AccessMode::ReadOnly)
+        .unwrap();
     let host = PluginHost::discover_in_with_settings(
-        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        runtime.clone(),
         [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
         PluginSettingsStore::new(
             root.path().join("settings.json"),
@@ -8301,12 +8496,22 @@ fn webview_inspector_switches_one_host_and_restores_main_target(cx: &mut TestApp
         if s.manifest.entry.is_some() {
             s.state = PluginState::Running;
         }
+        if id != "file-preview" {
+            // 合成两种接纳上下文工具的主视图，分别覆盖原生网页和声明式布局。
+            s.manifest.entries.rail.as_mut().unwrap().context_actions = true;
+            s.view_context = Some(tether_plugins::FocusContext {
+                view: format!("plugin:{id}"),
+                workspace_id: Some(workspace.id.clone()),
+                ..Default::default()
+            });
+        }
         cards.insert(id.into(), Arc::new(s));
     }
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let handle = cx.open_window(size(px(1350.), px(700.)), |win, cx| {
         let mut v = TetherWindow::loading(win, cx, View::Plugins, false);
+        v.state = ConsoleState::load(&runtime).unwrap();
         v.sync_plugin_catalog(
             PluginCatalog {
                 scan: 1,
@@ -8440,8 +8645,8 @@ for line in sys.stdin:
     handle
         .read_with(&visual, |v, _| {
             assert!(v.plugin_panel_open);
-            assert_eq!(v.plugins.panel_plugin.as_deref(), Some("viewer"));
-            assert!(v.plugins.inspector.is_none());
+            assert_eq!(v.plugins.right.panel_plugin.as_deref(), Some("viewer"));
+            assert!(v.plugins.right.inspector.is_none());
         })
         .unwrap();
     click(&mut visual, "close-plugin-panel");
@@ -9128,4 +9333,478 @@ fn gemini_web_plugin_bot_is_selectable_alongside_builtin_gemini(cx: &mut TestApp
             );
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn scoped_entries_tools_and_system_cards_are_independent(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    for (id, manifest) in [
+        (
+            "room",
+            r#"
+slots=["main_view","main_header","header_tools","popover","right_panel","command_tab"]
+[entries.rail]
+target="main_view"
+icon="users"
+label="群聊"
+context_actions=true
+hide_host_header=true
+[[entries.header_actions]]
+id="people"
+mode="popover"
+icon="users"
+label="成员"
+scope="view_local"
+views=["command","plugin:room"]
+surfaces=["card","panel","tab"]
+"#,
+        ),
+        (
+            "tools",
+            r#"
+slots=["popover"]
+[[entries.header_actions]]
+id="status"
+mode="popover"
+placement="system"
+scope="global"
+label="连接"
+icon="link"
+[[entries.header_actions]]
+id="search"
+mode="action"
+scope="context"
+views=["plugin:room"]
+label="搜索"
+icon="search"
+"#,
+        ),
+    ] {
+        let dir = root.path().join(id);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("plugin.toml"),format!("protocol_version=3\nid='{id}'\nname='{id}'\nversion='1'\nentry='python3 main.py'\n{manifest}")).unwrap();
+    }
+    let host = PluginHost::discover_in_with_settings(
+        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        [root.path()],
+        PluginSettingsStore::new(
+            root.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut room = host.snapshot("room").unwrap();
+    let mut tools = host.snapshot("tools").unwrap();
+    for s in [&mut room, &mut tools] {
+        s.state = PluginState::Running;
+        s.views.insert(
+            PluginSlot::Popover,
+            serde_json::from_value(json!({"kind":"text","value":s.manifest.id})).unwrap(),
+        );
+    }
+    for slot in [PluginSlot::HeaderTools, PluginSlot::MainHeader] {
+        room.views.insert(slot,serde_json::from_value(json!({"kind":"row","children":[{"kind":"context_actions"},{"kind":"context_actions"}]})).unwrap());
+    }
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(1250.), px(690.)), |w, cx| {
+        let mut view = TetherWindow::loading(w, cx, View::Command, false);
+        view.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins: BTreeMap::from([
+                    ("room".into(), Arc::new(room)),
+                    ("tools".into(), Arc::new(tools)),
+                ]),
+                ..Default::default()
+            },
+            w,
+            cx,
+        );
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let change = |v: &mut VisualTestContext, view| {
+        handle
+            .update(v, |t, w, cx| t.set_view(view, w, cx))
+            .unwrap();
+        draw(v);
+    };
+    let rpc = |v: &mut VisualTestContext, plugin, method, params| {
+        plugin_call(handle, v, plugin, method, params)
+            .try_recv()
+            .unwrap()
+    };
+    let state = |v: &mut VisualTestContext| rpc(v, "room", "app.get_state", json!({})).unwrap();
+    let entry = "plugin-header-action:room:people";
+    let search = "plugin-header-action:tools:search";
+    for _ in 0..2 {
+        assert!(visual.debug_bounds(entry).is_none());
+        assert!(visual.debug_bounds(search).is_none());
+        assert!(state(&mut visual)["right_surface"].is_null());
+        for (method, params) in [
+            ("ui.set_surface", json!({"open":true,"mode":"card"})),
+            ("ui.set_right_panel", json!({"open":true})),
+            ("ui.set_command_tab", json!({"open":true})),
+        ] {
+            assert_eq!(
+                rpc(&mut visual, "room", method, params).unwrap_err().code,
+                "unavailable"
+            );
+        }
+        change(&mut visual, View::Plugin("room".into()));
+        assert!(visual.debug_bounds(entry).is_some());
+        assert!(visual.debug_bounds(search).is_some());
+        assert_eq!(
+            visual.update(|window, _| snapshots(window)
+                .iter()
+                .filter(|s| s.visible() && s.label() == Some("搜索"))
+                .count()),
+            1
+        );
+        assert!(handle
+            .read_with(&visual, |v, _| v
+                .plugins
+                .visible
+                .contains(&("room".into(), PluginSlot::HeaderTools)))
+            .unwrap());
+        rpc(
+            &mut visual,
+            "room",
+            "ui.set_surface",
+            json!({"open":true,"mode":"card"}),
+        )
+        .unwrap();
+        click(&mut visual, "plugin-system-action:tools:status");
+        draw(&mut visual);
+        assert!(visual.debug_bounds("plugin-system-popover").is_some());
+        assert!(visual.debug_bounds("plugin-popover").is_some());
+        assert_eq!(state(&mut visual)["popover"]["plugin_id"], "tools");
+        assert_eq!(state(&mut visual)["right_surface"]["entry_id"], "people");
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        assert_eq!(state(&mut visual)["popover"]["plugin_id"], "room");
+        // 拖过阈值后回撤，以及窗口失焦，都不得升格。
+        for deactivate in [false, true] {
+            let start = visual.debug_bounds("surface-grip").unwrap().center();
+            let far = point(start.x, start.y + px(72.));
+            visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            visual.simulate_mouse_move(far, MouseButton::Left, Default::default());
+            if deactivate {
+                visual.deactivate_window();
+            }
+            let end = if deactivate {
+                far
+            } else {
+                point(start.x, start.y + px(55.))
+            };
+            visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            visual.update(|w, _| w.activate_window());
+            draw(&mut visual);
+            assert_eq!(state(&mut visual)["right_surface"]["mode"], "card");
+        }
+        for (dy, mode) in [(56., "panel"), (-56., "card")] {
+            let start = visual.debug_bounds("surface-grip").unwrap().center();
+            let end = point(start.x, start.y + px(dy));
+            visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            draw(&mut visual);
+            assert_eq!(state(&mut visual)["right_surface"]["mode"], mode);
+        }
+        rpc(
+            &mut visual,
+            "room",
+            "ui.set_surface",
+            json!({"entry_id":"people","open":true,"mode":"panel"}),
+        )
+        .unwrap();
+        draw(&mut visual);
+        for (over, cancel, expected) in [
+            (64., true, "panel"),
+            (63., false, "panel"),
+            (64., false, "tab"),
+        ] {
+            let start = visual.debug_bounds("panel-resize").unwrap().center();
+            let width = visual
+                .debug_bounds("plugin-right-panel")
+                .unwrap()
+                .size
+                .width;
+            let limit = handle
+                .update(&mut visual, |v, w, _| v.panel_limit(w))
+                .unwrap();
+            let end = point(start.x - (px(limit + over) - width), start.y);
+            visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            draw(&mut visual);
+            let sample = handle
+                .read_with(&visual, |v, _| {
+                    v.shell_drag
+                        .as_ref()
+                        .map(|d| (d.edge.clone(), d.delta, d.initial, d.armed()))
+                })
+                .unwrap();
+            assert_eq!(
+                visual.debug_bounds("edge-hint").is_some(),
+                over >= 64.,
+                "{sample:?} start {start:?} end {end:?} width {width:?}"
+            );
+            if cancel {
+                visual.simulate_keystrokes("escape");
+            }
+            visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            draw(&mut visual);
+            assert_eq!(state(&mut visual)["right_surface"]["mode"], expected);
+        }
+        for mode in ["panel", "panel", "tab", "tab", "card"] {
+            rpc(
+                &mut visual,
+                "room",
+                "ui.set_surface",
+                json!({"entry_id":"people","open":true,"mode":mode}),
+            )
+            .unwrap();
+            draw(&mut visual);
+            let s = state(&mut visual);
+            assert_eq!(s["right_surface"]["mode"], mode, "{s}");
+            assert!(matches!(
+                s["right_panel"]["mode"].as_str(),
+                Some("overlay" | "docked")
+            ));
+        }
+        assert_eq!(state(&mut visual)["active_view"], "plugin:room");
+        change(&mut visual, View::Command);
+    }
+    change(&mut visual, View::BotWeb);
+    assert!(visual
+        .debug_bounds("plugin-system-action:tools:status")
+        .is_none());
+}
+
+#[gpui_kit::test]
+fn island_handles_restore_sidebar_and_reorder_equal_tabs_at_minimum_size(cx: &mut TestAppContext) {
+    use crate::ui::{BridgeState, GAP};
+    use tether_bots::BotDescriptor;
+    let bots = ["a", "b", "c"].map(|id| BotDescriptor {
+        id: id.to_owned().into(),
+        display_name: format!("网页 {id}").into(),
+        web_url: Some("https://example.invalid".into()),
+        web_notification: None,
+        web_presentation: None,
+        fields: (&[][..]).into(),
+    });
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.bridge = BridgeState::with_test_bots(&bots.each_ref());
+        for id in ["one", "two", "three"] {
+            view.plugins.command_tabs.push(super::CommandTab {
+                plugin_id: id.into(),
+                title: format!("标签页 {id}"),
+                return_view: None,
+                icon: None,
+                badge: None,
+                badge_tone: None,
+            });
+        }
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    let drag = |v: &mut VisualTestContext, selector, dx: f32, cancel: bool| {
+        let start = v.debug_bounds(selector).unwrap().center();
+        let end = point(start.x + px(dx), start.y);
+        v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        draw(v);
+        if cancel {
+            v.simulate_keystrokes("escape");
+        }
+        v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        draw(v);
+    };
+    let first = visual.debug_bounds("plugin-tab:one").unwrap();
+    let last = visual.debug_bounds("plugin-tab:three").unwrap();
+    assert!((first.size.width - last.size.width).abs() <= px(1.));
+    let area = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
+    assert!(
+        (first.size.width - (area.size.width - px(9.)) / 4.).abs() <= px(1.),
+        "{first:?} {area:?}"
+    );
+    assert!(visual.debug_bounds("command-tab-add").unwrap().left() >= last.right());
+    drag(&mut visual, "sidebar-resize", 44., false);
+    let sidebar = visual.debug_bounds("sidebar-island").unwrap();
+    assert_eq!(sidebar.size.width, px(280.));
+    assert_eq!(
+        visual.debug_bounds("main-island").unwrap().left() - sidebar.right(),
+        px(GAP)
+    );
+    drag(&mut visual, "sidebar-resize", -132., true);
+    assert_eq!(
+        visual.debug_bounds("sidebar-island").unwrap().size.width,
+        px(280.)
+    );
+    drag(&mut visual, "sidebar-resize", -132., false);
+    assert!(visual.debug_bounds("sidebar-island").is_none());
+    assert!(visual.debug_bounds("expand-sidebar").is_some());
+    let assert_selection = |v: &mut VisualTestContext| {
+        assert_eq!(
+            v.debug_bounds("rail-selection").unwrap().center(),
+            v.debug_bounds("rail-item:command").unwrap().center()
+        );
+    };
+    assert_selection(&mut visual);
+    click(&mut visual, "expand-sidebar");
+    draw(&mut visual);
+    assert_selection(&mut visual);
+    assert_eq!(
+        visual.debug_bounds("sidebar-island").unwrap().size.width,
+        px(280.)
+    );
+    let reorder = |v: &mut VisualTestContext, a, b| {
+        let from = v.debug_bounds(a).unwrap().center();
+        let to = v.debug_bounds(b).unwrap().center();
+        v.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(
+            from + point(px(12.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        v.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        v.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        draw(v);
+        assert!(v.debug_bounds(a).unwrap().left() > v.debug_bounds(b).unwrap().left());
+    };
+    reorder(&mut visual, "plugin-tab:one", "plugin-tab:three");
+    click(&mut visual, "rail-item:bot_web");
+    draw(&mut visual);
+    assert!(visual.debug_bounds("bot-sidebar-placeholder").is_some());
+    assert!(
+        visual.debug_bounds("bot-web-toolbar").unwrap().bottom()
+            < visual.debug_bounds("bot-tabs").unwrap().top()
+    );
+    reorder(&mut visual, "plugin-tab:a", "plugin-tab:c");
+    visual.simulate_keystrokes("cmd-\\");
+    draw(&mut visual);
+    assert!(visual.debug_bounds("bot-sidebar-placeholder").is_none());
+    assert_eq!(
+        visual.debug_bounds("plugin-tab:a").unwrap().size.width,
+        px(210.)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut TestAppContext) {
+    use tether_plugins::SurfaceMode::{Card, Panel, Tab};
+    let root = tempfile::tempdir().unwrap();
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    for id in ["file-preview", "workspace-diff"] {
+        let dst = root.path().join(id);
+        fs::create_dir(&dst).unwrap();
+        for entry in fs::read_dir(bundled.join(id)).unwrap() {
+            let path = entry.unwrap().path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("py" | "toml")
+            ) {
+                fs::copy(&path, dst.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    fs::create_dir(root.path().join("file-preview/web")).unwrap();
+    fs::copy(
+        bundled.join("file-preview/web/index.html"),
+        root.path().join("file-preview/web/index.html"),
+    )
+    .unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Command, px(930.));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let preview = "file-preview";
+    let trigger = "plugin-header-action:file-preview:toggle_preview";
+    wait_for_plugin_element(&mut visual, trigger);
+    wait_for_plugin_element(
+        &mut visual,
+        "plugin-header-action:workspace-diff:toggle_diff",
+    );
+    let open = |v: &mut VisualTestContext, plugin, mode| {
+        plugin_call(
+            handle,
+            v,
+            plugin,
+            "ui.set_surface",
+            json!({"open":true,"mode":mode}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(v);
+    };
+    open(&mut visual, preview, Panel);
+    open(&mut visual, preview, Tab);
+    let native = handle
+        .update(&mut visual, |view, window, cx| {
+            assert_eq!(
+                view.plugin_webview_target(),
+                Some((preview, PluginSlot::CommandTab))
+            );
+            view.activate_command_tab(None, window, cx);
+            view.plugin_webview.clone()
+        })
+        .unwrap();
+    draw(&mut visual);
+    for (mode, width) in [(Card, 930.), (Panel, 930.), (Panel, 1600.), (Card, 1600.)] {
+        visual.simulate_resize(size(px(width), px(600.)));
+        draw(&mut visual);
+        open(&mut visual, "workspace-diff", mode);
+        let position = visual.debug_bounds(trigger).unwrap().center();
+        visual.simulate_mouse_down(position, MouseButton::Left, Default::default());
+        handle
+            .read_with(&visual, |view, _| {
+                let surface = view.right_surface().unwrap();
+                assert_eq!(
+                    (surface.plugin_id.as_str(), surface.mode),
+                    ("workspace-diff", mode)
+                );
+            })
+            .unwrap();
+        visual.simulate_mouse_up(position, MouseButton::Left, Default::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            draw(&mut visual);
+            let switched = handle
+                .read_with(&visual, |view, _| {
+                    assert!(view.plugins.active_command_tab.is_none());
+                    assert!(view
+                        .plugins
+                        .command_tabs
+                        .iter()
+                        .any(|t| t.plugin_id == preview));
+                    view.right_surface()
+                        .is_some_and(|s| s.plugin_id == preview && s.mode == mode)
+                })
+                .unwrap();
+            if switched {
+                break;
+            }
+            assert!(Instant::now() < deadline, "文件预览未沿用 {mode:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle
+            .read_with(&visual, |view, _| {
+                assert!(std::rc::Rc::ptr_eq(&native, &view.plugin_webview));
+                assert_eq!(
+                    view.plugin_webview_target(),
+                    (mode == Panel).then_some((preview, PluginSlot::RightPanel))
+                );
+                assert!(!view
+                    .plugins
+                    .visible
+                    .contains(&("workspace-diff".into(), mode.slot())));
+            })
+            .unwrap();
+    }
 }

@@ -336,6 +336,49 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(slots["kind"],"select")
         self.assertIn(slots["default"],[s["value"] for s in slots["options"]])
 
+    def test_manifest_card_surface_and_webview_boundary(self):
+        manifest = (BASE / "plugin.toml").read_text()
+        top, rest = manifest.split("[webview]", 1)
+        self.assertIn('slots = ["popover", "right_panel", "command_tab"]', top)
+        webview_section = rest.split("[[", 1)[0]
+        self.assertIn('slots = ["right_panel", "command_tab"]', webview_section)
+        self.assertNotIn('"popover"', webview_section)
+        self.assertIn('scope = "context"', top)
+        self.assertIn('requires = ["workspace"]', top)
+        self.assertIn('surfaces = ["card", "panel", "tab"]', top)
+
+    def test_popover_card_empty_and_with_recent_files(self):
+        plugin = Plugin()
+        plugin.roots["ws"] = self.root
+        plugin.bucket.tree_workspace_id = "ws"
+        empty_card = plugin.build_popover_card()
+        self.assertEqual(empty_card["kind"], "column")
+        hero = empty_card["children"][0]
+        self.assertEqual(hero["node_style"]["elevation"], "card")
+        self.assertTrue(hero["node_style"]["inner_highlight"])
+        self.assertEqual(hero["node_style"]["border_color"], "$border.highlight")
+        self.assertEqual(hero["node_style"]["gradient"]["from"], "$surface.island")
+        self.assertEqual(hero["node_style"]["gradient"]["to"], "$tint.soft")
+        self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(empty_card, ensure_ascii=False))
+
+        paths = [self.put(f"f{i}.py", "x" * (i + 10)) for i in range(5)]
+        for p in paths:
+            plugin.bucket.select(p, "ws")
+        plugin.bucket.tabs[paths[3]]["draft"] = "dirty"
+        card = plugin.build_popover_card()
+        self.assertEqual(card["children"][0]["children"][0]["children"][1]["value"], "f4.py")
+        badges = card["children"][0]["children"][1]["children"]
+        self.assertEqual([b["label"] for b in badges], ["PY", "14 B"])
+        recent_col = card["children"][1]
+        self.assertEqual(recent_col["key"], "fp-card-recent")
+        recent_rows = recent_col["children"][1:]
+        self.assertEqual(len(recent_rows), 3)
+        self.assertEqual(recent_rows[0]["action_id"], "card_select_file")
+        self.assertTrue(recent_rows[0]["popover_trigger"])
+        self.assertEqual(recent_rows[0]["payload"]["path"], str(paths[3]))
+        self.assertIn("● PY", json.dumps(recent_rows[0], ensure_ascii=False))
+        self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(card, ensure_ascii=False))
+
     def test_web_interactions(self):
         import subprocess
         subprocess.run(["node","tests/web_regression.js"],cwd=BASE,check=True,timeout=10)

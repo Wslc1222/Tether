@@ -71,6 +71,62 @@ class ProtocolTests(unittest.TestCase):
         self.send(id="open",method="ui.open_file",params=dict(path=str(path),anchor="L2-L4",**params))
         self.assertEqual(self.read(),dict(id="open",ok=True,result=dict(handled=handled)))
 
+    def test_surface_changed_card_renders_and_switches_recent_file(self):
+        self.opening(self.a, presentation="panel")
+        self.read("ui.set_right_panel")
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.web("ready")
+        self.payload()
+        self.web("open", path=str(self.b))
+        self.payload()
+        self.event("ui.surface_changed", entry_id="toggle_preview", mode="card", visible=True)
+        render = self.read("ui.render")
+        self.assertEqual(render["params"]["slot"], "popover")
+        root = render["params"]["root"]
+        self.assertEqual(root["key"], "file-preview-card-root")
+        self.assertEqual(root["children"][0]["children"][0]["children"][1]["value"], "b.md")
+        recent = root["children"][1]["children"][1]
+        self.assertEqual(recent["action_id"], "card_select_file")
+        self.assertEqual(recent["payload"]["path"], str(self.a))
+        self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(root, ensure_ascii=False))
+        self.send(id=render["id"], ok=True, result={})
+
+        self.event("ui.action", action_id="card_select_file", payload={"path": str(self.a)})
+        # 切换近期文件后刷新 popover 卡片并同步当前文档
+        switched_render = self.read("ui.render")
+        self.assertEqual(switched_render["params"]["slot"], "popover")
+        self.assertEqual(switched_render["params"]["root"]["children"][0]["children"][0]["children"][1]["value"], "a.py")
+        self.send(id=switched_render["id"], ok=True, result={})
+        self.assertEqual(self.payload()["document"]["name"], "a.py")
+
+        # toggle_preview 在 card 态打开时通过 ui.set_popover 关闭
+        self.event("ui.action", action_id="toggle_preview")
+        ask = self.read("app.get_state")
+        self.send(id=ask["id"], ok=True, result={
+            "active_view": "command",
+            "popover": {"plugin_id": "file-preview", "action_id": "toggle_preview", "mode": "docked", "pinned": True},
+            "right_surface": {"plugin_id": "file-preview", "entry_id": "toggle_preview", "mode": "card", "visible": True},
+        })
+        self.assertEqual(self.read("ui.set_popover")["params"], {"open": False})
+
+        # 卡片按钮可直接展开到 panel 或 tab
+        self.event("ui.action", action_id="card_open_tab")
+        self.assertTrue(self.read("ui.set_command_tab")["params"]["open"])
+        self.event("ui.surface_changed", entry_id="toggle_preview", mode="tab", visible=True)
+
+    def test_deactivate_ack_only_after_storing_the_last_edit(self):
+        self.opening(self.a, presentation="panel")
+        self.read("ui.set_right_panel")
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.web("ready")
+        doc = self.payload()["document"]
+        for path, expected in [(self.a, True), (self.b, False)]:
+            self.web("sync_draft.ack", id="deactivate:1", deactivating=True,
+                     entries=[dict(path=str(path), editSeq=1, revision=doc["revision"], content="last edit")])
+            self.assertEqual(self.payload("sync_draft.done")["ok"], expected)
+        self.web("ready")
+        self.assertEqual(self.payload()["draft"], "last edit")
+
     def test_consecutive_files_reuse_visible_panel_and_one_toggle_closes_it(self):
         context = dict(view="command", workspace_id="one", session_id="a")
         self.opening(self.a, context=context, presentation="panel")
@@ -263,6 +319,49 @@ class ProtocolTests(unittest.TestCase):
         self.event("ui.slot_state",slot="right_panel",visible=True)
         self.web("close",path=str(self.a))
         self.assertEqual(self.payload()["document"]["name"],"b.md")
+
+    def test_header_prefers_visible_business_surface_over_background_preview_tab(self):
+        self.opening(self.a, presentation="tab")
+        self.read("ui.set_command_tab")
+        self.event("ui.slot_state", slot="command_tab", visible=True)
+        self.web("ready")
+        self.read("ui.set_command_tab")
+        doc = self.payload()["document"]
+        self.web("draft", path=str(self.a), revision=doc["revision"], editSeq=1, content="未保存")
+        self.event("ui.slot_state", slot="command_tab", visible=False)
+
+        def toggle(**state):
+            self.event("ui.action", action_id="toggle_preview", source="header_action", slot=None)
+            request = self.read("app.get_state")
+            self.send(id=request["id"], ok=True, result={
+                "active_view": "command",
+                "command_tabs": [{"plugin_id": "file-preview", "active": False}],
+                **state,
+            })
+
+        toggle(right_surface={"plugin_id": "workspace-diff", "mode": "card", "visible": True},
+               popover={"plugin_id": "mobile-bridge", "mode": "overlay"})
+        self.assertEqual(self.read("ui.set_surface")["params"],
+                         {"entry_id": "toggle_preview", "open": True, "mode": "card"})
+        self.event("ui.slot_state", slot="popover", visible=True)
+        self.assertEqual(self.read("ui.render")["params"]["root"]["key"], "file-preview-card-root")
+        self.event("ui.slot_state", slot="popover", visible=False)
+        toggle(right_surface={"plugin_id": "usage-panel", "mode": "panel", "visible": True},
+               right_panel={"plugin_id": "usage-panel", "open": True, "mode": "docked"})
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
+        self.assertEqual(self.payload()["draft"], "未保存")
+        self.assertEqual(self.a.read_text(), "old")
+
+    def test_system_popover_alone_does_not_override_background_tab(self):
+        self.event("ui.action", action_id="toggle_preview")
+        request = self.read("app.get_state")
+        self.send(id=request["id"], ok=True, result={
+            "active_view": "command", "right_surface": None,
+            "popover": {"plugin_id": "mobile-bridge", "mode": "overlay"},
+            "right_panel": {"open": False, "plugin_id": "usage-panel"},
+            "command_tabs": [{"plugin_id": "file-preview", "active": False}],
+        })
+        self.assertTrue(self.read("ui.set_command_tab")["params"]["focus"])
 
     def test_updates_and_toggle(self):
         self.event("ui.action",action_id="toggle_preview")

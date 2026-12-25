@@ -243,6 +243,7 @@ bots_config_path="$sandbox_dir/bots.json"
 
 env_args=(
     "TETHER_PLUGINS_DIR=$plugins_dir"
+    "TETHER_PREFS_ISOLATED=1"
     "TETHER_DB_PATH=$db_path"
     "TETHER_PLUGIN_SETTINGS_PATH=$plugin_settings_path"
     "TETHER_BOTS_CONFIG_PATH=$bots_config_path"

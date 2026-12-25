@@ -73,7 +73,7 @@ impl TetherWindow {
                                 if view.panel_open() {
                                     view.dismiss_visible_panel(cx);
                                 } else {
-                                    view.plugins.panel_plugin = None;
+                                    view.plugins.right.panel_plugin = None;
                                     view.set_plugin_panel_open(true, cx);
                                 }
                             }))
@@ -418,6 +418,7 @@ impl TetherWindow {
                 PluginSlot::MainView => "主视图",
                 PluginSlot::CommandTab => "指挥台标签页",
                 PluginSlot::MainHeader => "主顶栏",
+                PluginSlot::HeaderTools => "顶栏工具",
                 PluginSlot::Popover => "浮卡",
                 PluginSlot::RightPanel => "右侧面板",
                 PluginSlot::SettingsSection => "设置",

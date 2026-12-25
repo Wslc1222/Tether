@@ -7,7 +7,7 @@ use crate::{
     runner::{PluginTurnEvent, RegisteredRunners},
     settings::PluginSettingsStore,
     ui::{BadgeState, PluginSlot, SetPopoverParams, StatusItem, UiNode},
-    HeaderActionMode, PluginManifest,
+    PluginManifest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -939,6 +939,18 @@ pub(super) async fn dispatch_shared(
             }
             Ok(json!({ "ok": true }))
         }
+        "ui.set_surface" => {
+            if !params.is_object() {
+                return Err(RpcError::invalid_params("形态参数必须为对象"));
+            }
+            let mut request: crate::SetSurfaceParams = parse(params)?;
+            let entry = ctx.manifest.resolve_surface(&request)?;
+            request.entry_id = Some(entry.id.clone());
+            let mode = request
+                .mode
+                .unwrap_or_else(|| entry.surface_modes(&ctx.manifest.slots)[0]);
+            ctx.surface_event(method, mode.kind(), json!(request)).await
+        }
         "ui.set_command_tab" if !ctx.manifest.slots.contains(&PluginSlot::CommandTab) => {
             Err(RpcError::new("forbidden", "插件未声明 command_tab 槽位"))
         }
@@ -963,7 +975,9 @@ pub(super) async fn dispatch_shared(
                     .header_actions
                     .iter()
                     .find(|action| {
-                        action.mode == HeaderActionMode::Popover
+                        action
+                            .surface_modes(&ctx.manifest.slots)
+                            .contains(&crate::SurfaceMode::Card)
                             && params.action_id.as_ref().is_none_or(|id| &action.id == id)
                     })
                     .ok_or_else(|| RpcError::invalid_params("未找到本插件对应的浮卡动作"))?;

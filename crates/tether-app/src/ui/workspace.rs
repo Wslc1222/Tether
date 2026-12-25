@@ -683,7 +683,8 @@ impl TetherWindow {
                                 .flex_shrink_0(),
                             )
                             .child(
-                                Label::new(workspace.name.clone())
+                                Label::new(workspace.name.replace(['\r', '\n'], " "))
+                                    .whitespace_nowrap()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()

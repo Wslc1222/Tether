@@ -13,7 +13,32 @@ from containers import archive, database
 from fs_tree import browse, digest, inside, parse_anchor, save
 from previewers import IMAGES, parse_source, preview
 
-PANEL, TAB = "right_panel", "command_tab"
+PANEL, TAB, POPOVER = "right_panel", "command_tab", "popover"
+
+
+def file_size_label(size):
+    if size < 1024:
+        return f"{size} B"
+    if size < 1048576:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / 1048576:.1f} MiB"
+
+
+def file_kind_meta(path):
+    suffix = path.suffix.lower().lstrip(".")
+    label = (suffix or "FILE").upper()
+    if suffix in ("md", "mdx", "txt", "docx", "pdf", "rtf"):
+        return "file-text", label, "accent"
+    if suffix in IMAGES or suffix in ("svg", "ico", "bmp"):
+        return "image", label, "info"
+    if suffix in ("zip", "tar", "gz", "tgz", "bz2", "xz", "7z"):
+        return "archive", label, "warning"
+    if suffix in ("csv", "tsv", "xlsx", "sqlite", "db"):
+        return "layers", label, "info"
+    if suffix in ("py", "rs", "js", "ts", "tsx", "jsx", "json", "jsonl", "toml", "yaml", "yml",
+                  "html", "htm", "css", "sh", "go", "java", "c", "cpp", "h", "hpp", "swift", "sql"):
+        return "file-diff", label, "accent"
+    return "file-text", label, "muted"
 
 
 def scope_for(context):
@@ -105,6 +130,8 @@ class Plugin:
         self.generation = 0
         self.hidden = False
         self.document = None
+        self.popover_visible = False
+        self.surface_mode = None
 
     @property
     def tree_root(self):
@@ -203,6 +230,251 @@ class Plugin:
             self.release()
             self.document = None
         self.trim()
+        self.sync_popover()
+
+    def _display_path(self, path, workspace_id):
+        root = self.roots.get(workspace_id)
+        if root:
+            try:
+                return str(path.relative_to(root))
+            except ValueError:
+                pass
+        return str(path)
+
+    def _file_size(self, path):
+        try:
+            return file_size_label(path.stat().st_size)
+        except OSError:
+            return "不可用"
+
+    def build_popover_card(self):
+        current = self.bucket.current
+        tabs = list(self.bucket.tabs.items())
+        children = []
+
+        # 当前文件立体摘要卡
+        hero_style = {
+            "padding": [10, 12],
+            "radius": 10,
+            "elevation": "card",
+            "border_width": 1,
+            "border_color": "$border.highlight",
+            "inner_highlight": True,
+            "gradient": {"from": "$surface.island", "to": "$tint.soft", "angle_deg": 135},
+            "transition": {"duration": "fast", "easing": "ease"},
+        }
+        if current and current in self.bucket.tabs:
+            tab = self.bucket.tabs[current]
+            icon_name, type_label, tone = file_kind_meta(current)
+            size_text = self._file_size(current)
+            rel_path = self._display_path(current, tab.get("workspace_id"))
+            badges = [
+                {"kind": "badge", "label": type_label, "tone": tone},
+                {"kind": "badge", "label": size_text, "tone": "muted"},
+            ]
+            if "draft" in tab:
+                badges.append({"kind": "badge", "label": "未保存", "tone": "warning", "dot": True})
+            elif tab.get("read_only"):
+                badges.append({"kind": "badge", "label": "只读", "tone": "muted"})
+            hero_children = [
+                {
+                    "kind": "row",
+                    "gap": "xs",
+                    "align": "center",
+                    "children": [
+                        {"kind": "icon", "name": icon_name, "tone": tone, "size": 15},
+                        {
+                            "kind": "text",
+                            "value": current.name,
+                            "style": "strong",
+                            "truncate": True,
+                            "max_lines": 1,
+                            "node_style": {"flex_grow": 1, "min_width": 0},
+                        },
+                    ],
+                },
+                {"kind": "row", "gap": "xs", "align": "center", "wrap": True, "children": badges},
+                {
+                    "kind": "text",
+                    "value": rel_path,
+                    "style": "caption",
+                    "tone": "muted",
+                    "truncate": True,
+                    "max_lines": 1,
+                },
+            ]
+        else:
+            ws_name = self.tree_root.name if self.tree_root else "当前工作区"
+            hero_children = [
+                {
+                    "kind": "row",
+                    "gap": "xs",
+                    "align": "center",
+                    "children": [
+                        {"kind": "icon", "name": "folder-open", "tone": "accent", "size": 15},
+                        {
+                            "kind": "text",
+                            "value": ws_name,
+                            "style": "strong",
+                            "truncate": True,
+                            "max_lines": 1,
+                        },
+                    ],
+                },
+                {
+                    "kind": "text",
+                    "value": "尚未选中文件，展开完整预览可浏览工作区目录",
+                    "style": "caption",
+                    "tone": "muted",
+                    "max_lines": 1,
+                    "truncate": True,
+                },
+            ]
+        children.append({
+            "kind": "box",
+            "key": "fp-card-hero",
+            "direction": "column",
+            "gap": "xs",
+            "node_style": hero_style,
+            "children": hero_children,
+        })
+
+        # 近期文件快捷切换（最多展示 3 项其他已打开文件，保持零上下滚动）
+        others = [(p, t) for p, t in reversed(tabs) if p != current][:3]
+        if others:
+            recent_rows = []
+            for idx, (path, tab) in enumerate(others):
+                icon_name, type_label, tone = file_kind_meta(path)
+                meta_text = f"● {type_label}" if "draft" in tab else self._file_size(path)
+                recent_rows.append({
+                    "kind": "box",
+                    "key": f"fp-card-recent-{idx}",
+                    "direction": "row",
+                    "align": "center",
+                    "justify": "between",
+                    "gap": "xs",
+                    "action_id": "card_select_file",
+                    "payload": {"path": str(path)},
+                    "popover_trigger": True,
+                    "tooltip": str(path),
+                    "node_style": {
+                        "padding": [5, 8],
+                        "radius": 7,
+                        "bg": "$surface.island",
+                        "border_width": 1,
+                        "border_color": "$border.hairline",
+                        "hover": {
+                            "bg": "$tint.soft",
+                            "border_color": "$border.highlight",
+                            "translate_y": -1,
+                        },
+                        "transition": {"duration": "fast", "easing": "ease"},
+                    },
+                    "children": [
+                        {
+                            "kind": "row",
+                            "gap": "xs",
+                            "align": "center",
+                            "grow": True,
+                            "children": [
+                                {"kind": "icon", "name": icon_name, "tone": tone, "size": 13},
+                                {
+                                    "kind": "text",
+                                    "value": path.name,
+                                    "truncate": True,
+                                    "max_lines": 1,
+                                    "node_style": {"flex_grow": 1, "min_width": 0},
+                                },
+                            ],
+                        },
+                        {
+                            "kind": "text",
+                            "value": meta_text,
+                            "style": "caption",
+                            "tone": "warning" if "draft" in tab else "muted",
+                            "max_lines": 1,
+                        },
+                    ],
+                })
+            children.append({
+                "kind": "column",
+                "key": "fp-card-recent",
+                "gap": "xs",
+                "children": [
+                    {
+                        "kind": "row",
+                        "align": "center",
+                        "justify": "between",
+                        "children": [
+                            {"kind": "text", "value": "近期文件", "style": "caption", "tone": "muted"},
+                            {"kind": "badge", "label": str(len(tabs)), "tone": "muted"},
+                        ],
+                    },
+                    *recent_rows,
+                ],
+            })
+
+        # 快捷操作与下拉横条引导
+        children.append({
+            "kind": "row",
+            "key": "fp-card-actions",
+            "gap": "xs",
+            "children": [
+                {
+                    "kind": "button",
+                    "key": "fp-card-open-panel",
+                    "label": "完整预览",
+                    "icon": "panel-right",
+                    "tone": "primary",
+                    "size": "sm",
+                    "full_width": True,
+                    "action_id": "card_open_panel",
+                    "node_style": {"flex_grow": 1},
+                },
+                {
+                    "kind": "button",
+                    "key": "fp-card-open-tab",
+                    "label": "全宽标签",
+                    "icon": "maximize-2",
+                    "tone": "secondary",
+                    "size": "sm",
+                    "action_id": "card_open_tab",
+                },
+            ],
+        })
+        children.append({
+            "kind": "row",
+            "key": "fp-card-guide",
+            "gap": "xs",
+            "align": "center",
+            "justify": "center",
+            "node_style": {"padding": [2, 0, 0, 0]},
+            "children": [
+                {"kind": "icon", "name": "chevron-down", "tone": "muted", "size": 12},
+                {
+                    "kind": "text",
+                    "value": "向下拉横条进入完整 WebView 预览",
+                    "style": "caption",
+                    "tone": "muted",
+                    "truncate": True,
+                    "max_lines": 1,
+                },
+            ],
+        })
+
+        return {
+            "kind": "column",
+            "key": "file-preview-card-root",
+            "gap": "sm",
+            "children": children,
+        }
+
+    def render_popover(self):
+        self.call("ui.render", slot=POPOVER, root=self.build_popover_card())
+
+    def sync_popover(self):
+        if self.popover_visible:
+            self.render_popover()
 
     def collapse(self, old):
         self.slot_op_id += 1
@@ -422,20 +694,34 @@ class Plugin:
     def toggle(self, frame):
         state = frame.get("result") or {}
         panel = state.get("right_panel") or {}
+        popover = state.get("popover") or {}
+        right_surface = state.get("right_surface") or {}
         view = self.focus.get("view") or state.get("active_view")
         if state.get("active_view", view) != view:
             return
-        if self.slot == PANEL or (panel.get("open") and panel.get("plugin_id") == "file-preview"
-                                  and self.visible_scope in (None, self.active_scope)):
+        # right_surface 只投影业务区。旧 popover 还可能是左下角系统浮卡。
+        mode = right_surface.get("mode") if right_surface.get("visible") else None
+        owner = right_surface.get("plugin_id")
+        panel_open = mode == "panel" or panel.get("open")
+        panel_owner = owner if mode == "panel" else panel.get("plugin_id")
+        if (mode == "card" and owner == "file-preview"
+                or not mode and popover.get("plugin_id") == "file-preview"):
+            self.popover_visible = False
+            self.call("ui.set_popover", open=False)
+        elif mode == "card":
+            self.call("ui.set_surface", entry_id="toggle_preview", open=True, mode="card")
+        elif (panel_open and panel_owner == "file-preview" and self.visible_scope in (None, self.active_scope)
+              or not panel_open and self.slot == PANEL):
             self.visible_slot = PANEL
             self.collapse(self.active_scope)
-        elif view == "command" and self.command_tab_scope in (None, self.active_scope) and any(
+        elif not panel_open and view == "command" and self.command_tab_scope in (None, self.active_scope) and any(
                 t["plugin_id"] == "file-preview" for t in state.get("command_tabs", [])):
             self.show(TAB)
         else:
             if not self.bucket.current:
                 self.bucket.tree_workspace_id = self.focus.get("workspace_id")
-            self.show(PANEL, inspector=view != "command")
+            self.show(PANEL, moving=self.visible_slot == TAB and self.visible_scope == self.active_scope,
+                      inspector=view != "command" or panel.get("role") == "inspector")
 
     def publish(self):
         tab = self.bucket.tabs.get(self.bucket.current, {})
@@ -495,6 +781,7 @@ class Plugin:
     def refresh(self, document=None, update_header=True):
         self.release()
         self.document = None
+        self.sync_popover()
         if not self.ready or not self.slot:
             return
         if self.slot == TAB and update_header and not (
@@ -605,6 +892,13 @@ class Plugin:
                     if target == path and before != (tab.get("draft"), tab.get("conflict", False)):
                         current_changed = True
                 if action == "sync_draft.ack":
+                    if m.get("deactivating"):
+                        accepted = bucket is not None and all(
+                            Path(e["path"]) in bucket.tabs and
+                            bucket.tabs[Path(e["path"])].get("syncedSeq", -1) >= e["editSeq"]
+                            for e in entries)
+                        self.post(type="sync_draft.done", scope=scope, id=m["id"], ok=accepted)
+                        return
                     self.finish_sync(m["id"], scope)
                     if (current_changed and scope == self.active_scope == self.visible_scope
                             and self.ready and self.slot and self.visible_slot):
@@ -732,6 +1026,7 @@ class Plugin:
                     self.refresh()
                 else:
                     self.show(slot, inspector=inspector)
+                self.sync_popover()
         elif event == "app.focus_changed":
             self.apply_focus(p)
         elif event == "core.session_updated":
@@ -770,6 +1065,27 @@ class Plugin:
                         self.evict("command:" + session)
             if previous != (self.tree_root, self.roots.get(bound_id)) or "settings" in p:
                 self.refresh()
+        elif event == "ui.surface_changed":
+            entry_id = p.get("entry_id")
+            mode = p.get("mode")
+            visible = bool(p.get("visible"))
+            if entry_id == "toggle_preview":
+                if mode == "card":
+                    self.popover_visible = visible
+                    if visible:
+                        self.surface_mode = "card"
+                        self.render_popover()
+                    elif self.surface_mode == "card":
+                        self.surface_mode = None
+                elif mode in ("panel", "tab"):
+                    if visible:
+                        self.surface_mode = mode
+                    elif self.surface_mode == mode:
+                        self.surface_mode = None
+        elif event == "ui.slot_state" and p["slot"] == POPOVER:
+            self.popover_visible = bool(p.get("visible"))
+            if self.popover_visible:
+                self.render_popover()
         elif event == "ui.slot_state" and p["slot"] in (TAB, PANEL):
             slot = p["slot"]
             flight = self.slot_in_flight
@@ -825,9 +1141,28 @@ class Plugin:
             self.slot_op_id += 1
             operation = self.slot_op_id
             self.call("app.get_state", lambda reply: self.toggle(reply) if operation == self.slot_op_id else None)
+        elif event == "ui.action" and p["action_id"] == "card_select_file":
+            raw_path = (p.get("payload") or {}).get("path")
+            if raw_path:
+                target = Path(raw_path)
+                if target in self.bucket.tabs:
+                    self.bucket.select(target, self.bucket.tabs[target]["workspace_id"])
+                    if self.slot and self.ready:
+                        self.refresh()
+                    else:
+                        self.sync_popover()
+        elif event == "ui.action" and p["action_id"] == "card_open_panel":
+            if not self.bucket.current:
+                self.bucket.tree_workspace_id = self.focus.get("workspace_id")
+            self.show(PANEL, inspector=self.focus.get("view", "command") != "command")
+        elif event == "ui.action" and p["action_id"] == "card_open_tab":
+            if not self.bucket.current:
+                self.bucket.tree_workspace_id = self.focus.get("workspace_id")
+            self.show(TAB)
         elif event == "webview.message":
             self.message(p["payload"])
         elif event == "host.shutdown":
+            self.popover_visible = False
             self.release()
             return True
 

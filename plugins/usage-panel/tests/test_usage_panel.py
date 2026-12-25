@@ -74,26 +74,36 @@ class UsagePanelTests(unittest.TestCase):
     def test_initial_query_and_late_reply_do_not_override_newer_focus(self):
         self.panel.handle("app.focus_changed", focus(runners=("beta", "alpha", "beta")))
         root = self.root()
-        self.assertEqual([node["children"][0]["children"][0]["value"]
-                          for node in root if node["kind"] == "column"], ["beta", "alpha", "other"])
-        self.assertEqual(root[2]["children"][0]["children"][1]["label"], "Pro")
-        self.assertEqual(root[2]["children"][1]["children"][0]["children"][0]["value_label"], "80%")
+        cards = [node for node in root if node.get("key", "").startswith("quota-card-")]
+        self.assertEqual([node["children"][0]["children"][0]["value"] for node in cards],
+                         ["beta", "alpha"])
+        self.assertEqual(cards[0]["children"][0]["children"][1]["label"], "Pro")
+        self.assertEqual(cards[0]["children"][1]["variant"], "meter")
+        self.assertEqual(cards[0]["children"][1]["items"][0]["value_label"], "80%")
         self.assertEqual(root[0]["children"][2]["action_id"], "refresh_accounts")
         self.reply(focus("command"))
         self.assertEqual(root[1]["selected"], "quota")
         self.assertEqual(self.frames(), [])
 
+    def walk(self, node):
+        yield node
+        for child in node.get("children", []):
+            yield from self.walk(child)
+
     def test_member_usage_and_command_footer_follow_different_sessions(self):
         self.reply(focus("member"))
-        self.assertEqual(self.root()[2]["value"], "60%")
+        stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
+        self.assertEqual(stats[0]["value"], "60%")
         self.panel.handle("app.changed", {"app": {"active_session_id": None}})
         self.assertEqual(self.frames(), [{"event": "ui.set_status_items", "params": {"items": []}}])
         self.panel.handle("core.session_updated", {"session": session("member", "alpha", 81)})
-        self.assertEqual(self.root()[2]["value"], "81%")
+        stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
+        self.assertEqual(stats[0]["value"], "81%")
         self.panel.handle("core.session_deleted", {"session_id": "member"})
         self.assertEqual(self.root()[1]["selected"], "quota")
         self.panel.handle("app.focus_changed", focus("command"))
-        self.assertEqual(self.root()[2]["value"], "10%")
+        stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
+        self.assertEqual(stats[0]["value"], "10%")
 
     def test_refresh_in_progress_does_not_force_quota_after_switch(self):
         self.reply(focus())
@@ -107,7 +117,8 @@ class UsagePanelTests(unittest.TestCase):
         self.root()
         for request in requests:
             self.panel.handle_reply({"id": request["id"], "ok": True, "result": {}})
-            self.assertEqual(self.root()[2]["value"], "60%")
+            stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
+            self.assertEqual(stats[0]["value"], "60%")
 
     def test_hidden_popover_uses_latest_focus_when_reopened(self):
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": False})
@@ -115,7 +126,8 @@ class UsagePanelTests(unittest.TestCase):
         self.panel.handle("app.focus_changed", focus(runners=("alpha",)))
         self.assertEqual(self.frames(), [])
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": True})
-        self.assertEqual(self.root()[2]["children"][0]["children"][0]["value"], "alpha")
+        cards = [node for node in self.root() if node.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards[0]["children"][0]["children"][0]["value"], "alpha")
 
     def test_empty_session_shortcut_and_close(self):
         self.reply(focus("command"))
@@ -124,7 +136,10 @@ class UsagePanelTests(unittest.TestCase):
         root = self.root()
         self.assertEqual(root[2]["kind"], "empty_state")
         self.assertFalse(any(node["kind"] == "key_value" for node in root))
-        self.panel.handle("ui.action", root[-1])
+        self.assertEqual(root[-1]["action_id"], "open_analytics")
+        self.assertEqual(root[-1]["label"], "打开会话用量分析")
+        quota_btn = next(node for node in root if node.get("label") == "查看执行器额度")
+        self.panel.handle("ui.action", quota_btn)
         self.assertEqual(self.root()[1]["selected"], "quota")
         self.panel.handle("ui.action", root[0]["children"][-1])
         self.assertEqual(self.frames(), [{"event": "ui.set_popover", "params": {"open": False}}])
@@ -137,16 +152,23 @@ class UsagePanelTests(unittest.TestCase):
             "last_turn": {"input_tokens": 100, "cached_input_tokens": 88},
             "last_turn_metrics": {"ttft_ms": 1180, "output_tps": 48.2},
         }})
-        tabs = self.root()[1]
+        root = self.root()
+        tabs = root[1]
         self.assertEqual([opt["label"] for opt in tabs["options"]], ["上下文", "缓存", "性能", "额度"])
         self.assertEqual([item["id"] for item in self.footer if item["active"]], ["context"])
+        self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "ring"
+                            for n in self.walk({"kind": "root", "children": root})))
+        self.assertEqual(root[-1]["label"], "打开会话用量分析")
         self.panel.handle("ui.action", {"action_id": tabs["action_id"], "payload": {"value": "perf"}})
         root = self.root()
         self.assertEqual([item["id"] for item in self.footer if item["active"]], ["perf"])
         self.assertEqual([card["children"][0]["value"] for card in root[2]["children"]], ["1.18s", "48.2"])
         self.panel.handle("ui.action", self.footer[1])
-        self.assertEqual(self.root()[1]["selected"], "cache")
+        cache_root = self.root()
+        self.assertEqual(cache_root[1]["selected"], "cache")
         self.assertEqual([item["id"] for item in self.footer if item["active"]], ["cache"])
+        self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "ring"
+                            for n in self.walk({"kind": "root", "children": cache_root})))
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": False})
         self.assertFalse(any(item["active"] for item in self.frames()[0]["params"]["items"]))
 
@@ -168,13 +190,22 @@ class UsagePanelTests(unittest.TestCase):
         self.assertIn("5 小时", capsule["tooltip"])
         self.assertIn("2m 后重置", capsule["tooltip"])
         self.panel.handle("ui.action", capsule)
-        grid = self.root()[2]["children"][1]
+        root = self.root()
         self.assertTrue(self.footer[-1]["active"])
-        self.assertEqual(grid["columns"], 2)
-        bars = [card["children"][0] for card in grid["children"]]
-        self.assertTrue(all(bar["variant"] == "bar" and "color" not in bar for bar in bars))
-        self.assertNotEqual(bars[0]["label"], bars[1]["label"])
-        self.assertEqual([bar["tone"] for bar in bars], ["warning", "danger", "info", "danger"])
+        card = next(n for n in root if n.get("key") == "quota-card-other")
+        self.assertEqual(card["node_style"]["border_color"], "$status.error")
+        meter = card["children"][1]
+        self.assertEqual(meter["kind"], "chart")
+        self.assertEqual(meter["variant"], "meter")
+        self.assertEqual([item["color"] for item in meter["items"]],
+                         ["$status.warning", "$status.error"])
+        self.assertEqual([item["value_label"] for item in meter["items"]],
+                         ["20%", "5%"])
+        self.assertNotEqual(meter["items"][0]["title"], meter["items"][1]["title"])
+        self.panel.handle("ui.action", {"action_id": "quota_page", "payload": {"delta": 1}})
+        card = next(n for n in self.root() if n.get("key") == "quota-card-other")
+        self.assertEqual([(item["value_label"], item["color"]) for item in card["children"][1]["items"]],
+                         [("92%", "$accent"), ("0%", "$status.error")])
 
     def tab(self):
         frames = [f for f in self.frames() if f["params"].get("slot") == "command_tab"]
@@ -280,13 +311,15 @@ class UsagePanelTests(unittest.TestCase):
         self.panel.handle("ui.action", {"action_id": "analysis_days", "payload": {"value": "0"}})
         nodes = self.tab()
         self.assertEqual(sum(n.get("action_id") == "analysis_session" for n in nodes), 20)
-        self.assertEqual(sum(n["kind"] == "progress" and n.get("label", "").count("-") == 2 for n in nodes), 14)
+        daily_bar = next(n for n in nodes if n.get("key") == "analysis-daily-bar")
+        self.assertEqual(len(daily_bar["groups"]), 14)
         for section in ("ranking", "daily"):
             self.panel.handle("ui.action", next(n for n in nodes if n.get("label") == "下一页"
                                                 and n["payload"]["section"] == section))
             nodes = self.tab()
         self.assertEqual(sum(n.get("action_id") == "analysis_session" for n in nodes), 1)
-        self.assertEqual(sum(n["kind"] == "progress" and n.get("label", "").count("-") == 2 for n in nodes), 7)
+        daily_bar = next(n for n in nodes if n.get("key") == "analysis-daily-bar")
+        self.assertEqual(len(daily_bar["groups"]), 7)
 
 
 DAY = 86_400_000
@@ -589,3 +622,401 @@ class LedgerTests(unittest.TestCase):
                                  limits=[dict(id="short", window_minutes=300, used_percent=50)]))
         near = book.analyze_account_deltas(1, self.now)[short_key]
         self.assertEqual(near["delta"], -30)
+
+
+COLOR_TOKENS = {
+    "$canvas",
+    "$surface.island",
+    "$surface.elevated",
+    "$surface.inset",
+    "$surface.soft",
+    "$tint.soft",
+    "$tint.selected",
+    "$accent",
+    "$accent.fg",
+    "$accent.text",
+    "$border.hairline",
+    "$border.highlight",
+    "$text.primary",
+    "$text.secondary",
+    "$status.ok",
+    "$status.warning",
+    "$status.error",
+}
+NODE_STYLE_KINDS = {
+    "box", "card", "section", "row", "column", "grid",
+    "text", "badge", "button", "stat", "progress", "chart", "vector",
+}
+NODE_STYLE_KEYS = {
+    "padding", "margin", "gap", "width", "height", "min_width", "max_width",
+    "min_height", "max_height", "flex_grow", "flex_shrink", "position",
+    "top", "right", "bottom", "left", "overflow", "bg", "border_color",
+    "text_color", "elevation", "opacity", "gradient", "radius", "border_width",
+    "inner_highlight", "hover", "active", "transition",
+}
+INTERACTION_KEYS = {"bg", "border_color", "text_color", "elevation", "opacity", "translate_x", "translate_y"}
+ELEVATIONS = {"none", "card", "raised", "floating"}
+
+
+def validate_color(color, test_case):
+    test_case.assertIn(color, COLOR_TOKENS, f"必须使用语义 ColorToken，收到: {color!r}")
+
+
+def validate_node_style(style, test_case):
+    test_case.assertIsInstance(style, dict)
+    test_case.assertTrue(set(style) <= NODE_STYLE_KEYS, f"未知 node_style 字段: {set(style) - NODE_STYLE_KEYS}")
+    for key in ("bg", "border_color", "text_color"):
+        if style.get(key) is not None:
+            validate_color(style[key], test_case)
+    if style.get("gradient") is not None:
+        grad = style["gradient"]
+        test_case.assertEqual(set(grad), {"from", "to", "angle_deg"})
+        validate_color(grad["from"], test_case)
+        validate_color(grad["to"], test_case)
+        test_case.assertTrue(-360 <= grad["angle_deg"] <= 360)
+    if style.get("elevation") is not None:
+        test_case.assertIn(style["elevation"], ELEVATIONS)
+    if style.get("inner_highlight") is not None:
+        test_case.assertIsInstance(style["inner_highlight"], bool)
+    if style.get("transition") is not None:
+        tr = style["transition"]
+        test_case.assertEqual(set(tr), {"duration", "easing"})
+        test_case.assertIn(tr["duration"], {"fast", "normal", "slow"})
+        test_case.assertIn(tr["easing"], {"ease", "spring"})
+    for state_key in ("hover", "active"):
+        if style.get(state_key) is not None:
+            inter = style[state_key]
+            test_case.assertTrue(set(inter) <= INTERACTION_KEYS)
+            for ck in ("bg", "border_color", "text_color"):
+                if inter.get(ck) is not None:
+                    validate_color(inter[ck], test_case)
+            if inter.get("elevation") is not None:
+                test_case.assertIn(inter["elevation"], ELEVATIONS)
+
+
+def validate_chart(node, test_case):
+    variant = node["variant"]
+    if variant == "ring":
+        test_case.assertTrue(set(node) <= {"kind", "variant", "key", "node_style", "value", "color",
+                                           "ring_width", "size", "value_label", "subtitle"})
+        test_case.assertTrue(0.0 <= node["value"] <= 1.0)
+        validate_color(node["color"], test_case)
+        if node.get("size") is not None:
+            test_case.assertTrue(1 <= node["size"] <= 4096)
+        if node.get("ring_width") is not None:
+            test_case.assertTrue(1 <= node["ring_width"] <= 128)
+    elif variant == "bar":
+        test_case.assertTrue(set(node) <= {"kind", "variant", "key", "node_style", "groups",
+                                           "stacked", "height", "max_value"})
+        groups = node["groups"]
+        test_case.assertTrue(1 <= len(groups) <= 256)
+        total_series = 0
+        for group in groups:
+            test_case.assertEqual(set(group), {"label", "series"})
+            test_case.assertTrue(1 <= len(group["series"]) <= 256)
+            total_series += len(group["series"])
+            for seg in group["series"]:
+                test_case.assertTrue(set(seg) <= {"label", "value", "color"})
+                test_case.assertTrue(0 <= seg["value"] <= 1_000_000_000)
+                validate_color(seg["color"], test_case)
+        test_case.assertLessEqual(total_series, 256)
+    elif variant == "sparkline":
+        test_case.assertTrue(set(node) <= {"kind", "variant", "key", "node_style", "points",
+                                           "color", "area", "height"})
+        points = node["points"]
+        test_case.assertTrue(2 <= len(points) <= 256)
+        for pt in points:
+            test_case.assertTrue(-1_000_000_000 <= pt <= 1_000_000_000)
+        validate_color(node["color"], test_case)
+    elif variant == "meter":
+        test_case.assertTrue(set(node) <= {"kind", "variant", "key", "node_style", "items"})
+        items = node["items"]
+        test_case.assertTrue(1 <= len(items) <= 256)
+        for item in items:
+            test_case.assertTrue(set(item) <= {"title", "value", "color", "value_label", "reset"})
+            test_case.assertTrue(0.0 <= item["value"] <= 1.0)
+            validate_color(item["color"], test_case)
+    else:
+        test_case.fail(f"未知 chart variant: {variant!r}")
+
+
+def validate_tree(root, test_case):
+    nodes = [root]
+    index = 0
+    while index < len(nodes):
+        node = nodes[index]
+        index += 1
+        kind = node["kind"]
+        if "node_style" in node and node["node_style"] is not None:
+            test_case.assertIn(kind, NODE_STYLE_KINDS, f"{kind} 不允许携带 node_style")
+            validate_node_style(node["node_style"], test_case)
+        if kind == "chart":
+            validate_chart(node, test_case)
+        if kind == "text" and node.get("style") is not None:
+            test_case.assertIsInstance(node["style"], str)
+        nodes.extend(node.get("children", []))
+    return nodes
+
+
+class SurfaceAndSchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.panel = usage.UsagePanel()
+        self.addCleanup(lambda: self.panel.ledger.db.close())
+        self.output = io.StringIO()
+        redirect = redirect_stdout(self.output)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+        now = int(usage.time.time() * 1000)
+        self.panel.handle("host.init", {
+            "protocol_version": 3,
+            "app": {"active_view": "command", "active_session_id": "s1"},
+            "settings": {"default_analysis_days": "7"},
+            "snapshot": {
+                "sessions": [{
+                    "id": "s1", "title": "示例会话", "runner_id": "alpha", "workspace_id": "w1",
+                    "usage": {
+                        "updated_at_ms": now - DAY,
+                        "context": {"used_tokens": 45000, "window_tokens": 100000},
+                        "last_turn": {"input_tokens": 10000, "cached_input_tokens": 7500, "output_tokens": 800},
+                        "last_turn_metrics": {"ttft_ms": 620, "output_tps": 52.3},
+                        "session_total": {"input_tokens": 20000, "cached_input_tokens": 12000,
+                                          "output_tokens": 2000, "total_tokens": 22000},
+                    },
+                }],
+                "workspaces": [{"id": "w1", "name": "工作区一"}],
+                "runners": [{"id": "alpha", "display_name": "Alpha", "available": True}],
+                "accounts": [{"runner_id": "alpha", "state": "ok", "plan": {"label": "Pro"},
+                              "limits": [{"id": "week", "label": "每周额度", "window_minutes": 10080,
+                                          "used_percent": 35}]}],
+            },
+        })
+        req = self.frames()[0]
+        self.panel.handle_reply({"id": req["id"], "ok": True, "result": focus("s1", ("alpha",))})
+        self.frames()
+        # 写入两天增量以触发真实趋势点
+        self.panel.handle("core.usage_updated", {
+            "session_id": "s1",
+            "usage": {
+                "updated_at_ms": now,
+                "context": {"used_tokens": 55000, "window_tokens": 100000},
+                "last_turn": {"input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 900},
+                "last_turn_metrics": {"ttft_ms": 580, "output_tps": 55.1},
+                "session_total": {"input_tokens": 30000, "cached_input_tokens": 20000,
+                                  "output_tokens": 3500, "total_tokens": 33500},
+            },
+        })
+        self.frames()
+
+    def frames(self):
+        rows = self.output.getvalue().splitlines()
+        self.output.seek(0)
+        self.output.truncate()
+        return [json.loads(line) for line in rows]
+
+    def test_manifest_declares_progressive_surfaces_and_scope(self):
+        import re
+        manifest_path = Path(__file__).resolve().parents[1] / "plugin.toml"
+        raw = manifest_path.read_text(encoding="utf-8")
+        try:
+            import tomllib
+            data = tomllib.loads(raw)
+            slots = data["slots"]
+            action = data["entries"]["header_actions"][0]
+        except ModuleNotFoundError:
+            slots = re.findall(r'"([^"]+)"', re.search(r'^slots\s*=\s*\[([^\]]+)\]', raw, re.M).group(1))
+            block = re.search(r'\[\[entries\.header_actions\]\](.*?)(?=\n\[|\Z)', raw, re.S).group(1)
+            action = {
+                "id": re.search(r'^id\s*=\s*"([^"]+)"', block, re.M).group(1),
+                "mode": re.search(r'^mode\s*=\s*"([^"]+)"', block, re.M).group(1),
+                "scope": re.search(r'^scope\s*=\s*"([^"]+)"', block, re.M).group(1),
+                "requires": re.findall(r'"([^"]+)"', re.search(r'^requires\s*=\s*\[([^\]]+)\]', block, re.M).group(1)),
+                "surfaces": re.findall(r'"([^"]+)"', re.search(r'^surfaces\s*=\s*\[([^\]]+)\]', block, re.M).group(1)),
+            }
+        self.assertEqual(slots, ["popover", "right_panel", "command_tab"])
+        self.assertEqual(action["id"], "usage_summary")
+        self.assertEqual(action["mode"], "popover")
+        self.assertEqual(action["scope"], "context")
+        self.assertEqual(action["requires"], ["runners"])
+        self.assertEqual(action["surfaces"], ["card", "panel", "tab"])
+
+    def test_surface_changed_drives_card_panel_and_tab_without_open_callbacks(self):
+        # 忽略无关 entry_id
+        self.panel.handle("ui.surface_changed", {"entry_id": "other", "mode": "panel", "visible": True})
+        self.assertEqual(self.frames(), [])
+
+        # card 态 (popover)
+        self.panel.handle("ui.surface_changed", {"entry_id": "usage_summary", "mode": "card", "visible": True})
+        frames = self.frames()
+        events = [f["event"] for f in frames]
+        self.assertNotIn("ui.set_popover", events)
+        self.assertNotIn("ui.set_right_panel", events)
+        self.assertNotIn("ui.set_command_tab", events)
+        pop_root = next(f["params"]["root"] for f in frames if f["event"] == "ui.render")
+        pop_nodes = validate_tree(pop_root, self)
+        self.assertFalse(any(n["kind"] == "scroll" for n in pop_nodes))
+        self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "ring" for n in pop_nodes))
+        self.assertTrue(any(n.get("node_style", {}).get("inner_highlight") is True for n in pop_nodes))
+        self.assertTrue(any(n.get("node_style", {}).get("elevation") == "card" for n in pop_nodes))
+        self.assertTrue(any(n.get("node_style", {}).get("hover") for n in pop_nodes))
+        self.assertTrue(any(n.get("label") == "打开会话用量分析" for n in pop_nodes))
+
+        # 切换到 quota 分页验证 meter
+        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "quota"}})
+        quota_root = next(f["params"]["root"] for f in self.frames() if f["event"] == "ui.render")
+        quota_nodes = validate_tree(quota_root, self)
+        self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "meter" for n in quota_nodes))
+
+        # panel 态 (right_panel)
+        self.panel.handle("ui.surface_changed", {"entry_id": "usage_summary", "mode": "panel", "visible": True})
+        frames = self.frames()
+        self.assertEqual([f["event"] for f in frames], ["ui.render"])
+        self.assertEqual(frames[0]["params"]["slot"], "right_panel")
+        panel_root = frames[0]["params"]["root"]
+        panel_nodes = validate_tree(panel_root, self)
+        rings = [n for n in panel_nodes if n["kind"] == "chart" and n["variant"] == "ring"]
+        bars = [n for n in panel_nodes if n["kind"] == "chart" and n["variant"] == "bar"]
+        meters = [n for n in panel_nodes if n["kind"] == "chart" and n["variant"] == "meter"]
+        self.assertEqual(len(rings), 2)
+        self.assertEqual(len(bars), 1)
+        self.assertEqual(len(bars[0]["groups"]), 7)
+        self.assertEqual(len(meters), 1)
+        self.assertTrue(any(n.get("action_id") == "close_right_panel" for n in panel_nodes))
+
+        # right_panel 收到实时更新会刷新
+        self.panel.handle("core.account_updated", {
+            "account": {"runner_id": "alpha", "state": "ok", "plan": {"label": "Pro"},
+                        "limits": [{"id": "week", "label": "每周额度", "window_minutes": 10080,
+                                    "used_percent": 82}]},
+        })
+        rp_frames = [f for f in self.frames() if f["event"] == "ui.render" and f["params"]["slot"] == "right_panel"]
+        self.assertEqual(len(rp_frames), 1)
+        rp_nodes = validate_tree(rp_frames[0]["params"]["root"], self)
+        meter = next(n for n in rp_nodes if n["kind"] == "chart" and n["variant"] == "meter")
+        self.assertEqual(meter["items"][0]["color"], "$status.warning")
+
+        # 从 right_panel 打开全宽分析标签页会关闭 right_panel 并打开 command_tab
+        self.panel.handle("ui.action", {"action_id": "open_analytics", "slot": "right_panel"})
+        frames = self.frames()
+        self.assertEqual(frames[0], {"event": "ui.set_right_panel", "params": {"open": False}})
+        self.assertEqual(frames[1]["event"], "ui.set_command_tab")
+        tab_root = frames[2]["params"]["root"]
+        tab_nodes = validate_tree(tab_root, self)
+        variants = {n["variant"] for n in tab_nodes if n["kind"] == "chart"}
+        self.assertEqual(variants, {"ring", "sparkline", "bar", "meter"})
+
+        # 关闭 right_panel 动作
+        self.panel.handle("ui.action", {"action_id": "close_right_panel", "slot": "right_panel"})
+        self.assertEqual(self.frames(), [{"event": "ui.set_right_panel", "params": {"open": False}}])
+
+        # tab 态通过 ui.surface_changed 通知刷新
+        self.panel.handle("ui.surface_changed", {"entry_id": "usage_summary", "mode": "tab", "visible": True})
+        frames = self.frames()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["params"]["slot"], "command_tab")
+        validate_tree(frames[0]["params"]["root"], self)
+
+    def test_chart_clamping_and_no_hardcoded_hex(self):
+        import re
+        from analytics_ui import clamp_bar_value, clamp_ratio, clamp_spark_point
+        self.assertEqual(clamp_ratio(float("nan")), 0.0)
+        self.assertEqual(clamp_ratio(-0.5), 0.0)
+        self.assertEqual(clamp_ratio(1.8), 1.0)
+        self.assertEqual(clamp_ratio(float("inf")), 0.0)
+        self.assertEqual(clamp_bar_value(5_000_000_000), 1_000_000_000.0)
+        self.assertEqual(clamp_bar_value(-10), 0.0)
+        self.assertEqual(clamp_spark_point(-5_000_000_000), -1_000_000_000.0)
+
+        plugin_dir = Path(__file__).resolve().parents[1]
+        for py_file in ("main.py", "analytics_ui.py"):
+            content = (plugin_dir / py_file).read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"#[0-9a-fA-F]{3,8}\b", content), f"{py_file} 不应包含硬编码十六进制色值")
+
+    def test_surface_changed_false_does_not_disable_aggregated_slot_refresh(self):
+        # 聚合 slot_state 为可见时，收到单视口 surface_changed(visible=false) 不得停止刷新。
+        self.panel.handle("ui.slot_state", {"slot": "popover", "visible": True})
+        self.panel.handle("ui.slot_state", {"slot": "right_panel", "visible": True})
+        self.panel.handle("ui.slot_state", {"slot": "command_tab", "visible": True})
+        self.frames()
+
+        for mode in ("card", "panel", "tab"):
+            self.panel.handle("ui.surface_changed", {"entry_id": "usage_summary", "mode": mode, "visible": False})
+        self.assertTrue(self.panel.popover_visible)
+        self.assertTrue(self.panel.panel_visible)
+        self.assertTrue(self.panel.tab_visible)
+
+        self.panel.handle("core.account_updated", {
+            "account": {"runner_id": "alpha", "state": "ok", "plan": {"label": "Pro"},
+                        "limits": [{"id": "week", "label": "每周额度", "window_minutes": 10080,
+                                    "used_percent": 66}]},
+        })
+        rendered_slots = {
+            f["params"]["slot"] for f in self.frames() if f.get("event") == "ui.render"
+        }
+        self.assertEqual(rendered_slots, {"popover", "right_panel", "command_tab"})
+
+    def test_card_quota_paginates_six_windows_and_keeps_footer_button(self):
+        self.panel.runners["beta"] = {"id": "beta", "display_name": "Beta", "available": True}
+        self.panel.accounts["alpha"] = {
+            "runner_id": "alpha", "state": "ok", "plan": {"label": "Pro"},
+            "limits": [
+                {"id": f"a-{i}", "label": f"Alpha-{i}", "window_minutes": 300, "used_percent": 10 + i * 10}
+                for i in range(3)
+            ],
+        }
+        self.panel.accounts["beta"] = {
+            "runner_id": "beta", "state": "ok", "plan": {"label": "Team"},
+            "limits": [
+                {"id": f"b-{i}", "label": f"Beta-{i}", "window_minutes": 10080, "used_percent": 20 + i * 15}
+                for i in range(3)
+            ],
+        }
+        self.panel.handle("ui.slot_state", {"slot": "popover", "visible": True})
+        self.frames()
+        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "quota"}})
+        seen = []
+        for page in range(1, 4):
+            if page > 1:
+                self.panel.handle("ui.action", {"action_id": "quota_page", "payload": {"delta": 1}})
+            root = next(f["params"]["root"] for f in self.frames()
+                        if f.get("event") == "ui.render" and f["params"]["slot"] == "popover")
+            nodes = validate_tree(root, self)
+            header, tabs, *groups, pager, footer = root["children"]
+            self.assertEqual(len(tabs["options"]), 4)
+            self.assertEqual(len(groups), 2 if page == 2 else 1)
+            items = [item for n in nodes if n.get("variant") == "meter" for item in n["items"]]
+            self.assertEqual(len(items), 2)
+            self.assertTrue(all(item["reset"] for item in items))
+            seen.extend(item["title"] for item in items)
+            self.assertEqual(pager["key"], "quota-pagination")
+            prev, _, info, _, nxt = pager["children"]
+            self.assertEqual(info["value"], f"{page} / 3 页 · 6 项额度")
+            self.assertEqual((prev["disabled"], nxt["disabled"]), (page == 1, page == 3))
+            self.assertEqual(footer["action_id"], "open_analytics")
+            self.assertEqual(footer["label"], "打开会话用量分析")
+            for control in (pager, footer):
+                self.assertEqual(control["node_style"]["flex_shrink"], 0)
+            # 按顶栏、分段控件、翻页栏、按钮及带重置说明的 meter 估算紧凑布局高度。
+            height = 24 + 32 + 30 + 24 + root["node_style"]["gap"] * (len(root["children"]) - 1)
+            for group in groups:
+                style = group["node_style"]
+                meter = group["children"][1]
+                count = len(meter["items"])
+                height += 22 + style["gap"] + 2 * (style["padding"][0] + style["border_width"])
+                height += 56 * count + meter["node_style"]["gap"] * (count - 1)
+            self.assertLessEqual(height, 340)
+
+        # panel 态仍一次性展示全部 6 个额度窗口。
+        self.panel.handle("ui.slot_state", {"slot": "right_panel", "visible": True})
+        panel_root = next(f["params"]["root"] for f in self.frames()
+                          if f.get("event") == "ui.render" and f["params"]["slot"] == "right_panel")
+        panel_nodes = validate_tree(panel_root, self)
+        panel_items = [item for n in panel_nodes if n.get("kind") == "chart" and n.get("variant") == "meter"
+                       for item in n["items"]]
+        self.assertEqual(len(panel_items), 6)
+        self.assertEqual(seen, [item["title"] for item in panel_items])
+        self.panel.handle("ui.action", {"action_id": "open_analytics", "slot": "right_panel"})
+        tab_root = next(f["params"]["root"] for f in self.frames()
+                        if f.get("event") == "ui.render" and f["params"]["slot"] == "command_tab")
+        tab_items = [item for n in validate_tree(tab_root, self) if n.get("variant") == "meter"
+                     for item in n["items"]]
+        self.assertCountEqual(seen, [item["title"] for item in tab_items])

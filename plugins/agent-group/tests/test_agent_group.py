@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import closing
 from datetime import datetime
@@ -40,6 +41,29 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.group = self.store.create_group("协作组", "workspace", "项目简介")
         self.group_id = self.group["id"]
+
+    def test_migrate_legacy_topic_order_without_changing_history_or_group_selection(self):
+        directory = Path(self.directory) / "old-topics"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "groups.db")) as db:
+            db.executescript(SCHEMA.replace("    tab_order INTEGER,", ""))
+            db.executescript("""
+                ALTER TABLE groups ADD COLUMN active_topic_id TEXT REFERENCES group_topics(id);
+                INSERT INTO groups(id,name,workspace_id,active_topic_id,created_at_ms,updated_at_ms)
+                    VALUES ('g','旧群','w','b',1,1);
+                INSERT INTO group_topics(id,group_id,title,created_at_ms,updated_at_ms)
+                    VALUES ('c','g','首项',1,1),('b','g','次项',1,1),('a','g','末项',1,1);
+            """)
+            self.assertNotIn("tab_order", {row[1] for row in db.execute("PRAGMA table_info(group_topics)")})
+        with closing(Store(directory)) as migrated:
+            self.assertEqual([t["id"] for t in migrated.list_topics("g", status="active")], ["c", "b", "a"])
+            migrated.reorder_topics("g", "a", "c", ["a", "c", "b"])
+        with closing(Store(directory)) as reopened:
+            self.assertEqual(reopened.get_group("g")["active_topic_id"], "b")
+            self.assertEqual([t["id"] for t in reopened.list_topics("g")], ["c", "b", "a"])
+            last = reopened.create_topic("g")["id"]
+            self.assertEqual([t["id"] for t in reopened.list_topics("g", status="active")], ["a", "c", "b", last])
+            self.assertEqual(reopened.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_legacy_bot_messages_keep_replies_runs_indexes_and_triggers(self):
         directory = Path(self.directory) / "legacy"
@@ -2785,6 +2809,11 @@ class ProtocolTests(unittest.TestCase):
                 self.reply(frame, {})
         return roots
 
+    def surface(self, entry, mode, visible=True):
+        self.plugin.handle_frame({"event": "ui.surface_changed", "params": {
+            "entry_id": entry, "mode": mode, "visible": visible,
+        }})
+
     def open_filters(self):
         self.slot_visible("popover", True)
         return self.render()["popover"]
@@ -2808,44 +2837,223 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.group_changed()
         self.assertNotIn("main_view", self.render())
 
+    def test_header_tools_and_local_surfaces_are_hidden_outside_group_view(self):
+        manifest = tomllib.loads((Path(__file__).resolve().parents[1] / "plugin.toml").read_text())
+        self.assertIn("header_tools", manifest["slots"])
+        actions = manifest["entries"]["header_actions"]
+        self.assertEqual({item["id"] for item in actions}, {"members", "view_options"})
+        for item in actions:
+            self.assertEqual(item["scope"], "view_local")
+            self.assertEqual(item["surfaces"], ["card", "panel"])
+        self.slot_visible("header_tools", True)
+        self.plugin.select_group(self.plugin.store.create_group("切换", "ws")["id"])
+        roots = self.render()
+        self.assertEqual([child["kind"] for child in roots["main_header"]["children"]], ["tab_strip"])
+        self.assertEqual(sum(n["kind"] == "context_actions" for n in walk_ui(roots["header_tools"])), 1)
+        self.slot_visible("header_tools", False)
+        self.plugin.handle_frame({"event": "app.changed", "params": {"app": {"active_view": "command"}}})
+        self.plugin.group_changed()
+        self.assertNotIn("header_tools", self.render())
+        self.slot_visible("header_tools", True)
+        self.assertIn("header_tools", self.render())
+
+    def test_both_entries_switch_card_panel_and_preserve_member_editor(self):
+        store = self.plugin.store
+        group_id = store.create_group("协作组", "ws")["id"]
+        members = [store.add_member(group_id, f"成员{i}", "runner") for i in range(8)]
+        self.plugin.select_group(group_id)
+        self.slot_visible("right_panel", False)
+        self.slot_visible("popover", True)
+        self.render()
+        for entry in ["view_options", "members"]:
+            self.surface(entry, "card")
+            self.assertEqual(self.frames(), [])
+            root = self.render()["popover"]
+            self.assertFalse(any(n["kind"] == "scroll" for n in walk_ui(root)))
+            self.assertLessEqual(sum(n["kind"] == "avatar" for n in walk_ui(root)), 4)
+            self.click(root, "expand_surface", slot="popover")
+            request, = self.frames()
+            self.assertEqual((request["method"], request["params"]),
+                             ("ui.set_surface", {"entry_id": entry, "mode": "panel", "open": True}))
+            self.reply(request, {})
+            self.slot_visible("popover", False)
+            self.surface(entry, "card", False)
+            self.slot_visible("right_panel", True)
+            self.surface(entry, "panel")
+            self.assertEqual(self.frames(), [])
+            panel = self.render()["right_panel"]
+            if entry == "view_options":
+                self.assertEqual(find_ui(panel, key="view-mode")["selected"], "all")
+                for member in members:
+                    find_ui(panel, key=f"filter-member-{member['id']}")
+                self.slot_visible("right_panel", False)
+                self.slot_visible("popover", True)
+            else:
+                for member in members:
+                    style = find_ui(panel, key=f"panel-member-{member['id']}")["node_style"]
+                    self.assertEqual(style["bg"], "$surface.elevated")
+                    self.assertTrue(style["inner_highlight"])
+                self.click(panel, "add_member", slot="right_panel")
+                self.render()
+        self.surface("view_options", "panel")
+        self.surface("members", "panel", False)
+        self.assertEqual(self.render()["right_panel"]["key"], "group-view-options")
+        self.surface("members", "panel")
+        find_ui(self.render()["right_panel"], key="panel-member-form")
+
+    def test_header_entries_keep_panel_mode_when_other_plugin_owns_right_panel(self):
+        store = self.plugin.store
+        group_id = store.create_group("协作组", "ws")["id"]
+        store.add_member(group_id, "成员", "runner")
+        self.plugin.select_group(group_id)
+        self.slot_visible("right_panel", True)
+        self.surface("members", "panel")
+        header = self.render()["header_tools"]
+
+        # 外部插件（如 workspace-diff）接管右侧 Panel，群聊自身 right_panel 卸载。
+        self.slot_visible("right_panel", False)
+        self.surface("members", "panel", False)
+        self.render()
+
+        # 再点成员胶囊切回群聊成员，应查询 app.get_state 并保持 panel 形态。
+        self.click(header, "members", slot="header_tools")
+        state_request, = self.frames()
+        self.assertEqual(state_request["method"], "app.get_state")
+        self.reply(state_request, {
+            "right_surface": {
+                "plugin_id": "workspace-diff", "entry_id": "diff",
+                "mode": "panel", "visible": True,
+            },
+        })
+        request, = self.frames()
+        self.assertEqual((request["method"], request["params"]),
+                         ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "panel"}))
+        self.reply(request, {})
+
+        # 同样对群聊视图按钮生效。
+        self.click(header, "view_options", slot="header_tools")
+        state_request, = self.frames()
+        self.assertEqual(state_request["method"], "app.get_state")
+        self.reply(state_request, {
+            "right_surface": {
+                "plugin_id": "workspace-diff", "entry_id": "diff",
+                "mode": "panel", "visible": True,
+            },
+        })
+        request, = self.frames()
+        self.assertEqual((request["method"], request["params"]),
+                         ("ui.set_surface", {"entry_id": "view_options", "open": True, "mode": "panel"}))
+        self.reply(request, {})
+
+        # 若右侧处于 card 或不可见，则回退 card 态。
+        for surface in (
+            None,
+            {"plugin_id": "workspace-diff", "entry_id": "diff", "mode": "card", "visible": True},
+            {"plugin_id": "workspace-diff", "entry_id": "diff", "mode": "panel", "visible": False},
+        ):
+            self.click(header, "members", slot="header_tools")
+            state_request, = self.frames()
+            self.assertEqual(state_request["method"], "app.get_state")
+            self.reply(state_request, {"right_surface": surface})
+            request, = self.frames()
+            self.assertEqual((request["method"], request["params"]),
+                             ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "card"}))
+            self.reply(request, {})
+
+    def test_reorder_topics_validates_drag_and_only_refreshes_tabs(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        gid, first = group["id"], group["topic_id"]
+        second = store.create_topic(gid)["id"]
+        third = store.create_topic(gid)["id"]
+        other = store.create_group("其他群", "ws")["topic_id"]
+        self.plugin.select_group(gid, second)
+        self.plugin.composer_draft = "保留输入"
+        strip = find_ui(self.render()["main_header"], kind="tab_strip")
+        ids = [second, third, first]
+        self.action(strip["reorder_action_id"], slot="main_header", id=first, target_id=third, ids=ids)
+        roots = self.render()
+        self.assertEqual(set(roots), {"main_header"})
+        tabs = find_ui(roots["main_header"], kind="tab_strip")
+        self.assertEqual([t["id"] for t in tabs["items"]], ids)
+        self.assertEqual(tabs["active_id"], second)
+        self.assertEqual(self.plugin.composer_draft, "保留输入")
+        with closing(Store(self.directory.name)) as reopened:
+            self.assertEqual([t["id"] for t in reopened.list_topics(gid, status="active")], ids)
+        for invalid in [[first, first, second], [third, second], [third, other, first], [None]]:
+            self.action("reorder_topics", slot="main_header", id=third, target_id=second, ids=invalid)
+            self.assertEqual(self.frames()[0]["event"], "app.toast")
+            self.assertEqual([t["id"] for t in store.list_topics(gid, status="active")], ids)
+
+    def test_pending_decision_card_only_on_its_topic(self):
+        group = self.plugin.store.create_group("设计", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        other = self.plugin.store.create_topic(gid)["id"]
+        self.plugin.select_group(gid, tid)
+        self.render()
+        decision = mcp.call_tool(self.plugin, {
+            "tool_name": "request_user_decision", "caller": "runner", "caller_target": "runners",
+            "arguments": {"group_id": gid, "topic_id": tid, "title": "发布方案", "summary": "确认范围",
+                          "options": [{"id": "first", "label": "灰度", "recommended": True}]},
+        })["structured_content"]
+        key = "decision-" + decision["decision_id"]
+        card = find_ui(self.render()["main_view"], key=key)
+        self.assertEqual(card["node_style"]["elevation"], "raised")
+        self.assertEqual(find_ui(card, value="推荐 · 灰度")["style"], "caption")
+        self.plugin.select_group(gid, other)
+        self.assertFalse(any(n.get("key") == key for n in walk_ui(self.render()["main_view"])))
+        self.plugin.select_group(gid, tid)
+        self.render()
+        mcp.call_tool(self.plugin, {
+            "tool_name": "resolve_user_decision", "caller": "bot", "caller_target": "bots",
+            "arguments": {"group_id": gid, "decision_id": decision["decision_id"], "selected_option_id": "first"},
+        })
+        self.assertFalse(any(n.get("key") == key for n in walk_ui(self.render()["main_view"])))
+
     def test_view_button_tracks_host_popover_visibility(self):
         group = self.plugin.store.create_group("协作组", "ws")
         self.plugin.select_group(group["id"])
-        header = self.render()["main_header"]
-        buttons = header["children"][-1]["children"]
+        self.slot_visible("right_panel", False)
+        header = self.render()["header_tools"]
+        buttons = header["children"]
         self.assertNotIn("open_history", {node.get("action_id") for node in walk_ui(header)})
         tools, overview = buttons
         view_button, context = tools["children"]
         self.assertEqual(context, {"kind": "context_actions"})
         self.assertEqual(overview["key"], "member-overview")
         self.assertEqual(view_button, {
-            "kind": "button", "action_id": "toggle_view_options", "label": "群聊视图",
+            "kind": "button", "action_id": "view_options", "label": "群聊视图",
             "icon": "layers", "icon_only": True, "size": "md", "tooltip": "群聊视图",
-            "popover_trigger": True, "tone": "ghost",
+            "popover_trigger": True, "right_panel_trigger": True, "tone": "ghost",
         })
-        self.action("toggle_view_options", slot="main_header")
-        self.assertEqual(self.frames(), [{
-            "event": "ui.set_popover", "params": {"open": True, "action_id": "view_options"},
-        }])
+        self.action("view_options", slot="header_tools")
+        state_request, = self.frames()
+        self.assertEqual(state_request["method"], "app.get_state")
+        self.reply(state_request, {"right_surface": None})
+        request, = self.frames()
+        self.assertEqual(request["method"], "ui.set_surface")
+        self.assertEqual(request["params"], {"open": True, "entry_id": "view_options", "mode": "card"})
+        self.reply(request, {})
 
         self.slot_visible("popover", True)
         roots = self.render()
         self.assertNotIn("main_view", roots)
-        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_view_options")["tone"], "secondary")
+        self.assertEqual(find_ui(roots["header_tools"], action_id="view_options")["tone"], "secondary")
         self.assertEqual(roots["popover"]["min_height"], 168)
         self.plugin.handle_frame({"event": "ui.action", "params": {
             "action_id": "view_options", "source": "header_action", "slot": "popover",
         }})
         self.assertIn("popover", self.render())
 
-        self.action("toggle_view_options", slot="main_header")
-        self.assertEqual(self.frames(), [{
-            "event": "ui.set_popover", "params": {"open": False, "action_id": "view_options"},
-        }])
+        self.action("view_options", slot="header_tools")
+        request, = self.frames()
+        self.assertEqual(request["method"], "ui.set_surface")
+        self.assertEqual(request["params"], {"open": False, "entry_id": "view_options", "mode": "card"})
+        self.reply(request, {})
         self.slot_visible("popover", False)
         roots = self.render()
         self.assertNotIn("popover", roots)
-        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_view_options")["tone"], "ghost")
+        self.assertEqual(find_ui(roots["header_tools"], action_id="view_options")["tone"], "ghost")
 
     def test_main_header_refreshes_after_clearing_selected_group(self):
         group = self.plugin.store.create_group("研发", "ws")
@@ -2854,8 +3062,9 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(None)
         roots = self.render()
         self.assertEqual(find_ui(roots["main_header"], value="智能体群聊")["style"], "title")
-        self.assertEqual([node["action_id"] for node in walk_ui(roots["main_header"]) if "action_id" in node],
-                         ["toggle_view_options"])
+        self.assertFalse(any("action_id" in node for node in walk_ui(roots["main_header"])))
+        self.assertEqual([node["action_id"] for node in walk_ui(roots["header_tools"]) if "action_id" in node],
+                         ["view_options"])
         self.assertEqual(find_ui(roots["main_view"], value="还没有群聊")["style"], "title")
 
     def test_popover_filters_and_restores_all_with_highlight_when_closed(self):
@@ -2872,21 +3081,21 @@ class ProtocolTests(unittest.TestCase):
         filters = self.render()["popover"]
         self.assertEqual(find_ui(filters, kind="segmented")["selected"], "main")
         self.slot_visible("popover", False)
-        button = find_ui(self.render()["main_header"], action_id="toggle_view_options")
+        button = find_ui(self.render()["header_tools"], action_id="view_options")
         self.assertEqual((button["tone"], button["tooltip"]), ("secondary", "群聊视图（当前筛选：主线）"))
 
         row = find_ui(self.open_filters(), key=f"filter-member-{member['id']}")
         self.assertEqual(find_ui(row, kind="avatar")["name"], "规划者")
         self.click(row, "filter_member", slot="popover")
         roots = self.render()
-        self.assertIn("当前筛选：规划者", find_ui(roots["main_header"], action_id="toggle_view_options")["tooltip"])
+        self.assertIn("当前筛选：规划者", find_ui(roots["header_tools"], action_id="view_options")["tooltip"])
         self.assertIsNone(find_ui(roots["popover"], kind="segmented")["selected"])
         self.click(find_ui(roots["popover"], label="恢复全部"), "set_view_mode", slot="popover")
         roots = self.render()
         self.assertEqual(find_ui(roots["popover"], kind="segmented")["selected"], "all")
         self.assertIsNone(self.plugin.member_filter)
         self.slot_visible("popover", False)
-        button = find_ui(self.render()["main_header"], action_id="toggle_view_options")
+        button = find_ui(self.render()["header_tools"], action_id="view_options")
         self.assertEqual((button["tone"], button["tooltip"]), ("ghost", "群聊视图"))
 
     def take_context(self):
@@ -2983,8 +3192,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.plugin.store.get_group(group_id)["description"], "")
         self.assertEqual(self.plugin.store.list_members(group_id), [])
         created = self.frames()
-        panel_request = next(frame for frame in created if frame.get("method") == "ui.set_right_panel")
-        self.assertEqual(panel_request["params"], {"open": True})
+        panel_request = next(frame for frame in created if frame.get("method") == "ui.set_surface")
+        self.assertEqual(panel_request["params"], {"open": True, "entry_id": "members", "mode": "panel"})
         self.reply(panel_request, {})
         self.assertIn(f"agent-group://group/{group_id}/summary",
                       {resource["uri"] for frame in created
@@ -3535,19 +3744,28 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         self.plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "right_panel", "visible": True}})
         roots = self.render()
-        header = roots["main_header"]
+        header = roots["header_tools"]
         triggers = [node for node in walk_ui(header) if node.get("right_panel_trigger")]
-        self.assertEqual([node["action_id"] for node in triggers], ["toggle_right_panel"])
-        self.click(roots["main_header"], "toggle_right_panel", slot="main_header")
+        self.assertEqual([node["action_id"] for node in triggers], ["view_options", "members"])
+        self.click(header, "members", slot="header_tools")
         request, = self.frames()
-        self.assertEqual((request["method"], request["params"]), ("ui.set_right_panel", {"open": False}))
+        self.assertEqual((request["method"], request["params"]), ("ui.set_surface", {"entry_id": "members", "open": False, "mode": "panel"}))
         self.reply(request, {})
         self.plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "right_panel", "visible": False}})
-        self.click(header, "toggle_right_panel", slot="main_header")
+        self.click(header, "members", slot="header_tools")
+        state_request, = self.frames()
+        self.assertEqual(state_request["method"], "app.get_state")
+        self.reply(state_request, {"right_surface": None})
         request, = self.frames()
-        self.assertEqual((request["method"], request["params"]), ("ui.set_right_panel", {"open": True}))
+        self.assertEqual((request["method"], request["params"]), ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "card"}))
         self.reply(request, {})
-        self.plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "right_panel", "visible": True}})
+        self.surface("members", "card")
+        self.click(self.render()["popover"], "expand_surface", slot="popover")
+        request, = self.frames()
+        self.assertEqual(request["params"], {"entry_id": "members", "open": True, "mode": "panel"})
+        self.reply(request, {})
+        self.surface("members", "card", False)
+        self.surface("members", "panel")
         self.click(roots["right_panel"], "switch_panel_tab", slot="right_panel", value="settings")
         panel = self.render()["right_panel"]
         self.assertEqual(find_ui(panel, key="panel-tab")["selected"], "settings")
@@ -3658,7 +3876,9 @@ class ProtocolTests(unittest.TestCase):
                          ("main-root", "column", True, "none"))
         scroll, dock = main["children"]
         self.assertFalse(any(node.get("key") in {"topic-tab-bar", "topic-tabs"} for node in walk_ui(main)))
-        strip, actions = header["children"]
+        strip, = header["children"]
+        actions = roots["header_tools"]
+        self.assertEqual(strip["reorder_action_id"], "reorder_topics")
         self.assertEqual((strip["kind"], strip["key"]), ("tab_strip", "topic-tabs"))
         self.assertEqual(actions["kind"], "row")
         self.assertFalse(any(node.get("key") == "group-title" or node.get("value") == "研发"
@@ -3680,10 +3900,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((header["key"], header["direction"]), ("group-header", "row"))
         self.assertEqual((header["padding_x"], header["padding_y"]), ("md", "none"))
         self.assertFalse({"padding", "height", "min_height"} & header.keys())
-        overview = find_ui(header, key="member-overview")
+        overview = find_ui(actions, key="member-overview")
         self.assertEqual((overview["padding_x"], overview["padding_y"]), ("sm", "xs"))
         self.assertFalse(any(node.get("action_id") == "open_history" for node in walk_ui(actions)))
-        overview = find_ui(header, action_id="toggle_right_panel")
+        overview = find_ui(actions, action_id="members")
         self.assertTrue(overview["right_panel_trigger"])
         first, second = [node for node in walk_ui(overview) if node["kind"] == "avatar"]
         self.assertFalse(first.get("overlap"))
@@ -3890,10 +4110,10 @@ class ProtocolTests(unittest.TestCase):
 
         roots = self.render()
         main, header = roots["main_view"], roots["main_header"]
-        tools, overview = header["children"][-1]["children"]
+        tools, overview = roots["header_tools"]["children"]
         view_button, context = tools["children"]
         self.assertEqual(context["kind"], "context_actions")
-        self.assertEqual((overview["key"], view_button["action_id"]), ("member-overview", "toggle_view_options"))
+        self.assertEqual((overview["key"], view_button["action_id"]), ("member-overview", "view_options"))
         self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(header)))
         find_ui(overview, kind="dot", tone="info", size=6, pulse=True)
         card_a = find_ui(main, key=f"msg-{active_a.message_id}")
@@ -3927,7 +4147,7 @@ class ProtocolTests(unittest.TestCase):
         roots = self.render()
         main = roots["main_view"]
         self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(roots["main_header"])))
-        find_ui(find_ui(roots["main_header"], key="member-overview"), kind="dot", pulse=True)
+        find_ui(find_ui(roots["header_tools"], key="member-overview"), kind="dot", pulse=True)
         stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
         self.assertEqual(stops, [])
         self.assertEqual([node["payload"]["member_id"] for node in walk_ui(roots["popover"])
@@ -4846,7 +5066,7 @@ class ProtocolTests(unittest.TestCase):
         group_id = store.create_group("研发", "ws")["id"]
         self.plugin.select_group(group_id)
         self.render()
-        for slot in ("main_header", "main_view", "right_panel"):
+        for slot in ("main_header", "header_tools", "main_view", "right_panel"):
             self.slot_visible(slot, False)
         message = store.append_message(group_id, "member", "开发", status="streaming")
         store.append_message_delta(message["id"], "隐藏期间新增")
@@ -6734,7 +6954,7 @@ class ProtocolTests(unittest.TestCase):
         focused = roots["main_view"]
         selected = find_ui(roots["popover"], key=f"filter-member-{slot_key}")
         self.assertEqual(selected["surface"], "accent")
-        self.assertIn("当前筛选：执行者-1", find_ui(roots["main_header"], action_id="toggle_view_options")["tooltip"])
+        self.assertIn("当前筛选：执行者-1", find_ui(roots["header_tools"], action_id="view_options")["tooltip"])
         flow = find_ui(focused, key="chat_scroll")
         self.assertTrue(find_ui(flow, content=dispatch["content"]))
         self.assertTrue(find_ui(flow, content="第一行分析\n发现 1 项问题"))
@@ -7304,7 +7524,7 @@ class ProtocolTests(unittest.TestCase):
         frames = [json.loads(line) for line in started.stdout.splitlines()]
         self.assertEqual(started.stderr, "")
         self.assertEqual({frame["params"]["slot"] for frame in frames if frame.get("method") == "ui.render"},
-                         {"left_sidebar", "main_header", "main_view"})
+                         {"left_sidebar", "main_header", "header_tools", "main_view"})
 
 
 def _assert_matches_object_schema(testcase, data, schema):
@@ -7787,3 +8007,7 @@ class DecisionAndEventTests(unittest.TestCase):
             }
             self.assertIn("group_decisions_idempotency", indexes)
             self.assertTrue(db_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

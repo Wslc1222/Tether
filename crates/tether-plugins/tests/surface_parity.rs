@@ -904,7 +904,8 @@ fn mcp_events_contract_schema_and_webview_denylist_are_synced() {
         if let Some(targets) = targets {
             event["targets"] = targets;
         }
-        let frame = json!({"id": 1, "method": "mcp.register_events", "params": {"events": [event]}});
+        let frame =
+            json!({"id": 1, "method": "mcp.register_events", "params": {"events": [event]}});
         wire.validate(&frame).unwrap();
         let parsed: EventSpec = serde_json::from_value(event).unwrap();
         assert_eq!(parsed.name, "task_done");
@@ -969,4 +970,220 @@ fn mcp_events_contract_schema_and_webview_denylist_are_synced() {
         .unwrap();
     assert!(!emit_result.is_valid(&json!({"event_id": "bad id"})));
     assert!(!emit_result.is_valid(&json!({"event_id": "evt_123", "extra": true})));
+}
+
+#[test]
+fn appearance_rpc_and_opt_in_event_match_desktop_and_schema() {
+    use serde_json::{json, Value};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for (method, params, valid) in [
+        ("app.get_appearance", json!({}), true),
+        ("app.get_appearance", json!({"extra":0}), false),
+        ("app.set_theme", json!({"mode":"system"}), true),
+        ("app.set_theme", json!({"mode":"auto"}), false),
+        ("app.set_accent", json!({"hex":"#00AAff"}), true),
+        ("app.set_accent", json!({"hex":null}), true),
+        ("app.set_accent", json!({"hex":"#aab"}), false),
+        ("app.set_accent", json!({}), false),
+    ] {
+        assert!(APP_RPC_SRC.contains(method) && PLUGIN_CONTRACT_DOC.contains(method));
+        let frame = json!({"id":1,"method":method,"params":params});
+        assert_eq!(validator.is_valid(&frame), valid, "{frame}");
+    }
+    assert!(PLUGIN_HOST_SRC.contains("app.appearance_changed"));
+    let mut frame = json!({"event":"app.appearance_changed","params":{
+        "theme_preference":"system","theme":"dark","accent_hex":"#0D9488",
+        "motion_mode":"crisp","reduce_motion":true,"tokens":{"--tether-accent":"#ffffff"}
+    }});
+    assert!(validator.is_valid(&frame));
+    frame["params"]["reduce_motion"] = json!(false);
+    assert!(!validator.is_valid(&frame));
+}
+
+#[test]
+fn progressive_surface_requests_and_notifications_are_strict_v3_frames() {
+    use serde_json::{json, Value};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for mode in ["card", "panel", "tab", "overlay", "docked"] {
+        let valid = matches!(mode, "card" | "panel" | "tab");
+        let request = json!({"id":1,"method":"ui.set_surface","params":{"open":true,"mode":mode,"entry_id":"files"}});
+        assert_eq!(validator.is_valid(&request), valid);
+        let event = json!({"event":"ui.surface_changed","params":{"entry_id":"files","mode":mode,"visible":true}});
+        assert_eq!(validator.is_valid(&event), valid);
+    }
+    for params in [
+        json!({}),
+        json!({"open":true,"mode":null}),
+        json!({"open":true,"other":2}),
+    ] {
+        assert!(!validator.is_valid(&json!({"id":1,"method":"ui.set_surface","params":params})));
+    }
+    for name in [
+        "ui.set_surface",
+        "ui.surface_changed",
+        "header_tools",
+        "right_surface",
+    ] {
+        assert!(
+            PLUGIN_CONTRACT_DOC.contains(name) && PROTOCOL_SCHEMA_SRC.contains(name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn node_styles_and_graphics_match_v3_and_patch_as_leaves() {
+    use serde_json::{json, Value};
+    use tether_plugins::UiNode;
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame =
+        |node: &Value| json!({"event":"ui.render","params":{"slot":"main_view","root":node}});
+    let legacy = json!({"kind":"text","style":"caption","value":"状态"});
+    let parsed: UiNode = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let style = json!({
+        "padding":[2,4],"margin":[1,2,-3,4],"radius":[4,0,4,0],"position":"absolute","left":-1,
+        "gradient":{"from":"$surface.island","to":{"light":"#FFFFFF","dark":"#161616AA"},"angle_deg":90},
+        "hover":{"bg":"$tint.selected","translate_y":-2},"active":{"opacity":0.5},
+        "transition":{"duration":"fast","easing":"spring"}
+    });
+    let vector = json!({"kind":"vector","key":"icon","width":32,"height":32,"view_box":[0,0,16,16],"commands":[
+        {"kind":"rect","x":0,"y":0,"width":16,"height":16,"fill":"$canvas"},
+        {"kind":"round_rect","x":0,"y":0,"width":16,"height":16,"radius":4,"fill":"$surface.inset"},
+        {"kind":"circle","cx":8,"cy":8,"r":4,"fill":"$accent"},
+        {"kind":"arc","cx":8,"cy":8,"r":6,"start_deg":-90,"end_deg":180,"stroke":"$accent.fg"},
+        {"kind":"line","x1":0,"y1":1,"x2":5,"y2":3,"stroke":"$status.warning"},
+        {"kind":"polyline","points":[[1,2],[3,4]],"stroke_width":2,"opacity":0.25},
+        {"kind":"polygon","points":[[1,2],[3,4],[5,2]],"fill":"$accent"}
+    ]});
+    let ring = json!({"kind":"chart","variant":"ring","key":"usage","value":0.5,"color":"$accent","ring_width":4,"subtitle":"用量"});
+    for mut node in [
+        legacy,
+        json!({"kind":"box","children":[]}),
+        json!({"kind":"row","children":[]}),
+        json!({"kind":"column","children":[]}),
+        json!({"kind":"card","children":[]}),
+        json!({"kind":"grid","columns":2,"children":[]}),
+        json!({"kind":"section","title":"标题","children":[]}),
+        json!({"kind":"badge","label":"标记"}),
+        json!({"kind":"button","label":"发送","action_id":"submit"}),
+        json!({"kind":"stat","label":"今日","value":"5"}),
+        json!({"kind":"progress","value":0.5}),
+        vector.clone(),
+        ring.clone(),
+        json!({"kind":"chart","variant":"bar","groups":[{"label":"本周","series":[{"value":10,"color":"$accent"}]}],"stacked":true}),
+        json!({"kind":"chart","variant":"sparkline","points":vec![0;256],"color":"$status.ok","area":true}),
+        json!({"kind":"chart","variant":"meter","items":[{"title":"今日","value":0.75,"color":"$status.ok","reset":"明天"}]}),
+    ] {
+        node["node_style"] = style.clone();
+        assert!(validator.is_valid(&frame(&node)), "{node}");
+        let parsed: UiNode =
+            serde_json::from_value(node.clone()).unwrap_or_else(|e| panic!("{node} {e}"));
+        assert!(parsed.node_style().is_some());
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(validator.is_valid(&frame(&serialized)), "{serialized}");
+        if node["kind"] == "text" {
+            assert_eq!(serialized["style"], "caption");
+        }
+        assert_eq!(
+            serde_json::from_value::<UiNode>(serialized).unwrap(),
+            parsed
+        );
+    }
+    let mut tree: UiNode =
+        serde_json::from_value(json!({"kind":"column","children":[ring,vector]})).unwrap();
+    let mut keys = Vec::new();
+    tree.visit(&mut |n| keys.extend(n.key().map(str::to_owned)));
+    assert_eq!(keys, ["usage", "icon"]);
+    for key in keys {
+        assert!(tree.patch_by_key(
+            &key,
+            serde_json::from_value(json!({"kind":"text","value":"完成"})).unwrap()
+        ));
+    }
+    let strip = json!({"kind":"tab_strip","items":[],"select_action_id":"select","reorder_action_id":"move"});
+    assert!(validator.is_valid(&frame(&strip)));
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<UiNode>(strip.clone()).unwrap()).unwrap(),
+        strip
+    );
+}
+
+#[test]
+fn node_style_and_graphics_reject_invalid_wire_values() {
+    use serde_json::{json, Value};
+    use tether_plugins::{ui::Fraction, UiNode};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(Fraction::try_from(n).is_err());
+    }
+    let text = |style: Value| json!({"kind":"text","value":"状态","node_style":style});
+    let vector =
+        |commands: Value| json!({"kind":"vector","width":16,"height":16,"commands":commands});
+    for node in [
+        text(json!({"bg":"#ffffff"})),
+        text(json!({"bg":"$unknown"})),
+        text(json!({"bg":{"light":"#112233","dark":"#1122XX"}})),
+        text(json!({"padding":[0,1,2]})),
+        text(json!({"width":1e80})),
+        text(json!({"margin":-4097})),
+        text(json!({"radius":[1,2]})),
+        text(json!({"opacity":1.1})),
+        text(json!({"active":{"scale":1}})),
+        text(json!({"z_index":1})),
+        json!({"kind":"text","value":"状态","style":{"bg":"$canvas"}}),
+        json!({"kind":"chart","variant":"ring","value":1.1,"color":"$accent"}),
+        json!({"kind":"chart","variant":"ring","value":1,"color":"$accent","points":[]}),
+        json!({"kind":"chart","variant":"bar","groups":[]}),
+        json!({"kind":"chart","variant":"sparkline","color":"$accent","points":vec![1;257]}),
+        json!({"kind":"chart","variant":"meter","items":[{"title":"x","color":"$accent","value":-1}]}),
+        vector(json!([{"kind":"svg","value":"<svg/>"}])),
+        vector(json!([{"kind":"polygon","points":[[0,1],[2,3]]}])),
+        vector(json!([{"kind":"circle","cx":4097,"cy":0,"r":1}])),
+        vector(json!([{"kind":"circle","cx":0,"cy":0,"r":1,"svg":""}])),
+        vector(json!(vec![
+            json!({"kind":"circle","cx":0,"cy":0,"r":1});
+            257
+        ])),
+        json!({"kind":"vector","width":32,"height":32,"view_box":[0,0,0,10],"commands":[]}),
+        json!({"kind":"tab_strip","items":[],"select_action_id":"select","reorder_action_id":"  "}),
+    ] {
+        assert!(
+            serde_json::from_value::<UiNode>(node.clone()).is_err(),
+            "Rust 接受了 {node}"
+        );
+        assert!(
+            !validator.is_valid(
+                &json!({"id":42,"method":"ui.render","params":{"slot":"main_view","root":node}})
+            ),
+            "Schema 接受了 {node}"
+        );
+    }
+}
+
+#[test]
+fn graphics_limits_count_nested_series_and_paths_together() {
+    use serde_json::json;
+    use tether_plugins::UiNode;
+
+    for count in [128, 129] {
+        let group =
+            json!({"label":"样本","series":vec![json!({"value":1,"color":"$accent"});count]});
+        let path = json!({"kind":"polyline","points":vec![[1,2];count]});
+        for node in [
+            json!({"kind":"chart","variant":"bar","groups":[group,group]}),
+            json!({"kind":"vector","width":20,"height":20,"commands":[path,path]}),
+        ] {
+            let parsed = serde_json::from_value::<UiNode>(node);
+            if count == 128 {
+                assert!(parsed.is_ok());
+            } else {
+                assert!(parsed.unwrap_err().to_string().contains("256"));
+            }
+        }
+    }
 }

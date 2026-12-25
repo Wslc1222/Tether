@@ -447,6 +447,8 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `plugins.surface_event` | `{plugin_id,kind,params}` | 定向事件只发给对应代次的已认证连接，即使尚未挂载槽位。桥接剥离内部 surface_id。明确远端动作产生的 toast 只发给发起手机。未定向的 toast 和 command_tab 广播，其他未定向浮层按插件挂载转发。navigate 和 dialog 必须有明确的目标视口。 |
 | `plugins.webview_event` | `{plugin_id,event,params}` | 仅向 surface_id 对应的已认证连接投递。手机不可见内部 surface_id。 |
 
+桌面 v3 的 `ui.set_surface` 在宿主内转换为现有 `kind`。card 对应 popover，panel 对应 right_panel，tab 对应 command_tab。跨形态迁移先向同一视口发旧槽位的 `open:false`，再发新槽位的 `open:true`。面板 mode 仍只表示 overlay 或 docked。桥接丢弃未知 kind，定向消息和广播执行同一规则。
+
 后四类事件固定 `seq = 0`，按连接实时处理，不参与去重、游标推进或重放。只有正序号事件更新 `latest_seq` 和重连使用的 `since_seq`。客户端重连成功后丢弃旧视图基线，重新挂载可见槽位并调用 `plugins.get_views`，重新激活 WebView。挂载时可先收到首帧。若补丁缺少基线，可重新拉取该槽位。旧客户端忽略零序号事件即可。
 
 `modal` 的 `size` 支持 `sm`、`md`（默认）、`lg` 和 `full`。桌面 `full` 使用接近全屏的固定布局，移动端可按视口适配。

@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use super::{
     motion,
-    palette::{Palette, RADIUS_MICRO},
+    palette::{Elevation, Palette, RADIUS_MICRO},
     TetherWindow,
 };
 use crate::icons::AppIcon;
@@ -29,6 +29,7 @@ pub(super) struct TabStrip<'a> {
     pub add_tooltip: Option<&'a str>,
     pub grow: bool,
     pub max_width: f32,
+    pub reorder_from: Option<usize>,
 }
 
 pub(super) enum TabAction<'a> {
@@ -36,6 +37,48 @@ pub(super) enum TabAction<'a> {
     Rename(&'a str),
     Close(&'a str),
     Add,
+    Reorder { from: &'a str, to: &'a str },
+}
+
+struct TabDrag {
+    strip: SharedString,
+    id: String,
+    label: SharedString,
+}
+
+struct DragPreview(SharedString);
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current(cx);
+        div()
+            .max_w(px(210.))
+            .truncate()
+            .px_3()
+            .py_1()
+            .rounded(px(8.))
+            .bg(p.surface_bg)
+            .border_1()
+            .border_color(p.island_border)
+            .shadow(Elevation::Raised.shadows(p.is_dark))
+            .text_sm()
+            .text_color(p.text_primary)
+            .child(self.0.clone())
+    }
+}
+
+pub(super) fn reorder<T>(items: &mut [T], from: &str, to: &str, key: impl Fn(&T) -> &str) {
+    let Some(a) = items.iter().position(|v| key(v) == from) else {
+        return;
+    };
+    let Some(b) = items.iter().position(|v| key(v) == to) else {
+        return;
+    };
+    if a < b {
+        items[a..=b].rotate_left(1);
+    } else if a > b {
+        items[b..=a].rotate_right(1);
+    }
 }
 
 #[derive(Default)]
@@ -84,17 +127,44 @@ impl TabStrip<'_> {
             state.scroll.clone()
         });
 
+        // 让 flex 布局从实际分配宽度扣掉添加按钮和间距。相同基准、收缩率和下限保证等宽。
+        let max = self.max_width.clamp(84., 210.);
+        let n = self.items.len() as f32;
+        let ideal = max * n + 3. * (n - 1.).max(0.);
+        let drag_scroll = scroll.clone();
+        let strip = path.clone();
         let mut tabs = h_flex()
             .id(path.clone())
             .debug_selector(|| "plugin-tab-strip:viewport".into())
             .min_w_0()
+            .w_full()
+            .h(px(38.))
             .overflow_x_scroll()
             .track_scroll(&scroll)
+            .on_scroll(|_, window, _| window.refresh())
+            .on_drag_move(move |event: &DragMoveEvent<TabDrag>, window, cx| {
+                if event.drag(cx).strip != strip || !event.bounds.contains(&event.event.position) {
+                    return;
+                }
+                let x = event.event.position.x;
+                let delta = if x < event.bounds.left() + px(25.) {
+                    18.
+                } else if x > event.bounds.right() - px(25.) {
+                    -18.
+                } else {
+                    return;
+                };
+                let mut offset = drag_scroll.offset();
+                offset.x = (offset.x + px(delta)).clamp(-drag_scroll.max_offset().x, px(0.));
+                drag_scroll.set_offset(offset);
+                window.refresh();
+            })
             .gap(px(3.));
         for (index, item) in self.items.into_iter().enumerate() {
             let selected = active == Some(index);
             let tooltip = item.tooltip;
             let on_click = dispatch.clone();
+            let drag_state = state.clone();
             let state = state.clone();
             let id = item.id.to_owned();
             let mut tab = h_flex()
@@ -104,13 +174,13 @@ impl TabStrip<'_> {
                 .role(Role::Tab)
                 .aria_label(item.label.to_owned())
                 .cursor_pointer()
-                .flex_shrink_0()
+                .w(px(max))
+                .min_w(px(84.))
                 .h(px(28.))
-                .max_w(px(self.max_width))
                 .pl(px(9.))
                 .pr(px(6.))
-                .gap(px(7.))
-                .rounded(px(7.))
+                .gap(px(5.))
+                .rounded(px(9.))
                 .border_1()
                 .border_color(transparent_black())
                 .text_size(px(13.))
@@ -119,11 +189,18 @@ impl TabStrip<'_> {
                     selected,
                     |tab| {
                         tab.bg(palette.surface_bg)
-                            .border_color(palette.hairline)
+                            .border_color(palette.island_border)
+                            .shadow(Elevation::Card.shadows(palette.is_dark))
                             .text_color(palette.text_primary)
                             .font_medium()
                     },
-                    |tab| tab.hover(|s| s.bg(palette.hover()).text_color(palette.text_primary)),
+                    |tab| {
+                        tab.hover(|s| {
+                            s.bg(palette.island_bg.blend(palette.hover()))
+                                .shadow(Elevation::Card.shadows(palette.is_dark))
+                                .text_color(palette.text_primary)
+                        })
+                    },
                 )
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -146,6 +223,37 @@ impl TabStrip<'_> {
                         on_click(view, action, window, cx);
                     }
                 }));
+            if self.reorder_from.is_some_and(|first| index >= first) {
+                let target = item.id.to_owned();
+                let origin = path.clone();
+                let callback = dispatch.clone();
+                tab = tab
+                    .on_drag(
+                        TabDrag {
+                            strip: path.clone(),
+                            id: target.clone(),
+                            label: item.label.to_owned().into(),
+                        },
+                        move |drag, _, _, cx| {
+                            drag_state.update(cx, |state, _| state.rename_candidate = None);
+                            cx.new(|_| DragPreview(drag.label.clone()))
+                        },
+                    )
+                    .drag_over::<TabDrag>(move |style, _, _, _| style.border_color(palette.accent))
+                    .on_drop(cx.listener(move |view, drag: &TabDrag, window, cx| {
+                        if drag.strip == origin && drag.id != target {
+                            callback(
+                                view,
+                                TabAction::Reorder {
+                                    from: &drag.id,
+                                    to: &target,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }));
+            }
             if let Some((tint, pulse)) = item.dot {
                 let dot = div().size(px(6.)).flex_shrink_0().rounded_full().bg(tint);
                 tab = tab.child(if pulse {
@@ -159,11 +267,14 @@ impl TabStrip<'_> {
             }
             tab = tab.child(
                 v_flex()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .child(item.label.replace(['\n', '\r'], " ")),
             );
-            if let Some((badge, color)) = item.badge {
+            if let Some(("", color)) = item.badge {
+                tab = tab.child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(color));
+            } else if let Some((badge, color)) = item.badge {
                 tab = tab.child(
                     div()
                         .rounded_full()
@@ -195,26 +306,43 @@ impl TabStrip<'_> {
                         }),
                 );
             }
-            // 每个滚动子节点对应一个标签，分隔线不会改变 scroll_to_item 的索引。
-            let separate = index > 0 && !selected && active != Some(index - 1);
-            tabs = tabs.child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap(px(3.))
-                    .when(separate, |row| {
-                        row.child(div().w(px(1.)).h(px(13.)).bg(palette.hairline))
-                    })
-                    .child(tab),
-            );
+            tabs = tabs.child(tab);
         }
-        // 只有外层占满剩余宽度。内层按内容收缩，空白区不绑定点击或滚动事件。
+        let viewport = div().relative().min_w_0().w(px(ideal)).child(tabs).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    if scroll.max_offset().x + scroll.offset().x > px(1.) {
+                        let fade = Bounds::new(
+                            point(bounds.right() - px(18.), bounds.top()),
+                            size(px(18.), bounds.size.height),
+                        );
+                        window.paint_quad(fill(
+                            fade,
+                            linear_gradient(
+                                90.,
+                                linear_color_stop(palette.island_bg.opacity(0.), 0.),
+                                linear_color_stop(palette.island_bg, 1.),
+                            ),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
         let mut row = h_flex()
             .min_w_0()
-            .h(px(28.))
+            .h(px(38.))
             .gap(px(4.))
             .when(self.grow, |row| row.flex_1())
-            .child(tabs);
+            .child(viewport);
         if let Some(tooltip) = self.add_tooltip {
+            let add = if path.as_ref() == "session-tabs" {
+                "command-tab-add"
+            } else {
+                "plugin-tab-strip:add"
+            };
             row = row.child(
                 Self::button(
                     (ElementId::from("add-tab"), path).into(),
@@ -223,7 +351,7 @@ impl TabStrip<'_> {
                     false,
                     cx,
                 )
-                .debug_selector(|| "plugin-tab-strip:add".into())
+                .debug_selector(move || add.into())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     cx.stop_propagation();
                     dispatch(view, TabAction::Add, window, cx);

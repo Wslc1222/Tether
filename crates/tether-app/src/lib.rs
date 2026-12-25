@@ -51,6 +51,7 @@ pub fn run() {
         .run(move |cx| {
             init(cx);
             component::set_locale("zh-CN");
+            #[cfg(not(target_os = "macos"))]
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             ui::bind_diff_keys(cx);
@@ -66,8 +67,9 @@ pub fn run() {
                     titlebar: Some(TitlebarOptions {
                         title: Some("Tether".into()),
                         appears_transparent: cfg!(target_os = "macos"),
-                        traffic_light_position: cfg!(target_os = "macos")
-                            .then(|| point(px(12.), px(14.))),
+                        traffic_light_position: cfg!(target_os = "macos").then(|| {
+                            point(px(19.), px(ui::TOP_INSET + (ui::CHROME_TOP - 12.) * 0.5))
+                        }),
                     }),
                     ..Default::default()
                 },
@@ -78,6 +80,32 @@ pub fn run() {
                     let content = cx.new(|cx| {
                         TetherWindow::new(window, cx, notifications, notification_actions)
                     });
+                    #[cfg(target_os = "macos")]
+                    {
+                        let view = content.downgrade();
+                        window.on_window_should_close(cx, move |window, cx| {
+                            view.update(cx, |view, cx| view.can_close_window(window, cx))
+                                .unwrap_or(true)
+                        });
+                        let view = content.downgrade();
+                        let handle = window.window_handle();
+                        cx.on_action(move |_: &Quit, cx| {
+                            let view = view.clone();
+                            cx.defer(move |cx| {
+                                let close = handle
+                                    .update(cx, |_, window, cx| {
+                                        view.update(cx, |view, cx| {
+                                            view.can_close_window(window, cx)
+                                        })
+                                        .unwrap_or(true)
+                                    })
+                                    .unwrap_or(true);
+                                if close {
+                                    cx.quit();
+                                }
+                            });
+                        });
+                    }
                     #[cfg(target_os = "macos")]
                     let content = cx.new(|_| MacWindowChrome {
                         content,
@@ -111,7 +139,10 @@ struct TitlebarGesture {
 impl TitlebarGesture {
     fn press(&mut self, event: &MouseDownEvent, default_prevented: bool) -> bool {
         // 控件可能在首击后移动，只有两次都按在顶栏空白区才执行系统双击动作。
-        let blank = event.position.y < px(40.) && !default_prevented;
+        let blank = event.position.y >= px(0.)
+            && event.position.y < px(ui::TOP_INSET + ui::CHROME_TOP)
+            && event.position.x >= px(78.)
+            && !default_prevented;
         let double_click = event.click_count == 2 && self.first_press_blank && blank;
         self.first_press_blank = event.click_count == 1 && blank;
         self.draggable = self.first_press_blank;
@@ -216,6 +247,16 @@ mod tests {
         assert!(!gesture.press(&press(1), false));
         assert!(gesture.press(&press(2), false));
         assert!(!gesture.press(&press(3), false));
+        let mut edge = press(1);
+        edge.position.y = px(crate::ui::TOP_INSET + crate::ui::CHROME_TOP);
+        gesture.press(&edge, false);
+        assert!(!gesture.draggable);
+        edge.position.y -= px(1.);
+        gesture.press(&edge, false);
+        assert!(gesture.draggable);
+        edge.position.x = px(32.);
+        gesture.press(&edge, false);
+        assert!(!gesture.draggable);
     }
 
     #[gpui_kit::test]

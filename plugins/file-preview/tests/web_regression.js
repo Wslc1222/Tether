@@ -11,6 +11,7 @@ class Element {
   constructor(tag) {
     this.tag=tag;
     this.style={setProperty(name,value){this[name]=value;}};
+    this.dataset={};
     this.childNodes=[];
     this.classes=new Set();
     this.classList={
@@ -67,9 +68,18 @@ const context=vm.createContext({
     }
   },
   window:{
-    addEventListener(name,callback){ this[name]=callback; },
+    listeners:new Map(),
+    addEventListener(name,callback){
+      this[name]=callback;
+      if(!this.listeners.has(name)) this.listeners.set(name,[]);
+      this.listeners.get(name).push(callback);
+    },
+    dispatch(name,detail){
+      for(const fn of this.listeners.get(name)??[]) fn({detail});
+    },
     tether:{
       postMessage(frame){ sent.push(frame); return Promise.resolve(); },
+      invoke:()=>Promise.resolve({}),
       ready:()=>new Promise(()=>{}),
       on(event,fn){ message=fn; }
     }
@@ -539,6 +549,47 @@ vm.runInContext(`
 `,context).catch(error=>{console.error(error);process.exitCode=1;});
 
 // 可选真浏览器回归：安装 playwright-core 和 Chromium 后使用 node tests/web_regression.js --layout。
+vm.runInContext(`
+const css=fs.readFileSync(path.resolve(__dirname,"../web/style.css"),"utf8");
+for(const token of [
+  "--tether-accent","--tether-accent-fg","--tether-accent-text",
+  "--tether-tint-canvas","--tether-tint-island","--tether-tint-soft",
+  "--tether-tint-selected","--tether-border-highlight","--tether-shadow-card"
+]) {
+  assert.ok(css.includes(token),"style.css 缺少变量 "+token);
+}
+window.dispatch("appearancechange",{
+  theme:"dark",
+  accent_hex:"#2A6F97",
+  motion_mode:"crisp",
+  reduce_motion:true,
+  tokens:{
+    "--tether-accent":"#70bce5",
+    "--tether-accent-fg":"#141414",
+    "--tether-accent-text":"#89d0f5",
+    "--tether-tint-canvas":"#15181b",
+    "--tether-tint-island":"#1d2226",
+    "--tether-tint-soft":"#22292f",
+    "--tether-tint-selected":"#233846",
+    "--tether-border-highlight":"#3a5568",
+    "--tether-shadow-card":"0 2px 8px rgba(0,0,0,0.400)"
+  }
+});
+assert.ok(document.documentElement.classes.has("dark"));
+assert.ok(!document.documentElement.classes.has("light"));
+assert.equal(document.documentElement.dataset.motion,"crisp");
+assert.equal(document.documentElement.dataset.accent,"#2A6F97");
+assert.equal(document.documentElement.style["--tether-tint-canvas"],"#15181b");
+assert.equal(document.documentElement.style["--tether-accent-text"],"#89d0f5");
+assert.equal(document.documentElement.style["--tether-border-highlight"],"#3a5568");
+assert.equal(document.documentElement.style["--tether-shadow-card"],"0 2px 8px rgba(0,0,0,0.400)");
+window.dispatch("themechange",{theme:"light"});
+assert.ok(document.documentElement.classes.has("light"));
+assert.ok(!document.documentElement.classes.has("dark"));
+window.dispatch("motionchange",{motion_mode:"lively",reduce_motion:false});
+assert.equal(document.documentElement.dataset.motion,"lively");
+`,Object.assign(context,{fs,path,__dirname}));
+
 if(process.argv.includes("--layout")) (async()=>{
   const {chromium}=require("playwright-core");
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});

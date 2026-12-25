@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::{
     base::{
         h_flex,
-        motion::{transition, MotionReveal, Presence, PresenceSample, Transition},
+        motion::{spring, transition, MotionReveal, Presence, PresenceSample, Spring, Transition},
         set_reduce_motion_preference, ReduceMotionPreference, StyledExt, TestTextExt,
     },
     component::{
@@ -26,10 +26,13 @@ const LOOP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 24 + 1);
 
 pub(super) fn apply_preference(reduced: bool, cx: &mut App) {
     if reduced {
-        if let Some(clocks) = cx.try_global::<WindowLoopClocks>() {
-            for clock in clocks.0.values().filter_map(Weak::upgrade) {
-                clock.cancel();
-            }
+        for clock in cx
+            .default_global::<WindowLoopClocks>()
+            .0
+            .drain()
+            .filter_map(|(_, clock)| clock.upgrade())
+        {
+            clock.cancel();
         }
     }
     set_reduce_motion_preference(
@@ -40,6 +43,53 @@ pub(super) fn apply_preference(reduced: bool, cx: &mut App) {
         },
         cx,
     );
+}
+
+pub(super) fn press_offset(
+    id: impl Into<ElementId>,
+    down: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Pixels {
+    if cx.reduce_motion() {
+        return px(0.);
+    }
+    spring(
+        id.into(),
+        if down { px(1.5) } else { px(0.) },
+        Spring::new(Duration::from_millis(190)).with_damping(0.72),
+        window,
+        cx,
+    )
+}
+
+pub(super) fn shake(el: Div, id: impl Into<ElementId>, cx: &App) -> AnyElement {
+    if cx.reduce_motion() {
+        return el.into_any_element();
+    }
+    el.with_animation(id, Animation::new(Duration::from_millis(250)), |el, t| {
+        let x = (t * std::f32::consts::TAU * 3.).sin() * (1. - t) * 4.;
+        el.relative().left(px(x))
+    })
+    .into_any_element()
+}
+
+pub(super) fn surface_color(
+    id: impl Into<ElementId>,
+    target: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> Hsla {
+    if cx.reduce_motion() {
+        return target;
+    }
+    transition(
+        id.into(),
+        target,
+        Transition::new(HOVER).easing(cx.theme().motion_tokens().easing_move.clone()),
+        window,
+        cx,
+    )
 }
 
 pub(super) fn presence(
@@ -53,7 +103,7 @@ pub(super) fn presence(
     let mounted = window.use_keyed_state((id.clone(), "mounted"), cx, |_, _| false);
     let was_mounted = *mounted.read(cx);
     let easing = cx.theme().motion_tokens().easing_enter.clone();
-    let duration = if !visible && !was_mounted {
+    let duration = if cx.reduce_motion() || (!visible && !was_mounted) {
         Duration::ZERO
     } else {
         duration
@@ -168,7 +218,10 @@ pub(super) struct LoopClock {
 }
 
 impl LoopClock {
-    pub fn begin_frame(window: &mut Window, cx: &mut App) -> Rc<Self> {
+    pub fn begin_frame(window: &mut Window, cx: &mut App) -> Option<Rc<Self>> {
+        if cx.reduce_motion() {
+            return None;
+        }
         let now = cx.background_executor().now();
         let clock = window
             .use_keyed_state("window-loop-clock", cx, |_, _| {
@@ -193,10 +246,7 @@ impl LoopClock {
         clock
             .sample
             .set(elapsed - Duration::from_nanos(since_tick as u64));
-        if cx.reduce_motion() {
-            clock.cancel();
-        }
-        clock
+        Some(clock)
     }
 
     fn current(window: &Window, cx: &App) -> Option<Rc<Self>> {
@@ -492,13 +542,7 @@ pub(super) fn interactive_surface(
     } else {
         idle
     };
-    let color = transition(
-        (id, "surface-color"),
-        target,
-        Transition::new(HOVER).easing(cx.theme().motion_tokens().easing_move.clone()),
-        window,
-        cx,
-    );
+    let color = surface_color((id, "surface-color"), target, window, cx);
     el.bg(color)
         .cursor_pointer()
         .on_hover({
@@ -650,7 +694,7 @@ mod tests {
     impl Render for ClockWindow {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let clock = LoopClock::begin_frame(window, cx);
-            self.clock = Some(clock.clone());
+            self.clock = clock.clone();
             self.phases.borrow_mut().clear();
             h_flex()
                 .children((0..self.count).map(|_| {
@@ -662,7 +706,11 @@ mod tests {
                 }))
                 .child(canvas(
                     |_, _, _| (),
-                    move |_, (), window, cx| clock.finish_frame(window, cx),
+                    move |_, (), window, cx| {
+                        if let Some(clock) = clock {
+                            clock.finish_frame(window, cx)
+                        }
+                    },
                 ))
         }
     }
@@ -715,19 +763,27 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(clock.refreshes.get(), 1);
 
+        draw(&mut visual);
+        assert!(handle
+            .read_with(&visual, |view, _| view.clock.is_none())
+            .unwrap());
         visual.update(|_, cx| apply_preference(false, cx));
         draw(&mut visual);
-        assert!(clock.pending.borrow().is_some());
+        let resumed = handle
+            .read_with(&visual, |view, _| view.clock.clone().unwrap())
+            .unwrap();
+        assert!(resumed.pending.borrow().is_some());
         handle
             .update(&mut visual, |view, _, _| view.count = 0)
             .unwrap();
         draw(&mut visual);
         assert!(
-            clock.pending.borrow().is_none(),
+            resumed.pending.borrow().is_none(),
             "卸载循环组件的帧直接取消任务"
         );
         visual.executor().advance_clock(Duration::from_millis(100));
         visual.run_until_parked();
         assert_eq!(clock.refreshes.get(), 1);
+        assert_eq!(resumed.refreshes.get(), 0);
     }
 }

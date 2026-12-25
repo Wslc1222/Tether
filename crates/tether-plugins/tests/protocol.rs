@@ -208,7 +208,13 @@ fn legacy_v3_app_frames_keep_the_strict_four_field_shape() {
         let mut frame = serde_json::to_value(frame).unwrap();
         assert!(old_validator.is_valid(&frame["params"]["app"]));
         assert!(new_validator.is_valid(&frame), "{frame}");
-        for field in ["motion_mode", "reduce_motion"] {
+        for field in [
+            "motion_mode",
+            "reduce_motion",
+            "theme_preference",
+            "accent_hex",
+            "tokens",
+        ] {
             assert!(frame["params"]["app"].get(field).is_none());
             frame["params"]["app"][field] = json!(PluginMotionMode::Crisp);
             assert!(!old_validator.is_valid(&frame["params"]["app"]));
@@ -778,6 +784,35 @@ fn main_header_manifest_requires_main_view_rail_and_allows_hybrid_webview() {
         "entries":{"rail":{"icon":"list","label":"顶栏","target":"main_view",
             "main_layout":"fixed","hide_host_header":true}}
     });
+    let mut tools = base.clone();
+    tools["slots"] = json!([
+        "main_view",
+        "header_tools",
+        "popover",
+        "right_panel",
+        "command_tab"
+    ]);
+    tools["entries"]["header_actions"] = json!([{
+        "id":"members","mode":"popover","label":"成员","icon":"list",
+        "scope":"view_local","views":["plugin:header"],"surfaces":["card","panel","tab"]
+    }]);
+    let mut missing_header_owner = tools.clone();
+    missing_header_owner["slots"] = json!(["header_tools"]);
+    missing_header_owner
+        .as_object_mut()
+        .unwrap()
+        .remove("entries");
+    let mut no_main = tools.clone();
+    no_main["slots"] = json!(["popover", "right_panel", "command_tab"]);
+    no_main["entries"].as_object_mut().unwrap().remove("rail");
+    let mut missing_slot = tools.clone();
+    missing_slot["slots"] = json!(["main_view", "popover", "header_tools", "right_panel"]);
+    let mut invalid_scope = tools.clone();
+    invalid_scope["entries"]["header_actions"][0]["scope"] = json!("global");
+    let mut duplicate = tools.clone();
+    duplicate["entries"]["header_actions"][0]["surfaces"] = json!(["card", "card"]);
+    let mut empty = tools.clone();
+    empty["entries"]["header_actions"][0]["surfaces"] = json!([]);
     let mut missing_view = base.clone();
     missing_view["slots"] = json!(["main_header"]);
     let mut missing_rail = base.clone();
@@ -793,6 +828,13 @@ fn main_header_manifest_requires_main_view_rail_and_allows_hybrid_webview() {
     frontend_main_only["slots"] = json!(["main_view"]);
     for (manifest, valid) in [
         (base, true),
+        (tools, true),
+        (no_main, false),
+        (missing_header_owner, false),
+        (missing_slot, false),
+        (invalid_scope, false),
+        (duplicate, false),
+        (empty, false),
         (missing_view, false),
         (missing_rail, false),
         (wrong_target, false),
@@ -865,6 +907,8 @@ fn main_header_frames_accept_render_patch_visibility_and_actions() {
         ),
     ] {
         let mut wire = serde_json::to_value(frame).unwrap();
+        frames.validate(&wire).unwrap();
+        wire["params"]["slot"] = json!("header_tools");
         frames.validate(&wire).unwrap();
         wire["params"]["slot"] = json!("main_toolbar");
         assert!(!frames.is_valid(&wire));

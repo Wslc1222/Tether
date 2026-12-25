@@ -11,6 +11,156 @@ MODAL = "modal"
 POPOVER = "popover"
 EDITOR_KEY = "workspace-diff-editor"
 TONES = {"M": "warning", "A": "success", "D": "danger", "R": "info", "?": "muted"}
+CARD_PAGE_SIZE = 4
+CARD_CATEGORIES = ("all", "modified", "added", "other")
+
+
+def toolbar_style() -> dict:
+    return {
+        "bg": "$surface.elevated",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 10,
+        "padding": [4, 8],
+        "elevation": "card",
+        "inner_highlight": True,
+    }
+
+
+def summary_style() -> dict:
+    return {
+        "gradient": {"from": "$surface.island", "to": "$tint.soft", "angle_deg": 90},
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 10,
+        "padding": [6, 10],
+        "elevation": "card",
+        "inner_highlight": True,
+    }
+
+
+def segment_box_style() -> dict:
+    return {
+        "bg": "$surface.inset",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 8,
+        "padding": 2,
+    }
+
+
+def list_container_style(*, wide: bool = False) -> dict:
+    return {
+        "bg": "$surface.island",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 10 if wide else 8,
+        "padding": 8 if wide else 6,
+        "elevation": "card" if wide else "none",
+        "inner_highlight": True,
+    }
+
+
+def repo_header_style() -> dict:
+    return {
+        "bg": "$surface.inset",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 8,
+        "padding": [0, 8],
+        "hover": {"bg": "$tint.soft", "border_color": "$border.highlight"},
+        "transition": {"duration": "fast", "easing": "ease"},
+    }
+
+
+def file_card_style(active: bool, *, compact: bool = False) -> dict:
+    pad = [0, 8] if compact else [0, 10]
+    if active:
+        return {
+            "bg": "$tint.selected",
+            "border_color": "$accent",
+            "border_width": 1,
+            "radius": 8,
+            "padding": pad,
+            "elevation": "card",
+            "inner_highlight": True,
+            "hover": {"border_color": "$accent", "elevation": "raised", "translate_y": -1},
+            "active": {"translate_y": 0, "opacity": 0.92},
+            "transition": {"duration": "fast", "easing": "ease"},
+        }
+    return {
+        "bg": "$surface.elevated",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 8,
+        "padding": pad,
+        "elevation": "none",
+        "inner_highlight": True,
+        "hover": {
+            "bg": "$tint.soft",
+            "border_color": "$border.highlight",
+            "elevation": "card",
+            "translate_y": -1,
+        },
+        "active": {"bg": "$tint.selected", "translate_y": 0},
+        "transition": {"duration": "fast", "easing": "ease"},
+    }
+
+
+def picker_style() -> dict:
+    return {
+        "bg": "$surface.elevated",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 8,
+        "padding": [0, 8],
+        "elevation": "card",
+        "inner_highlight": True,
+        "hover": {"bg": "$tint.soft", "border_color": "$border.highlight"},
+        "transition": {"duration": "fast", "easing": "ease"},
+    }
+
+
+def shortcut_button_style() -> dict:
+    return {
+        "radius": 8,
+        "elevation": "card",
+        "hover": {"elevation": "raised", "translate_y": -1},
+        "active": {"translate_y": 0, "opacity": 0.92},
+        "transition": {"duration": "fast", "easing": "ease"},
+    }
+
+
+def status_bar_style() -> dict:
+    return {
+        "bg": "$surface.inset",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 8,
+        "padding": [3, 8],
+    }
+
+
+def conflict_style() -> dict:
+    return {
+        "bg": "$surface.elevated",
+        "border_color": "$status.warning",
+        "border_width": 1,
+        "radius": 8,
+        "padding": [8, 10],
+        "elevation": "card",
+        "inner_highlight": True,
+    }
+
+
+def pagination_style() -> dict:
+    return {
+        "bg": "$surface.inset",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 8,
+        "padding": [2, 6],
+    }
 
 
 def text(value: str, tone: str = "neutral") -> dict:
@@ -36,6 +186,77 @@ def repository_ratio(repositories: dict[str, RepoGroup]) -> str:
     return f"{changed}/{len(repositories)}"
 
 
+def change_category(change: Change) -> str:
+    if change.status == "M":
+        return "modified"
+    if change.status in ("A", "?"):
+        return "added"
+    return "other"
+
+
+def category_counts(changes: list[Change]) -> dict[str, int]:
+    counts = {"all": len(changes), "modified": 0, "added": 0, "other": 0}
+    for item in changes:
+        counts[change_category(item)] += 1
+    return counts
+
+
+def filter_by_category(changes: list[Change], category: str) -> list[Change]:
+    if category == "all":
+        return changes
+    return [item for item in changes if change_category(item) == category]
+
+
+def overview_page_count(repositories: dict[str, RepoGroup], expanded: dict[str, bool],
+                        category: str) -> tuple[int, int]:
+    matched = 0
+    for group in repositories.values():
+        items = filter_by_category(group.changes, category)
+        if expanded.get(group.repo_id, bool(items)):
+            matched += len(items)
+    total_pages = max(1, (matched + CARD_PAGE_SIZE - 1) // CARD_PAGE_SIZE)
+    return matched, total_pages
+
+
+def overview_category_tabs(changes: list[Change], active: str) -> dict:
+    counts = category_counts(changes)
+    other_statuses = {item.status for item in changes if change_category(item) == "other"}
+    options = [
+        {"value": "all", "label": f"全部 {counts['all']}"},
+        {"value": "modified", "label": f"已修改 {counts['modified']}"},
+        {"value": "added", "label": f"新增/未跟踪 {counts['added']}"},
+    ]
+    if counts["other"] > 0 or active == "other":
+        if other_statuses == {"D"}:
+            other_label = "已删除"
+        elif other_statuses == {"R"}:
+            other_label = "重命名"
+        else:
+            other_label = "删/改名"
+        options.append({"value": "other", "label": f"{other_label} {counts['other']}"})
+    return {
+        "kind": "box",
+        "node_style": segment_box_style(),
+        "children": [{
+            "kind": "segmented",
+            "key": "overview-category",
+            "action_id": "overview.category",
+            "selected": active,
+            "full_width": True,
+            "options": options,
+        }],
+    }
+
+
+def path_suffixes(changes: list[Change]) -> Counter:
+    # 按路径分量统计后缀，同名时向上取到能区分文件的最短父路径。
+    suffixes = Counter()
+    for item in changes:
+        parts = Path(item.path).parts
+        suffixes.update(parts[i:] for i in range(len(parts)))
+    return suffixes
+
+
 def repository_select(repositories: dict[str, RepoGroup], repo_filter: str) -> dict:
     return {
         "kind": "select", "key": "diff-repository", "action_id": "diff.filter",
@@ -46,17 +267,51 @@ def repository_select(repositories: dict[str, RepoGroup], repo_filter: str) -> d
     }
 
 
-def repository_rows(group: RepoGroup, visible: list[Change], selected: str | None,
-                    dirty: bool, slot: str, expanded: dict[str, bool]) -> list[dict]:
+def file_row(repo_id: str, item: Change, selected: str | None, dirty: bool, slot: str,
+             *, suffixes: Counter | None = None) -> dict:
+    path = Path(item.path)
+    active = item.path == selected
+    label = path.name
+    if slot == POPOVER and suffixes is not None:
+        parts = path.parts
+        start = len(parts) - 1
+        while start > 0 and suffixes[parts[start:]] > 1:
+            start -= 1
+        label = "/".join(parts[start:])
+    children = [{"kind": "badge", "label": item.status, "tone": TONES[item.status]},
+                {"kind": "box", "grow": True,
+                 "children": [text(label, "accent" if active else "neutral")]}]
+    if slot == PANEL and path.parent.parts:
+        children.append({"kind": "box", "fit_content": True, "max_width": 144,
+                         "children": [text(str(path.parent), "muted")]})
+    if active and dirty:
+        children.append({"kind": "dot", "tone": "warning", "size": 6})
+    if item.lines_omitted:
+        children.append({"kind": "badge", "label": "大文件", "tone": "muted",
+                         "tooltip": "超过 512 KiB，未统计行数"})
+    else:
+        children.extend(totals(item.additions, item.deletions))
+    return {
+        "kind": "box", "direction": "row", "align": "center", "gap": "xs",
+        "height": 32 if slot == POPOVER else 30, "radius": "sm", "border": False,
+        "action_id": "overview.select" if slot == POPOVER else "diff.select",
+        "payload": {"repo_id": repo_id, "path": item.path},
+        "tooltip": f"{item.old_path} → {item.path}" if item.old_path else item.path,
+        "node_style": file_card_style(active, compact=slot != TAB and slot != MODAL),
+        "children": children,
+    }
+
+
+def repo_header_row(group: RepoGroup, visible: list[Change], slot: str, opened: bool) -> dict:
     repo_id = group.repo_id
-    opened = expanded.get(repo_id, bool(visible))
     stats = (totals(sum(c.additions for c in visible), sum(c.deletions for c in visible))
              if visible else [text("无改动", "muted")])
-    rows = [{
+    return {
         "kind": "box", "direction": "row", "align": "center", "gap": "xs",
-        "height": 30, "padding_x": "xs", "radius": "sm", "surface": "lane", "border": False,
+        "height": 30, "radius": "sm", "border": False,
         "action_id": "overview.toggle" if slot == POPOVER else "diff.toggle",
         "payload": {"repo_id": repo_id}, "tooltip": f"{group.label} · {group.repo.branch}",
+        "node_style": repo_header_style(),
         "children": [
             {"kind": "icon", "name": "chevron-down" if opened else "chevron-right", "size": 12},
             {"kind": "box", "grow": True,
@@ -66,19 +321,21 @@ def repository_rows(group: RepoGroup, visible: list[Change], selected: str | Non
                            "tooltip": group.repo.branch}]},
             *stats,
         ],
-    }]
+    }
+
+
+def repository_rows(group: RepoGroup, visible: list[Change], selected: str | None,
+                    dirty: bool, slot: str, expanded: dict[str, bool]) -> list[dict]:
+    repo_id = group.repo_id
+    opened = expanded.get(repo_id, bool(visible))
+    rows = [repo_header_row(group, visible, slot, opened)]
     if not opened:
         return rows
     if not visible:
         rows.append(text("当前仓库无改动", "muted"))
         return rows
     wide = slot in (TAB, MODAL)
-    if slot == POPOVER:
-        # 按路径分量统计后缀，同名时向上取到能区分文件的最短父路径。
-        suffixes = Counter()
-        for item in visible:
-            parts = Path(item.path).parts
-            suffixes.update(parts[i:] for i in range(len(parts)))
+    suffixes = path_suffixes(group.changes) if slot == POPOVER else None
     directory = None
     for item in visible:
         path = Path(item.path)
@@ -89,36 +346,7 @@ def repository_rows(group: RepoGroup, visible: list[Change], selected: str | Non
                              {"kind": "icon", "name": "folder-open", "size": 13},
                              text(str(directory) if directory.parts else "仓库根目录", "muted"),
                          ]})
-        active = item.path == selected
-        label = path.name
-        if slot == POPOVER:
-            parts = path.parts
-            start = len(parts) - 1
-            while start > 0 and suffixes[parts[start:]] > 1:
-                start -= 1
-            label = "/".join(parts[start:])
-        children = [{"kind": "badge", "label": item.status, "tone": TONES[item.status]},
-                    {"kind": "box", "grow": True,
-                     "children": [text(label, "accent" if active else "neutral")]}]
-        if slot == PANEL and path.parent.parts:
-            children.append({"kind": "box", "fit_content": True, "max_width": 144,
-                             "children": [text(str(path.parent), "muted")]})
-        if active and dirty:
-            children.append({"kind": "dot", "tone": "warning", "size": 6})
-        if item.lines_omitted:
-            children.append({"kind": "badge", "label": "大文件", "tone": "muted",
-                             "tooltip": "超过 512 KiB，未统计行数"})
-        else:
-            children.extend(totals(item.additions, item.deletions))
-        rows.append({
-            "kind": "box", "direction": "row", "align": "center", "gap": "xs",
-            "height": 30, "padding_x": "sm", "radius": "sm",
-            "action_id": "overview.select" if slot == POPOVER else "diff.select",
-            "payload": {"repo_id": repo_id, "path": item.path},
-            "tooltip": f"{item.old_path} → {item.path}" if item.old_path else item.path,
-            **({"surface": "lane", "tone": "accent", "border": False} if active else {}),
-            "children": children,
-        })
+        rows.append(file_row(repo_id, item, selected, dirty, slot, suffixes=suffixes))
     return rows
 
 
@@ -141,7 +369,13 @@ def visible_changes(repositories: dict[str, RepoGroup], repo_filter: str,
 def overview(name: str, repositories: dict[str, RepoGroup], changes: list[Change],
              repo_id: str, expanded: dict[str, bool], selected: str | None,
              dirty: bool, empty: str, pending: bool, *, draft_protected: bool,
-             hint: str = "", inspector: bool = False) -> dict:
+             hint: str = "", inspector: bool = False,
+             category: str = "all", page: int = 0) -> dict:
+    if category not in CARD_CATEGORIES:
+        category = "all"
+    if category != "all" and not filter_by_category(changes, category):
+        category = "all"
+        page = 0
     count = len(repositories)
     title = [{"kind": "text", "value": "代码变更", "style": "body"}]
     if count > 1:
@@ -161,8 +395,10 @@ def overview(name: str, repositories: dict[str, RepoGroup], changes: list[Change
         *totals(sum(c.additions for c in changes), sum(c.deletions for c in changes)),
     ]
     children = [
-        {"kind": "row", "gap": "xs", "align": "center", "wrap": False, "children": title},
-        {"kind": "row", "gap": "sm", "align": "center", "wrap": True, "children": summary},
+        {"kind": "row", "gap": "xs", "align": "center", "wrap": False,
+         "node_style": toolbar_style(), "children": title},
+        {"kind": "row", "gap": "sm", "align": "center", "wrap": True,
+         "node_style": summary_style(), "children": summary},
     ]
     if any(c.lines_omitted for c in changes):
         children.append(text("行数不含超过 512 KiB 的新文件", "muted"))
@@ -172,14 +408,85 @@ def overview(name: str, repositories: dict[str, RepoGroup], changes: list[Change
         children.append({"kind": "badge", "tone": "warning", "dot": True,
                          "label": "原工作区有未保存草稿" if pending else "有未保存草稿",
                          "tooltip": selected})
+    if changes:
+        children.append(overview_category_tabs(changes, category))
     if changes or count > 1:
+        matched_total, total_pages = overview_page_count(repositories, expanded, category)
+        page = min(max(page, 0), total_pages - 1)
+        start = page * CARD_PAGE_SIZE
+        end = start + CARD_PAGE_SIZE
+        cursor = 0
         rows = []
         for group in repositories.values():
-            rows.extend(repository_rows(group, group.changes, selected if group.repo_id == repo_id else None,
-                                        dirty, POPOVER, expanded))
-        children.append({"kind": "scroll", "key": "overview-files", "max_height": 340, "children": rows})
+            filtered = filter_by_category(group.changes, category)
+            opened = expanded.get(group.repo_id, bool(filtered))
+            slice_items: list[Change] = []
+            if opened and filtered:
+                g_start = cursor
+                g_end = cursor + len(filtered)
+                cursor = g_end
+                lo = max(start, g_start)
+                hi = min(end, g_end)
+                if lo < hi:
+                    slice_items = filtered[lo - g_start:hi - g_start]
+            show_header = (
+                count == 1
+                or bool(slice_items)
+                or group.repo_id in expanded
+                or total_pages == 1
+            )
+            if not show_header:
+                continue
+            rows.append(repo_header_row(group, filtered, POPOVER, opened))
+            if not opened:
+                continue
+            if not filtered:
+                rows.append(text("当前仓库无改动" if category == "all" else "该分类暂无变更", "muted"))
+                continue
+            suffixes = path_suffixes(group.changes)
+            for item in slice_items:
+                rows.append(file_row(
+                    group.repo_id, item, selected if group.repo_id == repo_id else None,
+                    dirty, POPOVER, suffixes=suffixes,
+                ))
+        if rows:
+            children.append({"kind": "column", "key": "overview-files", "gap": "xs", "children": rows})
+        elif changes:
+            children.append(text("该分类暂无变更", "muted"))
+        if total_pages > 1:
+            children.append({
+                "kind": "row", "key": "overview-pagination", "align": "center", "gap": "xs",
+                "wrap": False, "node_style": pagination_style(),
+                "children": [
+                    button("overview.page", "chevron-left", "上一页",
+                           payload={"delta": -1}, disabled=page <= 0),
+                    {"kind": "spacer", "size": "flex"},
+                    text(f"{page + 1} / {total_pages} 页 · {matched_total} 项", "muted"),
+                    {"kind": "spacer", "size": "flex"},
+                    button("overview.page", "chevron-right", "下一页",
+                           payload={"delta": 1}, disabled=page >= total_pages - 1),
+                ],
+            })
     if not changes:
         children.append(text(empty, "muted"))
+    if changes or draft_protected:
+        children.append({
+            "kind": "row", "key": "overview-footer", "gap": "xs", "align": "center", "wrap": False,
+            "children": [
+                {"kind": "box", "grow": True, "children": [{
+                    "kind": "button", "action_id": "overview.panel", "icon": "panel-right",
+                    "label": "侧边展开", "tone": "secondary", "size": "xs",
+                    "full_width": True, "right_panel_trigger": True,
+                    "node_style": shortcut_button_style(),
+                }]},
+                {"kind": "box", "grow": True, "children": [{
+                    "kind": "button", "action_id": "overview.tab", "icon": "maximize-2",
+                    "label": "全宽查看" if inspector else "在新标签页打开",
+                    "tone": "primary", "size": "xs", "full_width": True,
+                    "node_style": shortcut_button_style(),
+                }]},
+            ],
+        })
     return {"kind": "column", "gap": "sm", "children": children}
 
 
@@ -232,7 +539,8 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup],
         tools.append(button("diff.panel", "panel-right", "回到右侧栏", right_panel_trigger=True))
     else:
         tools.append(button("diff.expand", "maximize-2", "全宽查看" if inspector else "在新标签页打开"))
-    children = [{"kind": "row", "gap": "xs", "align": "center", "wrap": False, "children": tools}]
+    children = [{"kind": "row", "gap": "xs", "align": "center", "wrap": False,
+                 "node_style": toolbar_style(), "children": tools}]
     visible = visible_changes(repositories, repo_filter, query, slot)
     files = []
     if wide and multi:
@@ -252,9 +560,9 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup],
         if current and not current.lines_omitted:
             picker.extend(totals(current.additions, current.deletions))
         children.append({"kind": "box", "direction": "row", "align": "center", "height": 30,
-                         "padding_x": "sm", "gap": "sm", "surface": "lane", "border": False,
+                         "gap": "sm", "border": False,
                          "tooltip": f"{group.label} / {preview.path}", "action_id": "diff.picker",
-                         "children": picker})
+                         "node_style": picker_style(), "children": picker})
     if wide or (preview and picker_open):
         if wide or query or sum(len(g.changes) for g in repositories.values()
                                 if not repo_filter or g.repo_id == repo_filter) > 4:
@@ -275,11 +583,12 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup],
                 *totals(added, deleted),
             ]})
         else:
-            children.extend(files)
+            children.append({"kind": "box", "gap": "xs", "border": False,
+                             "node_style": list_container_style(wide=False), "children": files})
     if conflict:
         children.append({
-            "kind": "box", "surface": "lane", "tone": "warning", "padding": "sm",
-            "radius": "sm", "gap": "xs", "children": [
+            "kind": "box", "surface": "lane", "tone": "warning", "border": False,
+            "radius": "sm", "gap": "xs", "node_style": conflict_style(), "children": [
                 {"kind": "text", "tone": "warning", "value": "文件已被外部修改，已阻止覆盖"},
                 {"kind": "row", "wrap": True, "gap": "sm", "children": [
                     {"kind": "button", "tone": "danger", "size": "sm",
@@ -336,19 +645,20 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup],
             }
         children.append(editor)
         if not preview.warning:
-            children.extend([{"kind": "divider"},
-                             {"kind": "row", "align": "center", "gap": "sm", "wrap": False, "children": [
+            children.append({"kind": "row", "align": "center", "gap": "sm", "wrap": False,
+                             "node_style": status_bar_style(), "children": [
                                  text("UTF-8", "muted"),
                                  text("CRLF" if "\r\n" in preview.modified else "LF", "muted"),
                                  {"kind": "spacer", "size": "flex"}, cursor_position(cursor),
                                  text("只读" if preview.read_only else "⌘S 保存", "muted"),
-                             ]}])
+                             ]})
     else:
         children.append(text(empty, "muted"))
     if wide:
         return {"kind": "box", "direction": "row", "grow": True, "align": "stretch",
                 "gap": "sm", "padding": "sm", "children": [
-                    {"kind": "box", "width": 240, "min_width": 240, "gap": "sm", "children": files},
+                    {"kind": "box", "width": 240, "min_width": 240, "gap": "sm", "border": False,
+                     "node_style": list_container_style(wide=True), "children": files},
                     {"kind": "divider", "orientation": "vertical"},
                     {"kind": "box", "grow": True, "gap": "sm", "children": children},
                 ]}

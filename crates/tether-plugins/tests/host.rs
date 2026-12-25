@@ -16,10 +16,25 @@ mod install;
 mod remote;
 mod webview;
 
+fn appearance(hex: &str) -> tether_plugins::PluginAppearance {
+    tether_plugins::PluginAppearance {
+        theme_preference: tether_plugins::ThemePreference::System,
+        theme: tether_plugins::PluginTheme::Light,
+        accent_hex: hex.into(),
+        motion_mode: tether_plugins::PluginMotionMode::Crisp,
+        reduce_motion: true,
+        tokens: [("--tether-accent".into(), hex.into())].into(),
+    }
+}
+
 #[tokio::test]
 async fn motion_events_reach_only_explicit_process_subscribers() {
     let root = tempfile::tempdir().unwrap();
-    for (id, topic) in [("wildcard", "*"), ("motion-aware", "motion")] {
+    for (id, topic) in [
+        ("wildcard", "*"),
+        ("motion-aware", "motion"),
+        ("appearance-aware", "appearance"),
+    ] {
         let path = write_plugin(
             root.path(),
             id,
@@ -39,16 +54,18 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let host = discover(runtime, root.path(), [root.path()]);
     host.start_enabled_plugins().await;
-    for id in ["wildcard", "motion-aware"] {
+    for id in ["wildcard", "motion-aware", "appearance-aware"] {
         assert_eq!(host.snapshot(id).unwrap().state, PluginState::Running);
     }
 
-    host.push_motion_mode(tether_plugins::PluginMotionMode::Crisp);
+    host.push_appearance(appearance("#0D9488"));
+    host.push_appearance(appearance("#0D9488"));
+    host.push_appearance(appearance("#FFFFFF"));
     host.push_app_state(tether_plugins::PluginAppState {
         active_view: Some("settings".into()),
         ..Default::default()
     });
-    for (id, wants_motion) in [("wildcard", false), ("motion-aware", true)] {
+    for id in ["wildcard", "motion-aware", "appearance-aware"] {
         let path = root.path().join(id).join("received.ndjson");
         let frames = timeout(WAIT, async {
             loop {
@@ -69,7 +86,17 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
             .iter()
             .filter(|frame| frame["event"] == "app.motion_changed")
             .collect();
-        assert_eq!(motion.len(), usize::from(wants_motion), "{id}");
+        assert_eq!(motion.len(), usize::from(id == "motion-aware"), "{id}");
+        let changes: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["event"] == "app.appearance_changed")
+            .map(|frame| frame["params"]["accent_hex"].as_str().unwrap())
+            .collect();
+        if id == "appearance-aware" {
+            assert_eq!(changes, ["#0D9488", "#FFFFFF"]);
+        } else {
+            assert!(changes.is_empty());
+        }
         if let Some(event) = motion.first() {
             assert_eq!(
                 event["params"],

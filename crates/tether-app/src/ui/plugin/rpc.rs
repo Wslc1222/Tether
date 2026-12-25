@@ -13,6 +13,13 @@ use tether_plugins::{
 };
 use tokio::sync::oneshot;
 
+pub(super) enum SurfaceCommand {
+    Set(tether_plugins::SetSurfaceParams),
+    Card(SetPopoverParams),
+    Panel(SetRightPanelParams),
+    Tab(tether_plugins::SetCommandTabParams),
+}
+
 pub(in crate::ui) struct Dialog {
     pub(super) plugin_id: String,
     spec: DialogSpec,
@@ -124,6 +131,7 @@ impl TetherWindow {
                 }
             };
             self.dismiss_plugin_popover(cx);
+            self.close_system_popover(cx);
             let return_focus =
                 if self.plugins.modal.is_some() && self.close_model_picker(window, cx, false) {
                     self.plugins.modal.as_ref().map(|modal| modal.focus.clone())
@@ -173,6 +181,20 @@ impl TetherWindow {
             .detach();
             return;
         }
+        #[cfg(target_os = "macos")]
+        let navigation = matches!(
+            method.as_str(),
+            "ui.set_surface"
+                | "ui.set_popover"
+                | "ui.set_right_panel"
+                | "ui.set_command_tab"
+                | "app.navigate"
+        );
+        #[cfg(target_os = "macos")]
+        if navigation && self.plugins.flushing {
+            let _ = reply.send(Err(RpcError::unavailable("正在同步编辑草稿")));
+            return;
+        }
         let result = (|| {
             match method.as_str() {
                 "app.get_state" => {
@@ -190,21 +212,62 @@ impl TetherWindow {
                         "mode": self.effective_right_panel_mode(window),
                         "plugin_id": self.plugins.visible_panel_id(),
                     });
-                    if self.plugins.inspector.is_some() {
+                    if self.plugins.right.inspector.is_some() {
                         state["right_panel"]["role"] = json!("inspector");
                     }
-                    state["popover"] = json!(self.plugins.popover.as_ref().map(|popover| {
-                        json!({
-                            "plugin_id": popover.plugin_id,
-                            "action_id": popover.action_id,
-                            "mode": if popover.docked {"docked"} else {"overlay"},
-                            "pinned": popover.docked,
-                        })
-                    }));
+                    state["right_surface"] = json!(self.right_surface().map(|s| json!({
+                        "plugin_id":s.plugin_id,"entry_id":s.entry_id,"mode":s.mode,"visible":true
+                    })));
+                    state["popover"] = json!(self
+                        .plugins
+                        .right
+                        .system_popover
+                        .as_ref()
+                        .or(self.plugins.right.popover.as_ref())
+                        .map(|popover| {
+                            json!({
+                                "plugin_id": popover.plugin_id,
+                                "action_id": popover.action_id,
+                                "mode": if popover.docked {"docked"} else {"overlay"},
+                                "pinned": popover.docked,
+                            })
+                        }));
                     state["modal"] = json!(self.plugins.modal.as_ref().map(|modal| {
                         json!({"plugin_id": modal.plugin_id, "title": modal.title, "size": modal.size})
                     }));
                     return Ok(state);
+                }
+                "app.get_appearance" => {
+                    if !params.as_object().is_some_and(|map| map.is_empty()) {
+                        return Err(RpcError::invalid_params("需要空对象"));
+                    }
+                    return Ok(json!(Palette::current(cx).appearance()));
+                }
+                "app.set_theme" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Params {
+                        mode: tether_plugins::ThemePreference,
+                    }
+                    if !params.is_object() {
+                        return Err(RpcError::invalid_params("需要 mode 字段"));
+                    }
+                    let params = Params::deserialize(&params)
+                        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                    crate::ui::palette::set_theme(params.mode, window, cx);
+                }
+                "app.set_accent" => {
+                    use crate::ui::palette::{parse_hex, DEFAULT_ACCENT};
+                    let Some(map) = params.as_object().filter(|map| map.len() == 1) else {
+                        return Err(RpcError::invalid_params("需要 hex 字段"));
+                    };
+                    let hex = match map.get("hex") {
+                        Some(Value::Null) => DEFAULT_ACCENT,
+                        Some(Value::String(hex)) => parse_hex(hex)
+                            .ok_or_else(|| RpcError::invalid_params("需要 #RRGGBB"))?,
+                        _ => return Err(RpcError::invalid_params("需要 hex 字符串或 null")),
+                    };
+                    self.set_accent(hex, window, cx);
                 }
                 "app.set_motion_mode" => {
                     #[derive(Deserialize)]
@@ -336,130 +399,36 @@ impl TetherWindow {
                         },
                     });
                 }
-                "app.dismiss_popover" | "ui.set_popover" => {
-                    if method == "ui.set_popover" {
-                        // 共享协议路由已校验动作归属并填入缺省动作。
-                        let SetPopoverParams { open, action_id } =
-                            SetPopoverParams::deserialize(&params)
-                                .map_err(|error| RpcError::invalid_params(error.to_string()))?;
-                        if open {
-                            let action_id = action_id
-                                .ok_or_else(|| RpcError::invalid_params("缺少浮卡动作"))?;
-                            if !self.open_plugin_popover(&plugin, &action_id, window, cx) {
-                                return Err(RpcError::unavailable("插件浮卡在当前视图不可用"));
-                            }
-                            return Ok(json!({}));
-                        }
-                    }
-                    if self
-                        .plugins
-                        .popover
-                        .as_ref()
-                        .is_some_and(|popover| popover.plugin_id == plugin)
-                    {
-                        self.dismiss_plugin_popover(cx);
-                    }
-                }
-                "ui.set_command_tab" => {
-                    let Some(card) = self.plugins.cards.get(&plugin).filter(|card| {
-                        card.snapshot
-                            .manifest
-                            .slots
-                            .contains(&PluginSlot::CommandTab)
-                    }) else {
-                        return Err(RpcError::new("forbidden", "插件未声明 command_tab 槽位"));
-                    };
+                "app.dismiss_popover"
+                | "ui.set_popover"
+                | "ui.set_surface"
+                | "ui.set_command_tab"
+                | "ui.set_right_panel" => {
                     if !params.is_object() {
-                        return Err(RpcError::invalid_params("指挥台标签参数必须为对象"));
+                        return Err(RpcError::invalid_params("形态参数必须为对象"));
                     }
-                    let params = tether_plugins::SetCommandTabParams::deserialize(&params)
-                        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
-                    if params.open {
-                        let mut tab = CommandTab {
-                            return_view: None,
-                            plugin_id: plugin.clone(),
-                            title: params
-                                .title
-                                .unwrap_or_else(|| card.snapshot.manifest.name.clone()),
-                            icon: params
-                                .icon
-                                .as_deref()
-                                .or(card.snapshot.manifest.icon.as_deref())
-                                .and_then(plugin_icon),
-                            badge: params.badge,
-                            badge_tone: params.badge_tone,
-                        };
-                        if let Some(old) = self
-                            .plugins
-                            .command_tabs
-                            .iter_mut()
-                            .find(|item| item.plugin_id == plugin)
-                        {
-                            if params.focus == Some(false) {
-                                tab.return_view = old.return_view.take();
-                            }
-                            *old = tab;
-                        } else {
-                            self.plugins.command_tabs.push(tab);
-                        }
-                        if params.focus.unwrap_or(true) {
-                            self.activate_command_tab(Some(&plugin), window, cx);
-                        }
-                        cx.notify();
-                    } else {
-                        self.close_command_tab(&plugin, window, cx);
-                    }
-                }
-                "ui.set_right_panel" => {
-                    if !params.is_object() {
-                        return Err(RpcError::invalid_params("右侧面板参数必须为对象"));
-                    }
-                    let SetRightPanelParams { open, role, .. } =
-                        SetRightPanelParams::deserialize(&params)
-                            .map_err(|error| RpcError::invalid_params(error.to_string()))?;
-                    let owns_inspector = self.plugins.inspector.as_ref() == Some(&plugin);
-                    if open
-                        && (!self.plugins.right_panel_available(&plugin)
-                            || self.view == View::BotWeb)
-                    {
-                        return Err(RpcError::unavailable("插件右栏在当前视图不可用"));
-                    }
-                    if open {
-                        if let Some(destination) = self.take_tab_return_view(&plugin) {
-                            self.plugins.active_command_tab = None;
-                            self.change_view(destination, window, cx);
-                        }
-                    }
-                    let inspector = if open {
-                        role == Some(RightPanelRole::Inspector)
-                            || matches!(&self.view,View::Plugin(id) if id != &plugin)
-                    } else {
-                        role.map_or(owns_inspector, |role| role == RightPanelRole::Inspector)
+                    let invalid = |e: serde_json::Error| RpcError::invalid_params(e.to_string());
+                    let command = match method.as_str() {
+                        "ui.set_surface" => SurfaceCommand::Set(
+                            tether_plugins::SetSurfaceParams::deserialize(&params)
+                                .map_err(invalid)?,
+                        ),
+                        "ui.set_command_tab" => SurfaceCommand::Tab(
+                            tether_plugins::SetCommandTabParams::deserialize(&params)
+                                .map_err(invalid)?,
+                        ),
+                        "ui.set_right_panel" => SurfaceCommand::Panel(
+                            SetRightPanelParams::deserialize(&params).map_err(invalid)?,
+                        ),
+                        "ui.set_popover" => SurfaceCommand::Card(
+                            SetPopoverParams::deserialize(&params).map_err(invalid)?,
+                        ),
+                        _ => SurfaceCommand::Card(SetPopoverParams {
+                            open: false,
+                            action_id: None,
+                        }),
                     };
-                    if open && inspector {
-                        self.open_inspector(plugin, cx);
-                    } else if inspector {
-                        if owns_inspector {
-                            self.dismiss_visible_panel(cx);
-                        }
-                    } else if open {
-                        if !self.plugins.right_panel_allowed(&plugin, &self.view) {
-                            return Err(RpcError::unavailable("插件右侧面板在当前视图不可用"));
-                        }
-                        if owns_inspector || self.persistent_panel_owner() == Some(plugin.as_str())
-                        {
-                            self.plugins.inspector = None;
-                        }
-                        self.plugins.panel_plugin = Some(plugin);
-                        self.set_plugin_panel_open(true, cx);
-                    } else if self
-                        .plugins
-                        .panel_plugin
-                        .as_ref()
-                        .is_none_or(|id| id == &plugin)
-                    {
-                        self.set_plugin_panel_open(false, cx);
-                    }
+                    self.apply_surface(&plugin, command, window, cx)?;
                 }
                 "ui.set_modal" => {
                     let SetModalParams { open, title, size } = SetModalParams::deserialize(&params)
@@ -481,6 +450,7 @@ impl TetherWindow {
                         let size = size.unwrap_or_default();
                         let restart_count = card.snapshot.restart_count;
                         self.dismiss_plugin_popover(cx);
+                        self.close_system_popover(cx);
                         if let Some(modal) = self.plugins.modal.as_mut().filter(|modal| {
                             modal.plugin_id == plugin && modal.restart_count == restart_count
                         }) {
@@ -560,7 +530,321 @@ impl TetherWindow {
             }
             Ok(json!({}))
         })();
+        #[cfg(target_os = "macos")]
+        if navigation && result.is_ok() {
+            self.sync_plugin_webview(window, cx);
+            if self.plugins.flushing {
+                self.plugins.flush_reply = Some(reply);
+                return;
+            }
+        }
         let _ = reply.send(result);
+    }
+
+    pub(super) fn apply_surface(
+        &mut self,
+        plugin: &str,
+        command: SurfaceCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RpcError> {
+        use tether_plugins::{
+            SetSurfaceParams,
+            SurfaceMode::{Card, Panel, Tab},
+        };
+        #[cfg(target_os = "macos")]
+        if self.plugins.flushing {
+            return Err(RpcError::unavailable("正在同步编辑草稿"));
+        }
+        let card = self
+            .plugins
+            .cards
+            .get(plugin)
+            .ok_or_else(|| RpcError::unavailable("插件不可用"))?;
+        let manifest = &card.snapshot.manifest;
+        let progressive = matches!(command, SurfaceCommand::Set(_));
+        let mut role = None;
+        let mut tab = None;
+        let mut request = match command {
+            SurfaceCommand::Set(request) => request,
+            SurfaceCommand::Tab(p) => {
+                let open = p.open;
+                tab = Some(p);
+                SetSurfaceParams {
+                    open,
+                    mode: Some(Tab),
+                    entry_id: None,
+                }
+            }
+            SurfaceCommand::Panel(p) => {
+                role = p.role;
+                SetSurfaceParams {
+                    open: p.open,
+                    mode: Some(Panel),
+                    entry_id: None,
+                }
+            }
+            SurfaceCommand::Card(p) => SetSurfaceParams {
+                open: p.open,
+                mode: Some(Card),
+                entry_id: p.action_id,
+            },
+        };
+        let entry = if progressive
+            || request.entry_id.is_some()
+            || (request.open && manifest.entries.header_actions.iter().any(|a| a.explicit()))
+        {
+            Some(manifest.resolve_surface(&request)?)
+        } else if request.open && request.mode == Some(Card) {
+            manifest
+                .entries
+                .header_actions
+                .iter()
+                .find(|a| a.mode == tether_plugins::HeaderActionMode::Popover)
+        } else {
+            None
+        };
+        let system =
+            entry.is_some_and(|a| a.placement == tether_plugins::HeaderActionPlacement::System);
+        let selected = if system {
+            self.plugins
+                .right
+                .system_popover
+                .as_ref()
+                .map(|p| SurfaceSelection {
+                    plugin_id: p.plugin_id.clone(),
+                    entry_id: Some(p.action_id.clone()),
+                    mode: Card,
+                })
+        } else {
+            self.right_surface()
+        };
+        let previous = selected.as_ref().filter(|s| s.plugin_id == plugin);
+        if let Some(entry) = entry {
+            request.entry_id = Some(entry.id.clone());
+            if request.mode.is_none() {
+                let modes = entry.surface_modes(&manifest.slots);
+                let preferred = self
+                    .plugins
+                    .right
+                    .views
+                    .get(&self.view)
+                    .filter(|s| {
+                        s.last_entry
+                            .as_ref()
+                            .is_some_and(|(id, key)| id == plugin && key == &entry.id)
+                    })
+                    .map(|s| s.preferred_mode);
+                request.mode = previous
+                    .filter(|s| s.entry_id == request.entry_id)
+                    .map(|s| s.mode)
+                    .or(preferred)
+                    .filter(|mode| modes.contains(mode))
+                    .or_else(|| modes.first().copied());
+            }
+        }
+        let mode = request
+            .mode
+            .ok_or_else(|| RpcError::invalid_params("缺少形态"))?;
+        if !manifest.slots.contains(&mode.slot()) {
+            return Err(if mode == Panel {
+                RpcError::unavailable("插件未声明 right_panel 槽位")
+            } else {
+                RpcError::new("forbidden", "插件未声明对应槽位")
+            });
+        }
+        let same = previous.is_some_and(|s| s.mode == mode && s.entry_id == request.entry_id);
+        if progressive && (!request.open && !same) {
+            return Ok(());
+        }
+        let return_view = self
+            .plugins
+            .command_tabs
+            .iter()
+            .find(|tab| tab.plugin_id == plugin)
+            .filter(|_| {
+                self.view == View::Command
+                    && self.plugins.active_command_tab.as_deref() == Some(plugin)
+            })
+            .and_then(|t| t.return_view.as_ref());
+        if request.open {
+            let origin = if system {
+                &self.view
+            } else {
+                return_view.unwrap_or(&self.view)
+            };
+            if entry.is_some_and(|action| !self.action_allowed_in(card, action, origin)) {
+                return Err(RpcError::unavailable("当前视图不接纳该入口"));
+            }
+            if progressive && same {
+                return Ok(());
+            }
+            if mode == Panel
+                && (!self.plugins.right_panel_available(plugin) || self.view == View::BotWeb)
+            {
+                return Err(RpcError::unavailable("插件右栏在当前视图不可用"));
+            }
+        }
+        let title = manifest.name.clone();
+        let icon = manifest.icon.clone();
+        let entry_id = request.entry_id;
+        let migrate = !system && (progressive || entry.is_some_and(|e| e.explicit()));
+        if request.open && mode != Tab && !system && (mode == Panel || migrate) {
+            if let Some(destination) = self.take_tab_return_view(plugin) {
+                self.plugins.active_command_tab = None;
+                self.change_view(destination, window, cx);
+            }
+            if migrate && self.plugins.active_command_tab.as_deref() == Some(plugin) {
+                self.plugins.active_command_tab = None;
+            }
+        }
+        match mode {
+            Card if request.open => {
+                let action = entry_id.ok_or_else(|| RpcError::invalid_params("缺少浮卡动作"))?;
+                if !self.open_plugin_popover(plugin, &action, window, cx) {
+                    return Err(RpcError::unavailable("插件浮卡在当前视图不可用"));
+                }
+            }
+            Card => {
+                let matches = |p: &PluginPopoverState| {
+                    p.plugin_id == plugin && entry_id.as_ref().is_none_or(|id| id == &p.action_id)
+                };
+                if self
+                    .plugins
+                    .right
+                    .system_popover
+                    .as_ref()
+                    .is_some_and(matches)
+                {
+                    self.close_system_popover(cx);
+                } else if self.plugins.right.popover.as_ref().is_some_and(matches) {
+                    self.dismiss_plugin_popover(cx);
+                }
+            }
+            Tab if request.open => {
+                let focus = tab.as_ref().and_then(|p| p.focus).unwrap_or(true);
+                if focus && migrate {
+                    if self
+                        .plugins
+                        .right
+                        .inspector
+                        .as_ref()
+                        .is_some_and(|s| s.plugin_id == plugin)
+                    {
+                        self.dismiss_visible_panel(cx);
+                    }
+                    if self.persistent_panel_owner() == Some(plugin) {
+                        self.set_plugin_panel_open(false, cx);
+                    }
+                    if self
+                        .plugins
+                        .right
+                        .popover
+                        .as_ref()
+                        .is_some_and(|p| p.plugin_id == plugin)
+                    {
+                        self.dismiss_plugin_popover(cx);
+                    }
+                }
+                let mut next = CommandTab {
+                    return_view: None,
+                    plugin_id: plugin.into(),
+                    title: tab.as_ref().and_then(|t| t.title.clone()).unwrap_or(title),
+                    icon: tab
+                        .as_ref()
+                        .and_then(|t| t.icon.as_deref())
+                        .or(icon.as_deref())
+                        .and_then(plugin_icon),
+                    badge: tab.as_ref().and_then(|t| t.badge.clone()),
+                    badge_tone: tab.and_then(|t| t.badge_tone),
+                };
+                if let Some(old) = self
+                    .plugins
+                    .command_tabs
+                    .iter_mut()
+                    .find(|item| item.plugin_id == plugin)
+                {
+                    if !progressive {
+                        if !focus {
+                            next.return_view = old.return_view.take();
+                        }
+                        *old = next;
+                    }
+                } else {
+                    self.plugins.command_tabs.push(next);
+                }
+                if let Some(entry) = entry_id {
+                    self.plugins.right.tab_entries.insert(plugin.into(), entry);
+                }
+                if focus {
+                    self.activate_command_tab(Some(plugin), window, cx);
+                }
+                cx.notify();
+            }
+            Tab => self.close_command_tab(plugin, window, cx),
+            Panel => {
+                let owns = self
+                    .plugins
+                    .right
+                    .inspector
+                    .as_ref()
+                    .is_some_and(|s| s.plugin_id == plugin);
+                let inspector = if request.open {
+                    role == Some(RightPanelRole::Inspector)
+                        || matches!(&self.view,View::Plugin(id) if id != plugin)
+                } else {
+                    role.map_or(owns, |r| r == RightPanelRole::Inspector)
+                };
+                if request.open {
+                    if inspector {
+                        self.open_inspector(plugin.into(), cx);
+                    } else {
+                        if !self.plugins.right_panel_allowed(plugin, &self.view) {
+                            return Err(RpcError::unavailable("插件右侧面板在当前视图不可用"));
+                        }
+                        if owns || self.persistent_panel_owner() == Some(plugin) || progressive {
+                            self.plugins.right.inspector = None;
+                        }
+                        self.plugins.right.panel_plugin = Some(plugin.into());
+                        self.set_plugin_panel_open(true, cx);
+                    }
+                    if let Some(entry) = entry_id {
+                        let state = self
+                            .plugins
+                            .right
+                            .views
+                            .entry(self.view.clone())
+                            .or_default();
+                        state.last_entry = Some((plugin.into(), entry.clone()));
+                        state.preferred_mode = Panel;
+                        if let Some(top) = self
+                            .plugins
+                            .right
+                            .inspector
+                            .as_mut()
+                            .filter(|s| s.plugin_id == plugin)
+                        {
+                            top.entry_id = Some(entry);
+                        } else if let Some(s) = &mut state.active {
+                            s.entry_id = Some(entry);
+                        }
+                    }
+                } else if inspector {
+                    if owns {
+                        self.dismiss_visible_panel(cx);
+                    }
+                } else if self
+                    .plugins
+                    .right
+                    .panel_plugin
+                    .as_deref()
+                    .is_none_or(|id| id == plugin)
+                {
+                    self.set_plugin_panel_open(false, cx);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::ui) fn close_plugin_modal(
@@ -607,7 +891,11 @@ impl TetherWindow {
             return !self.plugin_slot_menu_open(PluginSlot::Modal, &modal.plugin_id)
                 && self.close_plugin_modal(window, cx);
         }
-        (self.plugins.popover.as_ref().is_some_and(|popover| {
+        if let Some(p) = &self.plugins.right.system_popover {
+            return !self.plugin_slot_menu_open(PluginSlot::Popover, &p.plugin_id)
+                && self.close_system_popover(cx);
+        }
+        (self.plugins.right.popover.as_ref().is_some_and(|popover| {
             !popover.docked && !self.plugin_slot_menu_open(PluginSlot::Popover, &popover.plugin_id)
         }) && self.dismiss_plugin_popover(cx))
             || (self.open_overlays.contains("plugin-right-panel")

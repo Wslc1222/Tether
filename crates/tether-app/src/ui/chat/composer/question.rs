@@ -13,7 +13,7 @@ use tether_core::{UserQuestion, UserQuestionAnswer, UserQuestionResponse};
 
 use crate::icons::AppIcon;
 
-use super::{lane, Palette, RADIUS_CARD};
+use super::{lane, Palette};
 use crate::ui::palette::RADIUS_MICRO;
 
 #[derive(Default)]
@@ -353,9 +353,7 @@ pub(in crate::ui) fn question_card(
         .id(card.id)
         .debug_selector(|| "composer-question".into())
         .when(total > 0, |card| card.min_h(px(114.)))
-        .rounded(RADIUS_CARD)
-        .border_1()
-        .border_color(palette.hairline)
+        .map(|card| crate::ui::raised(card, palette, 14., crate::ui::palette::Elevation::Card))
         .bg(palette.surface_bg)
         .overflow_hidden()
         .child(

@@ -490,6 +490,7 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     host.call_webview_rpc("frontend", "events.subscribe", json!({"topics":["*"]}))
         .await
         .unwrap();
+    host.push_appearance(super::appearance("#0D9488"));
     host.push_motion_mode(Lively);
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     host.call_webview_rpc("frontend", "events.subscribe", json!({"topics":["motion"]}))
@@ -504,6 +505,17 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     );
     host.push_motion_mode(Crisp);
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    host.call_webview_rpc(
+        "frontend",
+        "events.subscribe",
+        json!({"topics":["appearance"]}),
+    )
+    .await
+    .unwrap();
+    host.push_appearance(super::appearance("#123456"));
+    let change = events.try_recv().unwrap();
+    assert_eq!(change.event, "app.appearance_changed");
+    assert_eq!(change.params, json!(super::appearance("#123456")));
     assert!(host.webview_init_payload("frontend").unwrap()["app"]
         .get("motion_mode")
         .is_none());

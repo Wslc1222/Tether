@@ -7,6 +7,7 @@ use gpui_kit::{
     base::{h_flex, v_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
+        input::{Input, InputEvent, InputState},
         label::Label,
         switch::Switch,
         Disableable, Icon, Sizable,
@@ -25,7 +26,7 @@ use super::{
     model_picker::ModelPicker,
     motion::quiet_button,
     new_session::DraftOptions,
-    palette::{Palette, RADIUS_CONTROL},
+    palette::{self, Elevation, Palette, RADIUS_CONTROL},
     settings_card, status_dot,
     toast::ToastKind,
     TetherWindow, CHROME_TOP, READING_WIDTH,
@@ -79,6 +80,439 @@ pub(super) const PERMISSION_MODES: [PermissionMode; 4] = [
     PermissionMode::FullAccess,
 ];
 
+#[derive(Clone, Copy)]
+struct Hsb {
+    hue: f32,
+    saturation: f32,
+    brightness: f32,
+}
+
+impl Hsb {
+    fn from_hex(hex: u32) -> Self {
+        let c = rgb(hex);
+        let brightness = c.r.max(c.g).max(c.b);
+        let min = c.r.min(c.g).min(c.b);
+        Self {
+            hue: Hsla::from(c).h,
+            saturation: if brightness == 0. {
+                0.
+            } else {
+                1. - min / brightness
+            },
+            brightness,
+        }
+    }
+
+    fn hex(self) -> u32 {
+        let lightness = self.brightness * (1. - self.saturation / 2.);
+        let span = lightness.min(1. - lightness);
+        let saturation = if span == 0. {
+            0.
+        } else {
+            (self.brightness - lightness) / span
+        };
+        palette::hex_value(hsla(self.hue % 1., saturation.clamp(0., 1.), lightness, 1.))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Channel {
+    Hue,
+    SaturationBrightness,
+}
+
+pub(super) struct AccentPicker {
+    input: Entity<InputState>,
+    hsb: Hsb,
+    dragging: Option<Channel>,
+    invalid: usize,
+}
+
+impl AccentPicker {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<TetherWindow>) -> Self {
+        let hex = Palette::current(cx).raw_accent;
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(format!("#{hex:06X}")));
+        cx.subscribe_in(&input, window, |view, input, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let value = input.read(cx).value();
+                if let Some(hex) = palette::parse_hex(value.trim()) {
+                    view.set_accent(hex, window, cx);
+                } else {
+                    view.accent_picker.invalid += 1;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        Self {
+            input,
+            hsb: Hsb::from_hex(hex),
+            dragging: None,
+            invalid: 0,
+        }
+    }
+
+    fn preview(
+        &mut self,
+        channel: Channel,
+        bounds: Bounds<Pixels>,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<TetherWindow>,
+    ) {
+        let x = ((at.x - bounds.left()) / bounds.size.width).clamp(0., 1.);
+        match channel {
+            Channel::Hue => self.hsb.hue = x,
+            Channel::SaturationBrightness => {
+                self.hsb.saturation = x;
+                self.hsb.brightness =
+                    1. - ((at.y - bounds.top()) / bounds.size.height).clamp(0., 1.);
+            }
+        }
+        self.invalid = 0;
+        let hex = self.hsb.hex();
+        self.input.update(cx, |input, cx| {
+            input.set_value(format!("#{hex:06X}"), window, cx)
+        });
+        cx.notify();
+    }
+
+    fn track(&self, channel: Channel, cx: &mut Context<TetherWindow>) -> impl IntoElement {
+        use std::{cell::Cell, rc::Rc};
+        let hue = channel == Channel::Hue;
+        let selector = if hue { "accent-hue" } else { "accent-sb" };
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let frame = bounds.clone();
+        let release = move |view: &mut TetherWindow,
+                            event: &MouseUpEvent,
+                            window: &mut Window,
+                            cx: &mut Context<TetherWindow>| {
+            if view.accent_picker.dragging == Some(channel) {
+                view.accent_picker
+                    .preview(channel, frame.get(), event.position, window, cx);
+                view.set_accent(view.accent_picker.hsb.hex(), window, cx);
+            }
+        };
+        let mut track = h_flex()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .relative()
+            .w_full()
+            .h(px(if hue { 16. } else { 112. }))
+            .flex_shrink_0()
+            .rounded(RADIUS_CONTROL)
+            .cursor_crosshair()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let frame = bounds.clone();
+                    move |view, event: &MouseDownEvent, window, cx| {
+                        view.accent_picker.dragging = Some(channel);
+                        view.accent_picker.preview(
+                            channel,
+                            frame.get(),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, cx.listener(release.clone()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release));
+        let gradient = |angle, from: Hsla, to: Hsla| {
+            linear_gradient(
+                angle,
+                linear_color_stop(from, 0.),
+                linear_color_stop(to, 1.),
+            )
+        };
+        let mut background = h_flex()
+            .absolute()
+            .inset_0()
+            .rounded(RADIUS_CONTROL)
+            .overflow_hidden();
+        let (x, y) = if hue {
+            let stop = |i| hsla((i % 6) as f32 / 6., 1., 0.5, 1.);
+            background = background.children((0..6).map(|i| {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .bg(gradient(90., stop(i), stop(i + 1)))
+            }));
+            (self.hsb.hue, 0.5)
+        } else {
+            background = background
+                .bg(gradient(90., white(), hsla(self.hsb.hue % 1., 1., 0.5, 1.)))
+                .child(
+                    div()
+                        .size_full()
+                        .bg(gradient(180., transparent_black(), black())),
+                );
+            (self.hsb.saturation, 1. - self.hsb.brightness)
+        };
+        if self.dragging == Some(channel) {
+            let frame = bounds.clone();
+            let update = cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+                if view.accent_picker.dragging == Some(channel)
+                    && event.pressed_button == Some(MouseButton::Left)
+                {
+                    view.accent_picker
+                        .preview(channel, frame.get(), event.position, window, cx);
+                }
+            });
+            track = track.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                update(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        track
+            .child(background)
+            .child(
+                canvas(move |rect, _, _| bounds.set(rect), |_, (), _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(x))
+                    .top(relative(y))
+                    .ml(px(-7.))
+                    .mt(px(-7.))
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(white())
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), black().opacity(0.7)).blur_radius(px(3.))
+                    ]),
+            )
+    }
+}
+
+impl TetherWindow {
+    pub(super) fn set_accent(&mut self, hex: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = &mut self.accent_picker;
+        // 拖动到灰阶或纯黑时保留色相，下一次提高饱和度或明度仍能还原。
+        if picker.dragging.take().is_none() {
+            picker.hsb = Hsb::from_hex(hex);
+        }
+        picker.invalid = 0;
+        let value = format!("#{hex:06X}");
+        picker
+            .input
+            .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+        let current = Palette::current(cx);
+        if current.raw_accent != hex {
+            palette::save_pref("AccentHex", &value, cx);
+            let mut palette = Palette::with_accent(current.is_dark, hex);
+            palette.preference = current.preference;
+            palette.apply(cx);
+        }
+        cx.notify();
+    }
+
+    fn appearance_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use tether_plugins::ThemePreference::{Dark, Light, System};
+        let palette = Palette::current(cx);
+        let slider = super::motion::SegmentSlider::new("appearance-mode", true, window, cx);
+        let modes = [
+            (System, "跟随系统", "theme-system"),
+            (Light, "浅色", "theme-light"),
+            (Dark, "深色", "theme-dark"),
+        ]
+        .map(|(mode, label, id)| {
+            let button = Button::new(id)
+                .label(label)
+                .accessibility_label(format!("主题模式：{label}"))
+                .on_click(
+                    cx.listener(move |_, _, window, cx| palette::set_theme(mode, window, cx)),
+                );
+            segment_button(
+                button,
+                id,
+                palette.preference == mode,
+                &slider,
+                palette,
+                window,
+                cx,
+            )
+            .debug_selector(move || id.into())
+        });
+        let picker = &self.accent_picker;
+        let hex = picker.hsb.hex();
+        let preview = if picker.dragging.is_some() {
+            Palette::with_accent(palette.is_dark, hex)
+        } else {
+            palette
+        };
+        let swatches = palette::ACCENTS.map(|(name, value)| {
+            let selected = hex == value;
+            let color = Hsla::from(rgb(value));
+            let check = if palette::luminance(color) > 0.179 {
+                black()
+            } else {
+                white()
+            };
+            let key = ElementId::from(("accent-swatch", value as usize));
+            let pressed = super::motion::pointer_state(key.clone(), window, cx)
+                .read(cx)
+                .1;
+            let offset =
+                super::motion::press_offset(("swatch-press", value as usize), pressed, window, cx);
+            let ring = if selected {
+                palette.text_primary
+            } else {
+                transparent_black()
+            };
+            let button = h_flex()
+                .id(key.clone())
+                .size(px(31.))
+                .justify_center()
+                .rounded_full()
+                .relative()
+                .top(offset)
+                .border_1()
+                .border_color(ring)
+                .debug_selector(move || format!("accent-{value:06X}"))
+                .child(
+                    h_flex()
+                        .size(px(23.))
+                        .justify_center()
+                        .rounded_full()
+                        .bg(color)
+                        .when(selected, |dot| {
+                            dot.child(Icon::new(AppIcon::Check).size(px(15.)).text_color(check))
+                        }),
+                )
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
+                })
+                .on_click(
+                    cx.listener(move |view, _, window, cx| view.set_accent(value, window, cx)),
+                );
+            super::motion::interactive_surface(
+                button,
+                key,
+                transparent_black(),
+                palette.hover(),
+                window,
+                cx,
+            )
+        });
+        let input = div()
+            .w(px(116.))
+            .child(Input::new(&picker.input).small().aria_label("重点色 Hex"));
+        let input = if picker.invalid == 0 {
+            input.into_any_element()
+        } else {
+            super::motion::shake(input, ("accent-error", picker.invalid), cx)
+        };
+        let elevation = if picker.dragging.is_some() {
+            Elevation::Raised
+        } else {
+            Elevation::None
+        };
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .child(Label::new("外观与重点色").text_sm().font_semibold())
+                    .child(segmented_control(palette, &slider, modes)),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(swatches)
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("accent-reset")
+                            .debug_selector(|| "accent-reset".into())
+                            .small()
+                            .ghost()
+                            .label("恢复默认")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.set_accent(palette::DEFAULT_ACCENT, window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .p_3()
+                    .rounded(RADIUS_CONTROL)
+                    .bg(preview.island_bg)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(100.))
+                            .gap_3()
+                            .child(picker.track(Channel::SaturationBrightness, cx))
+                            .child(picker.track(Channel::Hue, cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .w(px(116.))
+                            .child(
+                                h_flex()
+                                    .justify_center()
+                                    .h(px(36.))
+                                    .rounded(RADIUS_CONTROL)
+                                    .shadow(elevation.shadows(preview.is_dark))
+                                    .bg(preview.accent)
+                                    .child(
+                                        Label::new("按钮预览")
+                                            .text_sm()
+                                            .text_color(preview.accent_foreground),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .bg(rgb(hex))
+                                            .border_1()
+                                            .border_color(palette.control_border),
+                                    )
+                                    .child(
+                                        Label::new("重点色")
+                                            .text_xs()
+                                            .text_color(preview.accent_text),
+                                    ),
+                            )
+                            .child(input)
+                            .child(
+                                if picker.invalid > 0 {
+                                    Label::new("请输入 #RRGGBB").text_color(palette.status_error)
+                                } else {
+                                    Label::new("回车应用").text_color(palette.text_secondary)
+                                }
+                                .text_xs(),
+                            ),
+                    ),
+            )
+    }
+}
+
 impl TetherWindow {
     pub(super) fn select_settings_section(
         &mut self,
@@ -98,12 +532,9 @@ impl TetherWindow {
     pub(super) fn settings_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         v_flex()
-            .w(px(super::SIDEBAR_WIDTH))
+            .size_full()
             .debug_selector(|| "settings-sidebar".into())
-            .bg(palette.sidebar_bg)
-            .border_r_1()
-            .border_color(palette.hairline)
-            .pt(px(CHROME_TOP + 18.))
+            .pt(px(18.))
             .child(
                 Label::new("设置")
                     .px_2()
@@ -178,6 +609,8 @@ impl TetherWindow {
             .child(self.follow_up_settings(window, cx))
             .child(divider())
             .child(self.motion_settings(window, cx))
+            .child(divider())
+            .child(self.appearance_settings(window, cx))
             .child(divider())
             .child(self.notification_settings(cx))
             .child(divider())
@@ -619,29 +1052,14 @@ impl TetherWindow {
     ) {
         super::motion::apply_preference(mode == tether_plugins::PluginMotionMode::Crisp, cx);
         self.clear_closing_toast_if_reduced(cx);
-        #[cfg(target_os = "macos")]
-        if cx
-            .background_executor()
-            .scheduler_executor()
-            .scheduler()
-            .as_test()
-            .is_none()
-        {
-            // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
-            unsafe {
-                super::NSUserDefaults::standardUserDefaults().setObject_forKey(
-                    Some(&super::NSString::from_str(mode.as_str())),
-                    &super::NSString::from_str(super::MOTION_MODE_KEY),
-                );
-            }
-        }
+        super::palette::save_pref(super::MOTION_MODE_KEY, mode.as_str(), cx);
         cx.notify();
     }
 
     fn motion_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let slider = super::motion::SegmentSlider::new("motion-mode", true, window, cx);
-        let segments = [(true, "清爽"), (false, "灵动")].map(|(reduced, label)| {
+        let segments = [(true, "简洁"), (false, "灵动")].map(|(reduced, label)| {
             let mode = tether_plugins::PluginMotionMode::from_reduced(reduced);
             let id = mode.as_str();
             let selected = cx.reduce_motion() == reduced;
@@ -669,7 +1087,7 @@ impl TetherWindow {
                     .gap(px(3.))
                     .child(Label::new("动画效果").text_sm().font_semibold())
                     .child(
-                        Label::new("清爽会关闭界面与插件动效，灵动会启用过渡和状态动效。")
+                        Label::new("简洁（0ms 无动画） · 灵动（物理弹簧动效）")
                             .text_xs()
                             .text_color(palette.text_secondary),
                     ),

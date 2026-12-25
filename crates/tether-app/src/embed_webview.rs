@@ -149,8 +149,13 @@ fn widget_document(html: &str, mode: &str, css: &str, motion_mode: &str) -> Stri
     )
 }
 
-fn theme_script(mode: &str, css: &str, motion_mode: &str) -> String {
-    let css = serde_json::to_string(css).expect("CSS 可以序列化为 JavaScript 字符串");
+fn theme_script(palette: Palette) -> String {
+    let appearance = palette.appearance();
+    let css = palette.web_css(&appearance, true);
+    let mode = if palette.is_dark { "dark" } else { "light" };
+    let motion_mode = appearance.motion_mode.as_str();
+    let detail = serde_json::to_string(&appearance).unwrap();
+    let css = serde_json::to_string(&css).expect("CSS 可以序列化为 JavaScript 字符串");
     format!(
         r#"(() => {{
             const root = document.documentElement;
@@ -162,7 +167,14 @@ fn theme_script(mode: &str, css: &str, motion_mode: &str) -> String {
             root.classList.toggle('dark', '{mode}' === 'dark');
             root.classList.toggle('light', '{mode}' === 'light');
             root.dataset.motion = '{motion_mode}';
+            const detail = {detail};
+            const key = [detail.theme_preference, detail.theme, detail.accent_hex, detail.motion_mode].join('/');
+            const updated = root.dataset.tetherAppearance !== key;
+            root.dataset.tetherAppearance = key;
             style.textContent = css;
+            if (updated) {{
+                window.dispatchEvent(new CustomEvent('appearancechange', {{ detail }}));
+            }}
             if (changed) {{
                 window.dispatchEvent(new CustomEvent('themechange'));
             }}
@@ -232,7 +244,7 @@ struct EmbedDelegateState {
     loaded: Cell<bool>,
     metrics: Rc<Cell<ScrollMetrics>>,
     resized: Option<Box<dyn Fn()>>,
-    theme: RefCell<((bool, bool), String)>,
+    theme: RefCell<Palette>,
 }
 
 define_class!(
@@ -345,13 +357,7 @@ define_class!(
 
 impl EmbedDelegate {
     fn apply_theme(&self, view: &WKWebView) {
-        let ((dark, reduced), css) = &*self.ivars().theme.borrow();
-        let motion_mode = tether_plugins::PluginMotionMode::from_reduced(*reduced).as_str();
-        let script = NSString::from_str(&theme_script(
-            if *dark { "dark" } else { "light" },
-            css,
-            motion_mode,
-        ));
+        let script = NSString::from_str(&theme_script(*self.ivars().theme.borrow()));
         // SAFETY: 页面与隔离世界属于当前主线程 WebView。
         unsafe {
             view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
@@ -397,7 +403,7 @@ impl EmbedWebView {
                     loaded: Cell::new(false),
                     metrics: metrics.clone(),
                     resized,
-                    theme: RefCell::new(((palette.is_dark, palette.reduce_motion), css.clone())),
+                    theme: RefCell::new(palette),
                 })),
                 init
             ];
@@ -451,12 +457,9 @@ impl EmbedWebView {
     }
 
     fn sync_theme(&self, palette: Palette) {
-        let appearance = (palette.is_dark, palette.reduce_motion);
-        if self.delegate.ivars().theme.borrow().0 != appearance {
-            self.delegate
-                .ivars()
-                .theme
-                .replace((appearance, palette.widget_theme().1));
+        let theme = &self.delegate.ivars().theme;
+        if theme.borrow().key() != palette.key() {
+            theme.replace(palette);
             self.delegate.apply_theme(&self.view);
         }
     }
@@ -983,11 +986,10 @@ pub(crate) mod tests {
         let widget = document.find("window.widget = true").unwrap();
         assert!(csp < root && root < theme && theme < widget);
 
-        let light = theme_script(mode, &css, "lively");
+        let light = theme_script(Palette::new(false));
         let mut crisp = Palette::new(true);
         crisp.reduce_motion = true;
-        let (mode, css) = crisp.widget_theme();
-        let dark = theme_script(mode, &css, "crisp");
+        let dark = theme_script(crisp);
         let script = format!(
             r#"const classes = new Set(['demo', 'light']);
             const style = {{textContent: 'initial'}};
@@ -998,11 +1000,11 @@ pub(crate) mod tests {
             const document = {{documentElement: root, getElementById: () => style}};
             class CustomEvent {{ constructor(type, options) {{ this.type = type; this.detail = options?.detail; }} }}
             const events = [];
-            const window = {{dispatchEvent: (event) => events.push(event.detail || event.type)}};
+            const window = {{dispatchEvent: (event) => events.push(event.detail?.accent_hex || event.detail || event.type)}};
             {dark};
             {dark};
             const darkTheme = [[...classes], style.textContent.includes('color-scheme: dark;'),
-                style.textContent.includes('--background:#141414;'), root.dataset.motion,
+                style.textContent.includes('--background:#0c0d10;'), root.dataset.motion,
                 style.textContent.includes('--tether-duration-normal:0ms;')];
             {light};
             JSON.stringify([darkTheme, [...classes], events, style.textContent.includes('color-scheme: light;')])"#
@@ -1013,8 +1015,8 @@ pub(crate) mod tests {
             serde_json::json!([
                 [["demo", "dark"], true, true, "crisp", true],
                 ["demo", "light"],
-                ["themechange", {"motion_mode":"crisp","reduce_motion":true},
-                 "themechange", {"motion_mode":"lively","reduce_motion":false}],
+                ["#111111","themechange", {"motion_mode":"crisp","reduce_motion":true},
+                 "#111111","themechange", {"motion_mode":"lively","reduce_motion":false}],
                 true
             ])
         );
@@ -1334,6 +1336,12 @@ pub(crate) mod tests {
         });
         crate::webview::tests::install_motion_style_fixture(&web.view);
         crate::webview::tests::assert_web_motion_style(&web.view, false);
+        evaluate_editor_script(&web.view, "window.accents=[]; window.addEventListener('appearancechange', e=>accents.push(e.detail.accent_hex)); 'ready'");
+        let custom = Palette::with_accent(false, 0xFF0055);
+        web.sync_theme(custom);
+        web.sync_theme(custom);
+        assert_eq!(evaluate_editor_script(&web.view, "JSON.stringify([accents,themeChanges,getComputedStyle(document.documentElement).getPropertyValue('--tether-accent')])"),
+            serde_json::json!([["#FF0055"],0,custom.appearance().tokens["--tether-accent"]]).to_string());
         let mut crisp = light;
         crisp.reduce_motion = true;
         web.sync_theme(crisp);

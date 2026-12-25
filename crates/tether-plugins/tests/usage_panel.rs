@@ -145,6 +145,40 @@ impl Panel {
         root
     }
 
+    async fn quota_pages(&mut self, slots: usize) -> Vec<Value> {
+        let total = slots.div_ceil(2);
+        let (_, first) = self.view("quota").await;
+        let mut pages = vec![first];
+        for page in 1..=total {
+            let root = pages.last().unwrap();
+            let caption = format!("{page} / {total} 页 · {slots} 项额度");
+            assert!(nodes(root, "text")
+                .iter()
+                .any(|node| node["value"] == caption));
+            let next = nodes(root, "button")
+                .into_iter()
+                .find(|button| {
+                    button["action_id"] == "quota_page" && button["payload"]["delta"] == 1
+                })
+                .unwrap();
+            assert_eq!(next["disabled"] == true, page == total);
+            if page < total {
+                self.send("ui.action", json!({
+                    "action_id":"quota_page", "source":"slot", "slot":"popover", "payload":next["payload"]
+                })).await;
+                pages.push(self.root("quota").await);
+            }
+        }
+        // 切换业务焦点时保留页码，翻回首页再比较下一轮排序。
+        for previous in pages[..total - 1].iter().rev() {
+            self.send("ui.action", json!({
+                "action_id":"quota_page", "source":"slot", "slot":"popover", "payload":{"delta":-1}
+            })).await;
+            assert_eq!(self.root("quota").await, *previous);
+        }
+        pages
+    }
+
     async fn action(&mut self, id: &str, target: Option<&str>) {
         let (source, slot, payload) = match target {
             Some(page) if id == "set_page" => ("slot", json!("popover"), json!({"value":page})),
@@ -203,6 +237,25 @@ fn nodes<'a>(root: &'a Value, kind: &str) -> Vec<&'a Value> {
     matches
 }
 
+fn quota_cards(root: &Value) -> Vec<&Value> {
+    nodes(root, "box")
+        .into_iter()
+        .filter(|node| {
+            node["key"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("quota-card-"))
+        })
+        .collect()
+}
+
+fn meters(root: &Value) -> Vec<&Value> {
+    nodes(root, "chart")
+        .into_iter()
+        .filter(|chart| chart["variant"] == "meter")
+        .flat_map(|chart| chart["items"].as_array().unwrap())
+        .collect()
+}
+
 fn row<'a>(root: &'a Value, label: &str) -> &'a Value {
     nodes(root, "key_value")
         .into_iter()
@@ -217,7 +270,11 @@ async fn capsules_open_switch_and_close_segmented_popover() {
         toml::from_str(include_str!("../../../plugins/usage-panel/plugin.toml")).unwrap();
     assert_eq!(
         manifest.slots,
-        [PluginSlot::Popover, PluginSlot::CommandTab]
+        [
+            PluginSlot::Popover,
+            PluginSlot::RightPanel,
+            PluginSlot::CommandTab
+        ]
     );
     assert_eq!(manifest.popover_size, PopoverSize::Md);
     assert!(!manifest.popover_header);
@@ -251,7 +308,12 @@ async fn capsules_open_switch_and_close_segmented_popover() {
     .await;
     panel.visibility(true).await;
     let (items, root) = panel.view("context").await;
-    assert_eq!(nodes(&root, "progress")[0]["tooltip"], "91.2k / 272k (34%)");
+    let ring = nodes(&root, "chart")[0];
+    assert_eq!(ring["variant"], "ring");
+    assert_eq!(ring["key"], "ctx-ring");
+    assert_eq!(ring["value_label"], "34%");
+    assert!((ring["value"].as_f64().unwrap() - 91200. / 272000.).abs() < 1e-6);
+    assert_eq!(items[0].tooltip.as_deref(), Some("上下文占用 91.2k / 272k"));
     assert_eq!(row(&root, "剩余空间"), "180.8k");
     assert_eq!(nodes(&root, "stat")[0]["value"], "34%");
     assert_eq!(nodes(&root, "stat")[0]["unit"], "91.2k / 272k");
@@ -320,6 +382,37 @@ async fn capsules_open_switch_and_close_segmented_popover() {
     panel.action("close_panel", None).await;
     assert_eq!(panel.receive("ui.set_popover").await, json!({"open":false}));
     panel.visibility(false).await;
+    panel.finish().await;
+}
+
+#[tokio::test]
+async fn right_panel_surface_renders_native_gauges_trend_and_runner_quota() {
+    let mut panel = Panel::start(
+        json!([{"id":"session","runner_id":"sample","usage":{"context":{"used_tokens":25,"window_tokens":100}}}]),
+        json!([{"id":"sample","display_name":"测试执行器"}]),
+        json!([{"runner_id":"sample","state":"ok","limits":[{"label":"每日","used_percent":80}]}])
+    ).await;
+    panel
+        .send(
+            "ui.surface_changed",
+            json!({"entry_id":"usage_summary","mode":"panel","visible":true}),
+        )
+        .await;
+    let frame = panel.receive("ui.render").await;
+    assert_eq!(frame["slot"], "right_panel");
+    let tree: UiNode = serde_json::from_value(frame["root"].clone()).unwrap();
+    let root = serde_json::to_value(tree).unwrap();
+    let charts = nodes(&root, "chart");
+    let ring = charts
+        .iter()
+        .find(|c| c["key"] == "panel-ctx-ring")
+        .unwrap();
+    assert_eq!(ring["variant"], "ring");
+    assert_eq!(ring["value_label"], "25%");
+    let trend = charts.iter().find(|c| c["key"] == "panel-7d-bar").unwrap();
+    assert_eq!(trend["variant"], "bar");
+    assert_eq!(trend["groups"].as_array().unwrap().len(), 7);
+    assert_eq!(meters(&root)[0]["value_label"], "20%");
     panel.finish().await;
 }
 
@@ -496,7 +589,7 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
 }
 
 #[tokio::test]
-async fn quota_groups_all_windows_and_refreshes_available_runners_on_one_page() {
+async fn quota_paginates_windows_and_refreshes_all_available_runners() {
     let mut panel = Panel::start(
         json!([{"id":"session","runner_id":"agy","model":"gemini-pro"}]),
         json!([
@@ -539,44 +632,56 @@ async fn quota_groups_all_windows_and_refreshes_available_runners_on_one_page() 
     panel
         .action("set_page", guide["payload"]["value"].as_str())
         .await;
-    let (_, root) = panel.view("quota").await;
-    let groups = nodes(&root, "column");
-    assert_eq!(groups.len(), 3);
-    assert_eq!(nodes(groups[0], "text")[0]["value"], "Antigravity");
-    assert_eq!(nodes(groups[0], "badge")[0]["label"], "Pro");
-    assert_eq!(nodes(groups[1], "text")[0]["value"], "Codex");
-    let grids = nodes(&root, "grid");
-    assert_eq!(grids.len(), 2);
-    assert!(grids
-        .iter()
-        .all(|grid| grid["columns"] == 2 && grid["children"].as_array().unwrap().len() == 4));
-    assert!(nodes(groups[2], "text")
-        .iter()
-        .any(|node| node["value"] == "尚未获取"));
-    let bars = nodes(&root, "progress");
-    assert_eq!(bars.len(), 8);
-    for (bar, (label, remaining, tone)) in bars.iter().zip([
-        ("Claude 5h", 100, "info"),
-        ("Claude 周", 80, "info"),
-        ("Pro", 95, "info"),
-        ("Flash", 60, "info"),
-        ("GPT 5h", 20, "warning"),
-        ("GPT 周", 5, "danger"),
-        ("已用完", 0, "danger"),
+    // 每页两项，两组各四个额度窗口，最后一页为离线执行器。
+    let pages = panel.quota_pages(9).await;
+    for (page, (id, name)) in pages.iter().zip([
+        ("agy", "Antigravity"),
+        ("agy", "Antigravity"),
+        ("codex", "Codex"),
+        ("codex", "Codex"),
+        ("offline", "离线执行器"),
     ]) {
-        assert_eq!(bar["variant"], "bar");
-        assert_eq!(bar["label"], label);
-        assert_eq!(bar["value_label"], format!("{remaining}%"));
-        assert_eq!(bar["value"], f64::from(remaining) / 100.);
-        assert_eq!(bar["tone"], tone);
-        assert!(bar["tooltip"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("剩余 {remaining}%")));
+        let groups = quota_cards(page);
+        assert_eq!(groups.len(), 1);
+        let card = groups[0];
+        assert_eq!(nodes(card, "text")[0]["value"], name);
+        if id == "offline" {
+            assert!(nodes(card, "text")
+                .iter()
+                .any(|node| node["value"] == "尚未获取"));
+            assert!(nodes(card, "chart").is_empty());
+            continue;
+        }
+        if id == "agy" {
+            assert_eq!(nodes(card, "badge")[0]["label"], "Pro");
+        }
+        let charts = nodes(card, "chart");
+        assert_eq!(charts.len(), 1);
+        let chart = charts[0];
+        assert_eq!(chart["key"], format!("quota-meter-{id}"));
+        assert_eq!(chart["variant"], "meter");
+        assert_eq!(chart["items"].as_array().unwrap().len(), 2);
     }
-    assert_eq!(bars[0]["caption"], "未计时");
+    let bars: Vec<_> = pages.iter().flat_map(meters).collect();
+    assert_eq!(bars.len(), 8);
+    for (bar, (label, remaining, color)) in bars.iter().zip([
+        ("Claude / GPT · 5 小时", 100, "$accent"),
+        ("Claude / GPT · 每周", 80, "$accent"),
+        ("Gemini Pro · 5 小时", 95, "$accent"),
+        ("Gemini Flash", 60, "$accent"),
+        ("GPT · 5 小时", 20, "$status.warning"),
+        ("GPT · 7 天", 5, "$status.error"),
+        ("已用完", 0, "$status.error"),
+    ]) {
+        assert_eq!(bar["title"], label);
+        assert_eq!(bar["value_label"], format!("{remaining}%"));
+        assert!((bar["value"].as_f64().unwrap() - f64::from(remaining) / 100.).abs() < 1e-6);
+        assert_eq!(bar["color"], color);
+    }
+    assert_eq!(bars[0]["reset"], "未计时");
     assert_eq!(bars[7]["value_label"], "—");
-    assert!(bars[7]["value"].is_null());
+    assert_eq!(bars[7]["value"].as_f64(), Some(0.));
+    assert_eq!(bars[7]["color"], "$text.secondary");
     panel.action("refresh_accounts", None).await;
     let mut requests = Vec::new();
     for runner in ["codex", "agy"] {
@@ -657,10 +762,7 @@ async fn footer_and_visible_bars_use_remaining_quota_and_inclusive_alert_thresho
         assert_eq!(items[0].id, "account");
         assert_eq!(items[0].label, format!("额度 {remaining}%"));
         assert_eq!(items[0].tone.as_deref(), Some(tone));
-        assert_eq!(
-            nodes(&root, "progress")[0]["value_label"],
-            format!("{remaining}%")
-        );
+        assert_eq!(meters(&root)[0]["value_label"], format!("{remaining}%"));
     }
     panel.finish().await;
 }
@@ -687,16 +789,17 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
     let mut group = json!({"view":"plugin:agent-group","workspace_id":"group-ws","session_id":null,
                          "runner_ids":["third","second","third"]});
     panel.send("app.focus_changed", group.clone()).await;
-    let (_, quota) = panel.view("quota").await;
-    let names = |root: &Value| {
-        nodes(root, "column")
-            .into_iter()
+    let quota = panel.quota_pages(3).await;
+    let names = |pages: &[Value]| {
+        pages
+            .iter()
+            .flat_map(quota_cards)
             .map(|card| nodes(card, "text")[0]["value"].clone())
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&quota), ["成员甲", "成员乙", "指挥台"]);
-    assert_eq!(nodes(&quota, "badge")[0]["label"], "Pro");
-    assert_eq!(nodes(&quota, "progress")[0]["value_label"], "85%");
+    assert_eq!(nodes(&quota[0], "badge")[0]["label"], "Pro");
+    assert_eq!(meters(&quota[0])[0]["value_label"], "85%");
     panel.action("refresh_accounts", None).await;
     let RpcFrame::Request { id, method, params } = panel.receive_frame().await else {
         panic!("没有刷新额度")
@@ -721,7 +824,7 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
     assert_eq!(row(&panel.root("context").await, "剩余空间"), "53");
     panel.action("set_page", Some("quota")).await;
     assert_eq!(
-        names(&panel.view("quota").await.1),
+        names(&panel.quota_pages(3).await),
         ["成员乙", "成员甲", "指挥台"]
     );
     panel
@@ -734,7 +837,7 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
     assert_eq!(panel.items().await[0].label, "上下文 72%");
     panel.send("app.focus_changed",json!({"view":"command","workspace_id":"command-ws","session_id":"session","runner_ids":["third","first"]})).await;
     assert_eq!(
-        names(&panel.view("quota").await.1),
+        names(&panel.quota_pages(3).await),
         ["指挥台", "成员甲", "成员乙"]
     );
     panel.action("set_page", Some("context")).await;

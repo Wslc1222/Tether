@@ -244,6 +244,7 @@ impl TetherWindow {
         self.expand_session_workspace(&workspace_id);
         if self.view == View::BotWeb {
             self.web_sessions_collapsed = false;
+            self.show_sessions_in_sidebar = true;
         } else if !self.session_list_visible() {
             self.show_sessions_in_sidebar = true;
         }
@@ -482,11 +483,9 @@ impl TetherWindow {
             }
         }
         v_flex()
-            .w(px(SIDEBAR_WIDTH))
+            .w_full()
+            .h_full()
             .flex_shrink_0()
-            .bg(palette.sidebar_bg)
-            .border_r_1()
-            .border_color(palette.hairline)
             .child(
                 h_flex()
                     .h(px(CHROME_TOP))
@@ -1339,6 +1338,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         let destination = self.take_tab_return_view(id);
+        self.plugins.right.tab_entries.remove(id);
         self.plugins.command_tabs.retain(|tab| tab.plugin_id != id);
         if let Some(destination) = destination {
             self.plugins.active_command_tab = None;
@@ -1402,7 +1402,7 @@ impl TetherWindow {
                 badge: None,
                 close: Some((AppIcon::Close, "取消新会话")),
             }
-        } else if !self.plugins.command_tabs.is_empty() {
+        } else {
             Tab {
                 id: "session:empty",
                 label: self.view.title(),
@@ -1412,13 +1412,6 @@ impl TetherWindow {
                 badge: None,
                 close: None,
             }
-        } else {
-            return div()
-                .flex_1()
-                .text_sm()
-                .font_semibold()
-                .child(self.view.title())
-                .into_any_element();
         };
         let active_id = self.plugins.active_command_tab.as_deref().unwrap_or(tab.id);
         let mut items = vec![tab];
@@ -1440,9 +1433,10 @@ impl TetherWindow {
         TabStrip {
             active_id: Some(active_id),
             items,
-            add_tooltip: None,
+            add_tooltip: Some("新建会话"),
             grow: true,
-            max_width: 252.,
+            max_width: 210.,
+            reorder_from: Some(1),
         }
         .render(
             "session-tabs".into(),
@@ -1450,6 +1444,20 @@ impl TetherWindow {
             cx,
             |view, event, window, cx| {
                 let id = match event {
+                    TabAction::Reorder { from, to } => {
+                        super::tab_strip::reorder(
+                            &mut view.plugins.command_tabs,
+                            from,
+                            to,
+                            |tab| &tab.plugin_id,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    TabAction::Add => {
+                        view.begin_session(window, cx);
+                        return;
+                    }
                     TabAction::Select(id) => {
                         let plugin = view
                             .plugins

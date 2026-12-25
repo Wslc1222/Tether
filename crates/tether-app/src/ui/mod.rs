@@ -34,7 +34,7 @@ use std::{
 use gpui_kit::{
     base::{
         async_util::{unbounded, Receiver},
-        h_flex, v_flex, Placement,
+        h_flex, v_flex, Placement, StyledExt,
     },
     component::{
         button::{Button, ButtonVariants},
@@ -85,10 +85,97 @@ use self::{
 };
 
 const READING_WIDTH: f32 = 720.;
-const CHROME_TOP: f32 = 40.;
-const RAIL_WIDTH: f32 = 52.;
-const SIDEBAR_WIDTH: f32 = 236.;
+pub(crate) const TOP_INSET: f32 = 0.;
+pub(crate) const CHROME_TOP: f32 = 42.;
+const GAP: f32 = 9.;
+const ISLAND_TOP: f32 = TOP_INSET + CHROME_TOP + GAP;
+const MAIN_HEADER_BOTTOM: f32 = ISLAND_TOP + 1. + CHROME_TOP;
+// 导航栏和侧栏的布局占位包含各自的右侧拖动缝隙。
+const RAIL_ISLAND_WIDTH: f32 = 56.;
+const RAIL_WIDTH: f32 = RAIL_ISLAND_WIDTH + 2. * GAP;
+const SIDEBAR_WIDTH: f32 = 236. + GAP;
 const PLUGIN_PANEL_WIDTH: f32 = 280.;
+// 主岛两侧各有 1px 描边，停靠后正文仍需保留 640px。
+const MIN_MAIN_WIDTH: f32 = 640. + 2.;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Edge {
+    Sidebar,
+    Panel {
+        plugin: String,
+        tab: Option<String>,
+        limit: f32,
+    },
+    Morph {
+        plugin: String,
+        entry: String,
+        from: tether_plugins::SurfaceMode,
+    },
+}
+
+struct ShellDrag {
+    edge: Edge,
+    start: Point<Pixels>,
+    initial: f32,
+    delta: f32,
+}
+
+impl ShellDrag {
+    fn raw(&self, position: Point<Pixels>) -> f32 {
+        match self.edge {
+            Edge::Sidebar => (position.x - self.start.x).into(),
+            Edge::Panel { .. } => (self.start.x - position.x).into(),
+            Edge::Morph {
+                from: tether_plugins::SurfaceMode::Card,
+                ..
+            } => (position.y - self.start.y).into(),
+            Edge::Morph { .. } => (self.start.y - position.y).into(),
+        }
+    }
+
+    fn armed(&self) -> bool {
+        match self.edge {
+            Edge::Sidebar => self.initial + self.delta <= 200. - 52.,
+            Edge::Panel { limit, ref tab, .. } => {
+                tab.is_some() && self.initial + self.delta >= limit + 64.
+            }
+            Edge::Morph { .. } => self.delta >= 56.,
+        }
+    }
+
+    fn visual(&self) -> f32 {
+        let rubber = |d: f32| 28. * d / (d + 60.);
+        let width = self.initial + self.delta;
+        match self.edge {
+            Edge::Sidebar if width < 200. => 200. - rubber(200. - width),
+            Edge::Sidebar => width.min(400.),
+            Edge::Panel { limit, ref tab, .. } if width > limit && tab.is_some() => {
+                limit + rubber(width - limit)
+            }
+            Edge::Panel { limit, .. } => width.clamp(260., limit),
+            Edge::Morph { .. } => self.delta.clamp(0., 56.) + rubber((self.delta - 56.).max(0.)),
+        }
+    }
+}
+
+fn raised<T: Styled>(el: T, p: Palette, radius: f32, level: palette::Elevation) -> T {
+    el.relative()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(p.island_border)
+        .shadow(level.shadows(p.is_dark))
+}
+
+fn browser_header(p: Palette) -> Div {
+    h_flex()
+        .h(px(CHROME_TOP))
+        .w_full()
+        .flex_shrink_0()
+        .min_w_0()
+        .px_2()
+        .rounded_t(px(19.))
+        .bg(p.island_bg)
+}
 
 pub(crate) fn bind_diff_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
@@ -112,7 +199,6 @@ const WORKSPACE_SESSION_ORDER_KEY: &str = "WorkspaceSessionOrder";
 const FOLLOW_UP_MODE_KEY: &str = "FollowUpMode";
 #[cfg(target_os = "macos")]
 const PERMISSION_MODE_KEY: &str = "PermissionMode";
-#[cfg(target_os = "macos")]
 const MOTION_MODE_KEY: &str = "MotionMode";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,12 +411,15 @@ pub(crate) struct TetherWindow {
     locate_generation: usize,
     locate_timer: Option<Task<()>>,
     show_sessions_in_sidebar: bool,
+    sidebar_width: f32,
+    shell_drag: Option<ShellDrag>,
     collapsed_sidebars: HashSet<View>,
     session_sort_mode: SessionSortMode,
     follow_up_mode: FollowUpMode,
     permission_mode: PermissionMode,
     system_permissions: Option<SystemPermissions>,
     checking_permissions: bool,
+    accent_picker: settings::AccentPicker,
     settings_section: SettingsSection,
     attachment_status: settings::AttachmentStatus,
     settings_scroll: ScrollHandle,
@@ -380,12 +469,7 @@ impl TetherWindow {
             .as_test()
             .is_none()
         {
-            #[cfg(target_os = "macos")]
-            let reduced = NSUserDefaults::standardUserDefaults()
-                .stringForKey(&NSString::from_str(MOTION_MODE_KEY))
-                .is_some_and(|mode| mode.to_string() == "crisp");
-            #[cfg(not(target_os = "macos"))]
-            let reduced = false;
+            let reduced = palette::read_pref(MOTION_MODE_KEY, cx).as_deref() == Some("crisp");
             motion::apply_preference(reduced, cx);
         }
         let mut view = Self::loading(
@@ -568,6 +652,12 @@ impl TetherWindow {
                 return;
             }
             let _ = weak_view.update(cx, |view, cx| {
+                if event.keystroke.key == "escape" && view.shell_drag.take().is_some() {
+                    cx.notify();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.intercept_plugin_overlay_key(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -587,18 +677,7 @@ impl TetherWindow {
                         "1" => view.show_view(View::Command, window, cx),
                         "2" => view.show_view(View::BotWeb, window, cx),
                         "3" => view.show_view(View::Plugins, window, cx),
-                        "\\" => {
-                            if view.view == View::BotWeb {
-                                view.web_sessions_collapsed = !view.web_sessions_collapsed;
-                            } else if !view.collapsed_sidebars.remove(&view.view) {
-                                if view.left_chrome_width() > px(RAIL_WIDTH) {
-                                    view.collapsed_sidebars.insert(view.view.clone());
-                                } else {
-                                    view.show_sessions_in_sidebar = true;
-                                }
-                            }
-                            cx.notify();
-                        }
+                        "\\" => view.toggle_sidebar(cx),
                         _ => return,
                     }
                     window.prevent_default();
@@ -637,6 +716,9 @@ impl TetherWindow {
         )
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() && view.shell_drag.take().is_some() {
+                cx.notify();
+            }
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 #[cfg(any(target_os = "macos", test))]
@@ -686,12 +768,15 @@ impl TetherWindow {
             locate_generation: 0,
             locate_timer: None,
             show_sessions_in_sidebar: false,
+            sidebar_width: SIDEBAR_WIDTH - GAP,
+            shell_drag: None,
             collapsed_sidebars: HashSet::new(),
             session_sort_mode: SessionSortMode::default(),
             follow_up_mode: FollowUpMode::default(),
             permission_mode: PermissionMode::default(),
             system_permissions: None,
             checking_permissions: false,
+            accent_picker: settings::AccentPicker::new(window, cx),
             settings_section: SettingsSection::default(),
             attachment_status: Default::default(),
             settings_scroll: ScrollHandle::new(),
@@ -1120,7 +1205,7 @@ impl TetherWindow {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     fn toggle_web_sessions(&mut self, cx: &mut Context<Self>) {
         self.web_sessions_collapsed = !self.web_sessions_collapsed;
         cx.notify();
@@ -1159,12 +1244,13 @@ impl TetherWindow {
     fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.change_view(view, window, cx);
         #[cfg(target_os = "macos")]
-        self.sync_plugin_webview(window);
+        self.sync_plugin_webview(window, cx);
     }
 
     // 标签缩回右栏时，等视图和右栏同时就位后再同步唯一的原生页面。
     fn change_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
         if view != self.view {
+            self.shell_drag = None;
             self.close_plugin_modal(_window, cx);
         }
         #[cfg(target_os = "macos")]
@@ -1172,7 +1258,6 @@ impl TetherWindow {
             _window.blur(cx);
         }
         if view != self.view {
-            self.close_plugin_popover(cx);
             self.show_sessions_in_sidebar = false;
             self.workspace_group_edit = None;
             self.switch_view_panel(&view, cx);
@@ -1185,7 +1270,11 @@ impl TetherWindow {
         self.open_overlays.retain(|key| {
             matches!(
                 key.as_str(),
-                "plugin-popover" | "plugin-dialog" | "plugin-right-panel" | "plugin-modal"
+                "plugin-system-popover"
+                    | "plugin-popover"
+                    | "plugin-dialog"
+                    | "plugin-right-panel"
+                    | "plugin-modal"
             )
         });
         self.open_session_menu = None;
@@ -1200,15 +1289,52 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn left_chrome_width(&self) -> Pixels {
-        if self.collapsed_sidebars.contains(&self.view) {
-            return px(RAIL_WIDTH);
+    fn sidebar_hidden(&self) -> bool {
+        if self.view == View::BotWeb {
+            self.web_sessions_collapsed
+        } else {
+            self.collapsed_sidebars.contains(&self.view)
         }
-        let sidebar = self.session_list_visible()
-            || self.view == View::Settings
-            || matches!(&self.view, View::Plugin(id)
-                if self.plugins.sidebar_mode(id) == tether_plugins::SidebarMode::Plugin);
-        px(RAIL_WIDTH + if sidebar { SIDEBAR_WIDTH } else { 0. })
+    }
+
+    fn has_sidebar(&self) -> bool {
+        self.show_sessions_in_sidebar
+            || match &self.view {
+                View::Command | View::Settings | View::BotWeb => true,
+                View::Plugin(id) => {
+                    self.plugins.sidebar_mode(id) != tether_plugins::SidebarMode::None
+                }
+                View::Plugins => false,
+            }
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.shell_drag = None;
+        if self.view == View::BotWeb {
+            self.web_sessions_collapsed = !self.web_sessions_collapsed;
+        } else if !self.collapsed_sidebars.remove(&self.view) {
+            if self.has_sidebar() {
+                self.collapsed_sidebars.insert(self.view.clone());
+            } else {
+                self.show_sessions_in_sidebar = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn sidebar_extent(&self) -> f32 {
+        if self.sidebar_hidden() || !self.has_sidebar() {
+            return 0.;
+        }
+        self.shell_drag
+            .as_ref()
+            .filter(|drag| drag.edge == Edge::Sidebar)
+            .map_or(self.sidebar_width, ShellDrag::visual)
+            + GAP
+    }
+
+    fn left_chrome_width(&self) -> Pixels {
+        px(GAP + RAIL_WIDTH + self.sidebar_extent())
     }
 
     fn popover_can_dock(&self, window: &Window, width: Pixels) -> bool {
@@ -1217,30 +1343,118 @@ impl TetherWindow {
     }
 
     fn popover_docking_threshold(left_chrome: Pixels, width: Pixels) -> Pixels {
-        left_chrome + width + px(12. + 640.)
+        left_chrome + width + px(MIN_MAIN_WIDTH + GAP * 2.)
+    }
+
+    fn panel_limit(&self, window: &Window) -> f32 {
+        let available = f32::from(window.viewport_size().width - self.left_chrome_width()) - GAP;
+        (available * 0.60).floor().clamp(260., 600.)
     }
 
     fn clamp_panel_width(&self, width: Pixels, window: &Window) -> Pixels {
-        // 即使覆盖显示也为主区顶栏和面板开关预留空间。
-        let available = window.viewport_size().width - self.left_chrome_width() - px(180.);
-        width.clamp(
-            px(PLUGIN_PANEL_WIDTH),
-            available.clamp(px(PLUGIN_PANEL_WIDTH), px(720.)),
-        )
+        width.clamp(px(260.), px(self.panel_limit(window)))
     }
 
     fn right_panel_width(&self, window: &Window) -> Pixels {
+        if let Some(drag) = self
+            .shell_drag
+            .as_ref()
+            .filter(|d| matches!(d.edge, Edge::Panel { .. }))
+        {
+            return px(drag.visual());
+        }
         self.clamp_panel_width(self.plugins.preferred_panel_width(&self.view), window)
     }
 
     fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
-        if window.viewport_size().width - self.left_chrome_width() - self.right_panel_width(window)
-            >= px(640.)
+        if window.viewport_size().width
+            - self.left_chrome_width()
+            - self.right_panel_width(window)
+            - px(GAP)
+            >= px(MIN_MAIN_WIDTH)
         {
             RightPanelMode::Docked
         } else {
             RightPanelMode::Overlay
         }
+    }
+
+    fn edge_handle(&self, edge: Edge, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let (name, width, tip) = match &edge {
+            Edge::Sidebar => (
+                "sidebar-resize",
+                self.sidebar_width,
+                "拖动调整侧栏宽度，双击复原",
+            ),
+            Edge::Panel { .. } => (
+                "panel-resize",
+                f32::from(self.right_panel_width(window)),
+                "拖动调整右栏宽度，双击复原",
+            ),
+            Edge::Morph {
+                from: tether_plugins::SurfaceMode::Card,
+                ..
+            } => ("surface-grip", 0., "向下拖动展开为右侧区块"),
+            Edge::Morph { .. } => ("surface-grip", 0., "向上拖动收折为悬浮小卡片"),
+        };
+        let vertical = matches!(edge, Edge::Morph { .. });
+        let p = Palette::current(cx);
+        let active = self.shell_drag.as_ref().filter(|drag| drag.edge == edge);
+        let stretching = active.is_some_and(|drag| match &drag.edge {
+            Edge::Sidebar => drag.initial + drag.delta < 200.,
+            Edge::Panel { limit, tab, .. } => tab.is_some() && drag.initial + drag.delta > *limit,
+            Edge::Morph { .. } => drag.armed(),
+        });
+        let grip = p.text_secondary.opacity(0.32);
+        let color = if stretching {
+            p.accent
+        } else if vertical {
+            p.control_border
+        } else if active.is_some() {
+            grip
+        } else {
+            transparent_black()
+        };
+        h_flex()
+            .id(name)
+            .group(name)
+            .debug_selector(move || name.into())
+            .flex_shrink_0()
+            .justify_center()
+            .cursor(if vertical {
+                CursorStyle::ResizeUpDown
+            } else {
+                CursorStyle::ResizeLeftRight
+            })
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .when_else(
+                vertical,
+                |handle| handle.h(px(18.)).w_full(),
+                |handle| handle.w(px(GAP)).h_full(),
+            )
+            .child(div().rounded_full().bg(color).when_else(
+                vertical,
+                |d| d.w(px(42.)).h(px(4.)).hover(|s| s.bg(p.accent)),
+                |d| {
+                    d.w(px(3.))
+                        .h(px(36.))
+                        .when(active.is_none(), |d| d.group_hover(name, |s| s.bg(grip)))
+                },
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    view.shell_drag = Some(ShellDrag {
+                        edge: edge.clone(),
+                        start: event.position,
+                        initial: width,
+                        delta: 0.,
+                    });
+                    cx.notify();
+                }),
+            )
     }
 
     fn plugin_panel_visible(&self, _window: &Window) -> bool {
@@ -1333,6 +1547,92 @@ impl TetherWindow {
         }
     }
 
+    fn morph_offset(
+        &self,
+        mode: tether_plugins::SurfaceMode,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        let drag = self
+            .shell_drag
+            .as_ref()
+            .filter(|d| matches!(d.edge,Edge::Morph{from,..} if mode==from));
+        let distance = drag.map_or(0., ShellDrag::visual);
+        gpui_kit::base::motion::spring(
+            if mode == tether_plugins::SurfaceMode::Card {
+                "card-height"
+            } else {
+                "panel-height"
+            },
+            px(distance),
+            if drag.is_some() || cx.reduce_motion() {
+                gpui_kit::base::motion::Spring::new(Duration::ZERO)
+            } else {
+                cx.theme().motion_tokens().spring_move
+            },
+            window,
+            cx,
+        )
+        .max(px(0.))
+        .into()
+    }
+
+    fn chrome(&self, tools: Option<Div>, cx: &Context<Self>) -> Div {
+        let p = Palette::current(cx);
+        let collapsed = self.sidebar_hidden();
+        let (icon, label) = if collapsed {
+            (AppIcon::PanelLeftOpen, "展开侧栏")
+        } else {
+            (AppIcon::PanelLeftClose, "收起侧栏")
+        };
+        h_flex()
+            .h(px(CHROME_TOP))
+            .flex_shrink_0()
+            .mx(px(GAP))
+            .mt(px(TOP_INSET))
+            .pl(px(78.))
+            .pr(px(10.))
+            .gap_2()
+            .debug_selector(|| "window-chrome".into())
+            .child(
+                h_flex()
+                    .h_full()
+                    .debug_selector(|| "rail-chrome-top".into())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .size(px(22.))
+                            .rounded(px(7.))
+                            .justify_center()
+                            .bg(p.accent)
+                            .child(
+                                Icon::new(AppIcon::Layers)
+                                    .size(px(14.))
+                                    .text_color(p.accent_foreground),
+                            ),
+                    )
+                    .child(Label::new("Tether").text_size(px(13.)).font_semibold()),
+            )
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .child(
+                        icon_button("toggle-sidebar", icon, label)
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
+                    ),
+            )
+            .child(div().flex_1().min_w(px(20.)))
+            .children(tools.map(|row| {
+                row.min_w_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+            }))
+    }
+
     fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let compact_tooltips = self.view == View::BotWeb && self.web_sessions_collapsed;
@@ -1344,6 +1644,16 @@ impl TetherWindow {
                 RailItem::Plugin(id) => plugins.contains_key(id.as_str()),
             })
             .collect();
+        let collapsed = self.sidebar_hidden();
+        let reveal = gpui_kit::base::motion::spring(
+            "rail-restore-slot",
+            if collapsed { px(43.) } else { px(0.) },
+            gpui_kit::base::motion::Spring::new(Duration::from_millis(245)).with_damping(0.68),
+            window,
+            cx,
+        )
+        .max(px(0.));
+        let rail_height = window.viewport_size().height - px(ISLAND_TOP + GAP + 2.);
         let top = order
             .iter()
             .position(|item| match item {
@@ -1352,12 +1662,11 @@ impl TetherWindow {
                     matches!(&self.view, View::Plugin(current) if current == id)
                 }
             })
-            .map_or(window.viewport_size().height - px(50.), |index| {
-                px(CHROME_TOP + 28. + index as f32 * 43.) + self.rail_scroll.offset().y
+            .map_or(rail_height - px(46.), |index| {
+                px(10. + index as f32 * 43.) + self.rail_scroll.offset().y
             });
         let indicator_visible = self.view == View::Settings
-            || (top >= px(CHROME_TOP + 22.)
-                && top + px(20.) <= window.viewport_size().height - px(67.));
+            || (top >= px(8.) && top + reveal + px(36.) <= rail_height - px(53.));
         let indicator = gpui_kit::base::motion::spring(
             "rail-selection-y",
             top,
@@ -1365,6 +1674,22 @@ impl TetherWindow {
             window,
             cx,
         );
+        let indicator = if self.view == View::Settings {
+            indicator
+        } else {
+            indicator + reveal
+        };
+        let selection = || {
+            div()
+                .absolute()
+                .w(px(40.))
+                .h(px(36.))
+                .rounded_full()
+                .bg(palette.selected_bg())
+                .border_1()
+                .border_color(palette.island_border)
+                .shadow(palette::Elevation::Card.shadows(palette.is_dark))
+        };
         let mut render_entry = |item: RailItem, slot: Option<usize>| {
             let (selector, title, icon, active, panel_plugin, unread, count) = match &item {
                 RailItem::BuiltIn(view) => (
@@ -1429,10 +1754,10 @@ impl TetherWindow {
             } else {
                 None
             };
-            let colors = if active {
-                (palette.surface_bg, palette.accent)
+            let foreground = if active {
+                palette.accent_text
             } else {
-                (gpui_kit::transparent_black(), palette.text_secondary)
+                palette.text_secondary
             };
             let label = match &item {
                 RailItem::BuiltIn(BuiltInRailView::BotWeb) if unread => {
@@ -1449,6 +1774,7 @@ impl TetherWindow {
             let button = quiet_button(
                 Button::new(selector.clone())
                     .size(px(32.))
+                    .rounded(px(16.))
                     .p_0()
                     .child(
                         h_flex()
@@ -1480,7 +1806,7 @@ impl TetherWindow {
                                     };
                                     this.show_view(destination, window, cx);
                                 }
-                                this.plugins.panel_plugin = Some(id.clone());
+                                this.plugins.right.panel_plugin = Some(id.clone());
                                 this.set_plugin_panel_open(true, cx);
                             } else {
                                 this.show_view(destination.clone(), window, cx);
@@ -1488,7 +1814,7 @@ impl TetherWindow {
                         }
                     })),
                 selector.clone(),
-                colors,
+                (transparent_black(), foreground),
                 window,
                 cx,
             )
@@ -1517,6 +1843,9 @@ impl TetherWindow {
                             .build(window, cx);
                         cx.new(|_| RailTooltip { origin, tooltip }).into()
                     })
+                })
+                .when(panel && active, |entry| {
+                    entry.child(selection().left(px(-4.)).top(px(-2.)))
                 })
                 .child(button)
                 .children(badge);
@@ -1562,80 +1891,82 @@ impl TetherWindow {
             .map(|(slot, item)| render_entry(item, Some(slot)))
             .collect();
         let settings = render_entry(RailItem::BuiltIn(BuiltInRailView::Settings), None);
-        v_flex()
-            .relative()
-            .w(px(RAIL_WIDTH))
-            .flex_shrink_0()
-            .bg(palette.rail_bg)
-            .child(
-                div()
-                    .debug_selector(|| "rail-chrome-top".into())
-                    .h(px(CHROME_TOP))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(palette.sidebar_bg),
+        raised(
+            v_flex()
+                .debug_selector(|| "rail-island".into())
+                .w(px(RAIL_ISLAND_WIDTH))
+                .flex_shrink_0()
+                .bg(palette.rail_bg),
+            palette,
+            17.,
+            palette::Elevation::Card,
+        )
+        .when(indicator_visible, |rail| {
+            rail.child(
+                selection()
+                    .debug_selector(|| "rail-selection".into())
+                    .left(px(7.))
+                    .top(indicator),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .items_center()
-                    .pt(px(22.))
-                    .pb(px(24.))
-                    .gap(px(11.))
-                    .border_r_1()
-                    .border_color(palette.hairline)
-                    .child(
-                        v_flex()
-                            .id("rail-items")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .items_center()
-                            .gap(px(11.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.rail_scroll)
-                            .on_scroll(|_, window, _| window.refresh())
-                            .children(entries),
+        })
+        .child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .pt(px(12.) + reveal)
+                .pb(px(12.))
+                .gap(px(11.))
+                .when(reveal > px(0.5), |rail| {
+                    let amount = (f32::from(reveal) / 43.).min(1.);
+                    rail.child(
+                        h_flex()
+                            .absolute()
+                            .left(px(11.))
+                            .top(px(12.))
+                            .size(px(32.))
+                            .justify_center()
+                            .opacity(amount)
+                            .child(
+                                icon_button("expand-sidebar", AppIcon::PanelLeftOpen, "展开侧栏")
+                                    .size(px(20. + 12. * amount))
+                                    .debug_selector(|| "expand-sidebar".into())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if view.sidebar_hidden() {
+                                            view.toggle_sidebar(cx)
+                                        }
+                                    })),
+                            ),
                     )
-                    .children(
-                        self.plugin_header_actions(
-                            tether_plugins::HeaderActionPlacement::System,
-                            cx,
-                        ),
-                    )
-                    .child(settings),
-            )
-            .when(indicator_visible, |rail| {
-                rail.child(
-                    div()
-                        .debug_selector(|| "rail-selection".into())
-                        .absolute()
-                        .left(px(3.))
-                        .top(indicator)
-                        .h(px(20.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(palette.accent),
+                })
+                .child(
+                    v_flex()
+                        .id("rail-items")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .gap(px(11.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.rail_scroll)
+                        .on_scroll(|_, window, _| window.refresh())
+                        .children(entries),
                 )
-            })
+                .children(
+                    self.plugin_header_actions(tether_plugins::HeaderActionPlacement::System, cx),
+                )
+                .child(settings),
+        )
     }
 
-    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn command_tools(&self, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let session = self.state.active();
         h_flex()
             .debug_selector(|| "command-header".into())
-            .bg(palette.rail_bg)
             .h(px(CHROME_TOP))
-            .gap(px(8.))
-            .px(px(12.))
-            .when(!self.session_list_visible(), |el| el.pl(px(28.)))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(palette.hairline)
-            .child(self.session_tab(window, cx))
+            .gap_2()
             .children(
                 session
                     .filter(|row| Self::has_bot_source(&row.session))
@@ -1718,14 +2049,20 @@ impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let loop_clock = motion::LoopClock::begin_frame(window, cx);
         self.clear_closing_toast_if_reduced(cx);
+        self.validate_right_surface(cx);
+        if self
+            .shell_drag
+            .as_ref()
+            .is_some_and(|drag| !self.drag_valid(&drag.edge))
+        {
+            self.shell_drag = None;
+        }
         #[cfg(target_os = "macos")]
-        self.sync_plugin_webview(window);
+        self.sync_plugin_webview(window, cx);
         let app_state = self.plugin_app_state(cx);
         if let Some(worker) = &mut self.plugins.worker {
             worker.push_app_state(app_state);
-            worker.push_motion_mode(tether_plugins::PluginMotionMode::from_reduced(
-                cx.reduce_motion(),
-            ));
+            worker.push_appearance(Palette::current(cx));
         }
         self.plugins.begin_frame();
         if let Some(picker) = &self.model_picker {
@@ -1735,7 +2072,7 @@ impl Render for TetherWindow {
         let show_panel = self.plugin_panel_visible(window);
         self.auto_open_plugin_popover(show_panel, window, cx);
         if show_panel && self.plugins.visible_panel_id().is_none() {
-            self.plugins.panel_plugin = self
+            self.plugins.right.panel_plugin = self
                 .plugins
                 .right_panel_target(&self.view)
                 .map(str::to_owned);
@@ -1745,7 +2082,7 @@ impl Render for TetherWindow {
         let panel_sample = motion::presence(
             "right-panel-layer",
             show_panel && overlay_mode,
-            if overlay_mode && !cx.has_active_drag() {
+            if overlay_mode && !cx.has_active_drag() && self.shell_drag.is_none() {
                 cx.theme().motion_tokens().duration_normal
             } else {
                 Duration::ZERO
@@ -1763,7 +2100,7 @@ impl Render for TetherWindow {
         let docked_width = gpui_kit::base::motion::spring(
             "right-panel-docked-width",
             docked_target,
-            if showing_web || overlay_mode || cx.has_active_drag() {
+            if showing_web || overlay_mode || cx.has_active_drag() || self.shell_drag.is_some() {
                 gpui_kit::base::motion::Spring::new(Duration::ZERO)
             } else {
                 cx.theme().motion_tokens().spring_move
@@ -1783,40 +2120,75 @@ impl Render for TetherWindow {
             .clone()
             .filter(|_| self.view == View::Command)
             .map(|id| self.plugin_surface(&id, tether_plugins::PluginSlot::CommandTab, window, cx));
+        let palette = Palette::current(cx);
+        let lift = self.morph_offset(tether_plugins::SurfaceMode::Panel, window, cx);
         let panel = (show_panel
             || (self.plugins.exiting_panel.is_some() && (overlay_panel || docked_width > px(0.1))))
-        .then(|| self.plugin_panel(window, cx));
-        let popover = self.plugin_popover(window, cx);
+        .then(|| {
+            let panel = self
+                .plugin_panel(overlay_panel, window, cx)
+                .pl(px(5.))
+                .overflow_hidden()
+                .h_full()
+                .bg(palette.island_bg);
+            let edge = show_panel.then(|| self.panel_edge(window, cx)).flatten();
+            h_flex()
+                .relative()
+                .items_stretch()
+                .flex_shrink_0()
+                .pl(px(GAP))
+                .w(panel_width + px(GAP))
+                .child(raised(panel, palette, 19., palette::Elevation::Raised))
+                .on_mouse_down(MouseButton::Left, |event, w, _| {
+                    if event.position.y < px(TOP_INSET + CHROME_TOP) {
+                        w.prevent_default();
+                    }
+                })
+                .children(edge)
+        });
+        let popover = self.plugin_popover(false, window, cx);
+        let system_popover = self
+            .plugin_popover(true, window, cx)
+            .map(|(_, card)| deferred(card).with_priority(3));
+        let mut tools = None;
         let header = match &self.view {
-            View::Command => Some(self.header(window, cx)),
-            View::Plugin(id) => self.plugin_main_header(&id.clone(), window, cx),
+            View::Command => {
+                tools = Some(self.command_tools(cx));
+                Some(
+                    browser_header(palette)
+                        .debug_selector(|| "command-tabs".into())
+                        .child(self.session_tab(window, cx)),
+                )
+            }
+            View::Plugin(id) => self.plugin_main_header(&id.clone(), &mut tools, window, cx),
             _ => None,
         };
         let header_inset = overlay_panel && header.is_some();
-        let header =
-            header.map(|header| header.when(header_inset, |header| header.mr(panel_width)));
+        let header = header.map(|h| h.when(header_inset, |el| el.pr(panel_width + px(2. * GAP))));
         let popover_margin_top = px(if header.is_some() {
-            6.
+            GAP
         } else {
-            CHROME_TOP + 6.
+            CHROME_TOP + GAP
         });
         let (docked_popover, overlay_popover) = match popover {
             Some((true, card)) => (
-                Some(card.mt(popover_margin_top).mr(px(12.)).mb(px(12.))),
+                Some(card.mt(popover_margin_top).mx(px(GAP)).mb(px(GAP))),
                 None,
             ),
             Some((false, card)) => (None, Some(deferred(card).with_priority(2))),
             None => (None, None),
         };
-        let palette = Palette::current(cx);
         let (docked_panel, overlay_panel) = match panel {
             Some(panel) if overlay_panel => {
                 let viewport = Bounds::new(Point::default(), window.viewport_size());
                 let dismiss =
                     move |view: &mut Self, position: Point<Pixels>, cx: &mut Context<Self>| {
                         if viewport.contains(&position)
+                            && position.x < viewport.right() - panel_width - px(2. * GAP)
+                            && view.shell_drag.is_none()
                             && !view.open_overlays.contains("plugin-modal")
                             && !view.open_overlays.contains("plugin-popover")
+                            && !view.open_overlays.contains("plugin-system-popover")
                             && !view.right_panel_menu_open()
                             && !view
                                 .plugins
@@ -1834,15 +2206,16 @@ impl Render for TetherWindow {
                         panel
                             .absolute()
                             .top_0()
-                            .bottom_0()
-                            .right(-panel_width * (1. - panel_sample.progress))
+                            .bottom(px(GAP + lift))
+                            .right(px(GAP) - panel_width * (1. - panel_sample.progress))
                             .occlude()
                             .on_mouse_down_out(cx.listener(
                                 move |view, event: &MouseDownEvent, _, cx| {
                                     // 顶栏控件在点击完成前保持原位。
                                     if !header_inset
                                         || event.button != MouseButton::Left
-                                        || event.position.y >= px(CHROME_TOP)
+                                        || (view.view != View::Command
+                                            && event.position.y >= px(MAIN_HEADER_BOTTOM))
                                     {
                                         dismiss(view, event.position, cx);
                                     }
@@ -1852,7 +2225,9 @@ impl Render for TetherWindow {
                                 panel.on_mouse_up_out(
                                     MouseButton::Left,
                                     cx.listener(move |view, event: &MouseUpEvent, _, cx| {
-                                        if event.position.y < px(CHROME_TOP) {
+                                        if view.view == View::Command
+                                            || event.position.y < px(MAIN_HEADER_BOTTOM)
+                                        {
                                             dismiss(view, event.position, cx);
                                         }
                                     }),
@@ -1869,19 +2244,51 @@ impl Render for TetherWindow {
                 panel.map(|panel| {
                     div()
                         .flex_shrink_0()
-                        .w(docked_width)
-                        .overflow_hidden()
+                        .w(docked_width
+                            + px(GAP) * (f32::from(docked_width) / f32::from(panel_width)))
+                        .mb(px(lift))
+                        .when(docked_width < panel_width, |el| el.overflow_hidden())
                         .child(panel.h_full())
                 }),
                 None,
             ),
         };
         let rail = self.rail(window, cx);
+        let sidebar_target = self.sidebar_extent();
+        let sidebar_extent = gpui_kit::base::motion::spring(
+            SharedString::from(format!("sidebar-width:{:?}", self.view)),
+            px(sidebar_target),
+            if showing_web || self.shell_drag.is_some() || cx.reduce_motion() {
+                gpui_kit::base::motion::Spring::new(Duration::ZERO)
+            } else {
+                cx.theme().motion_tokens().spring_move
+            },
+            window,
+            cx,
+        )
+        .max(px(0.));
         let sessions = match &self.view {
-            view if self.collapsed_sidebars.contains(view) => None,
+            _ if sidebar_extent <= px(0.1) => None,
             _ if self.show_sessions_in_sidebar => {
                 Some(self.session_list(window, cx).into_any_element())
             }
+            View::BotWeb
+                if self.state.active().is_some() && self.bridge.web_bots().next().is_none() =>
+            {
+                Some(self.session_list(window, cx).into_any_element())
+            }
+            View::BotWeb => Some(
+                v_flex()
+                    .size_full()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .debug_selector(|| "bot-sidebar-placeholder".into())
+                    .text_color(palette.text_secondary)
+                    .child(Icon::new(AppIcon::Blocks).size(px(20.)))
+                    .child(Label::new("预留扩展区（待规划）").text_xs().truncate())
+                    .into_any_element(),
+            ),
             View::Settings => Some(self.settings_sidebar(window, cx).into_any_element()),
             View::Plugin(id) => match self.plugins.sidebar_mode(id) {
                 tether_plugins::SidebarMode::None => None,
@@ -1898,10 +2305,33 @@ impl Render for TetherWindow {
                     Some(self.session_list(window, cx).into_any_element())
                 }
             },
-            _ => self
-                .session_list_visible()
-                .then(|| self.session_list(window, cx).into_any_element()),
+            View::Command => Some(self.session_list(window, cx).into_any_element()),
+            _ => None,
         };
+        let sessions = sessions.map(|body| {
+            let width = (sidebar_extent - px(GAP)).max(px(0.));
+            let shrink = (f32::from(width) / 200.).min(1.);
+            let card = raised(
+                v_flex()
+                    .debug_selector(|| "sidebar-island".into())
+                    .min_h_0()
+                    .w(width)
+                    .my(px((1. - shrink) * 14.))
+                    .opacity(shrink)
+                    .overflow_hidden()
+                    .bg(palette.sidebar_bg)
+                    .child(body),
+                palette,
+                17.,
+                palette::Elevation::Card,
+            );
+            h_flex()
+                .items_stretch()
+                .flex_shrink_0()
+                .w(sidebar_extent)
+                .child(card)
+                .child(self.edge_handle(Edge::Sidebar, window, cx))
+        });
         let has_composer = self.composer_id().is_some() && self.runtime.is_some();
         let modal = self.plugin_modal(window, cx);
         let (toast, overlay_toast) = if modal.is_some() || (!showing_web && overlay_panel.is_some())
@@ -1937,7 +2367,11 @@ impl Render for TetherWindow {
                 .unwrap_or_else(|| self.conversation(window, cx))
                 .into_any_element(),
             #[cfg(target_os = "macos")]
-            View::BotWeb => self.bot_web_view(window, cx).into_any_element(),
+            View::BotWeb => {
+                let (bar, body) = self.bot_web_view(window, cx);
+                tools = Some(bar);
+                body.into_any_element()
+            }
             #[cfg(not(target_os = "macos"))]
             View::BotWeb => Label::new("Bot 网页仅在 macOS 上可用")
                 .px_6()
@@ -1992,7 +2426,7 @@ impl Render for TetherWindow {
         {
             self.close_model_picker(window, cx, true);
         }
-        let root = h_flex();
+        let root = v_flex();
         #[cfg(target_os = "macos")]
         let root = root.capture_any_mouse_down(|event, window, _| {
             if let Some(view) = crate::webview::gpui_native_view(window) {
@@ -2000,6 +2434,34 @@ impl Render for TetherWindow {
             }
         });
         let root = root
+            .child({
+                let moved = cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                    if let Some(drag) = view.shell_drag.as_mut() {
+                        drag.delta = drag.raw(event.position);
+                        cx.notify();
+                    }
+                });
+                let released = cx.listener(|view, event: &MouseUpEvent, window, cx| {
+                    view.finish_shell_drag(event, window, cx)
+                });
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                moved(event, window, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                released(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+            })
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && (view.finish_plugin_dialog(false, window, cx)
@@ -2022,7 +2484,8 @@ impl Render for TetherWindow {
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();
-            let overlay_open = (self.view == View::Command && self.slash_composer.is_open())
+            let overlay_open = self.shell_drag.is_some()
+                || (self.view == View::Command && self.slash_composer.is_open())
                 || !self.open_overlays.is_empty()
                 || self.open_session_menu.is_some()
                 || self.open_workspace_menu.is_some()
@@ -2033,33 +2496,90 @@ impl Render for TetherWindow {
             )
             .absolute()
         });
+        let main = raised(
+            v_flex()
+                .debug_selector(|| "main-island".into())
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(palette.island_bg)
+                .children(header)
+                .child(
+                    h_flex()
+                        .items_start()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(body)
+                        .children(docked_popover),
+                )
+                .children(
+                    toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
+                ),
+            palette,
+            19.,
+            palette::Elevation::Card,
+        );
+        let hint = self
+            .shell_drag
+            .as_ref()
+            .filter(|drag| drag.armed())
+            .map(|drag| {
+                let label = match drag.edge {
+                    Edge::Sidebar => "松手收起侧栏",
+                    Edge::Panel { .. } => "松手移至标签栏",
+                    Edge::Morph {
+                        from: tether_plugins::SurfaceMode::Card,
+                        ..
+                    } => "松手展开为右侧区块",
+                    Edge::Morph { .. } => "松手收折为小卡片",
+                };
+                deferred(
+                    h_flex()
+                        .absolute()
+                        .top(px(ISLAND_TOP + 6.))
+                        .left_0()
+                        .right_0()
+                        .justify_center()
+                        .child(
+                            div()
+                                .debug_selector(|| "edge-hint".into())
+                                .rounded_full()
+                                .px_3()
+                                .py_1()
+                                .bg(palette.accent)
+                                .text_color(palette.accent_foreground)
+                                .text_sm()
+                                .child(label),
+                        ),
+                )
+                .with_priority(4)
+            });
         let root = root
             .relative()
-            .child(rail)
-            .children(sessions)
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .relative()
-                    .children(header)
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .flex_1()
-                            .min_h_0()
-                            .child(body)
-                            .children(docked_popover),
-                    )
-                    .children(
-                        toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
-                    ),
+                self.chrome(tools, cx)
+                    .when(overlay_mode && show_panel, |bar| {
+                        bar.mr(panel_width + px(GAP * 2.))
+                    }),
             )
-            .children(docked_panel)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .m(px(GAP))
+                    .child(rail.mr(px(GAP)))
+                    .children(sessions)
+                    .child(main)
+                    .children(docked_panel),
+            )
+            .children(hint)
             .children(overlay_panel)
             .children(overlay_toast)
             .children(overlay_popover)
+            .children(system_popover)
             .children(modal)
             .children(dialog);
         #[cfg(target_os = "macos")]
@@ -2093,7 +2613,9 @@ impl Render for TetherWindow {
             canvas(
                 |_, _, _| (),
                 move |_, (), window, cx| {
-                    loop_clock.finish_frame(window, cx);
+                    if let Some(clock) = loop_clock {
+                        clock.finish_frame(window, cx);
+                    }
                 },
             )
             .absolute(),
@@ -2131,14 +2653,12 @@ fn details() -> Stateful<Div> {
 }
 
 fn settings_card(palette: Palette) -> Div {
-    v_flex()
-        .min_w_0()
-        .gap_4()
-        .p_5()
-        .rounded(RADIUS_CARD)
-        .border_1()
-        .border_color(palette.hairline)
-        .bg(palette.surface_bg)
+    raised(
+        v_flex().min_w_0().gap_4().p_5().bg(palette.surface_bg),
+        palette,
+        RADIUS_CARD.into(),
+        palette::Elevation::Card,
+    )
 }
 
 fn icon_button(id: impl Into<ElementId>, icon: AppIcon, label: &'static str) -> Button {

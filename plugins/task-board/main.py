@@ -52,6 +52,78 @@ SESSION_STATUS_META = {
     "idle": ("空闲", "muted"),
 }
 
+TRANSITION_FAST = {"duration": "fast", "easing": "ease"}
+
+
+def _surface_island_style(*, padding: int | list[int] | None = None, radius: int = 14) -> dict[str, Any]:
+    style: dict[str, Any] = {
+        "bg": "$surface.island",
+        "border_color": "$border.highlight",
+        "border_width": 1,
+        "radius": radius,
+        "elevation": "card",
+        "inner_highlight": True,
+    }
+    if padding is not None:
+        style["padding"] = padding
+    return style
+
+
+def _task_card_node_style() -> dict[str, Any]:
+    return {
+        "bg": "$surface.elevated",
+        "border_color": "$border.highlight",
+        "border_width": 1,
+        "radius": 12,
+        "elevation": "card",
+        "inner_highlight": True,
+        "hover": {
+            "elevation": "raised",
+            "translate_y": -1,
+            "bg": "$tint.soft",
+            "border_color": "$border.highlight",
+        },
+        "active": {
+            "elevation": "none",
+            "translate_y": 0,
+            "bg": "$tint.selected",
+        },
+        "transition": dict(TRANSITION_FAST),
+    }
+
+
+def _sidebar_section_style() -> dict[str, Any]:
+    return {
+        "bg": "$surface.island",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 12,
+        "padding": 10,
+        "elevation": "card",
+        "inner_highlight": True,
+        "hover": {"border_color": "$border.highlight"},
+        "transition": dict(TRANSITION_FAST),
+    }
+
+
+def _sidebar_action_button_style() -> dict[str, Any]:
+    return {
+        "bg": "$surface.elevated",
+        "border_color": "$border.hairline",
+        "border_width": 1,
+        "radius": 10,
+        "hover": {
+            "bg": "$tint.soft",
+            "border_color": "$border.highlight",
+            "translate_y": -1,
+        },
+        "active": {
+            "bg": "$tint.selected",
+            "translate_y": 0,
+        },
+        "transition": dict(TRANSITION_FAST),
+    }
+
 
 def now_ms() -> int:
     return int(time.time() * 1000)
@@ -1184,13 +1256,32 @@ class TaskBoardPlugin:
             return None
         session = self.sessions.get(sid)
         if not session:
-            return {"kind": "text", "value": "会话已删除", "style": "caption", "tone": "muted"}
+            return {
+                "kind": "text",
+                "value": "会话已删除",
+                "style": "caption",
+                "tone": "muted",
+                "node_style": {"text_color": "$text.secondary"},
+            }
         s_label, s_tone = SESSION_STATUS_META.get(session.get("status", ""), ("会话", "muted"))
         title = session.get("title") or sid[:8]
+        is_info = s_tone == "info"
         return {
             "kind": "box", "direction": "row", "gap": "none", "align": "center",
-            "fit_content": True, "surface": "accent" if s_tone == "info" else "inset",
+            "fit_content": True, "surface": "accent" if is_info else "inset",
             "radius": "sm", "padding_x": "xs",
+            "node_style": {
+                "bg": "$tint.selected" if is_info else "$surface.inset",
+                "border_color": "$border.highlight" if is_info else "$border.hairline",
+                "border_width": 1,
+                "radius": 999,
+                "hover": {
+                    "bg": "$tint.selected",
+                    "border_color": "$border.highlight",
+                    "translate_y": -1,
+                },
+                "transition": dict(TRANSITION_FAST),
+            },
             "children": [
                 {"kind": "dot", "tone": s_tone, "size": 5.0, "pulse": session.get("status") == "running"},
                 {
@@ -1234,6 +1325,9 @@ class TaskBoardPlugin:
                 "style": "label" if status != "done" else "body",
                 "tone": "muted" if status == "done" else None,
                 "max_lines": 2,
+                "node_style": {
+                    "text_color": "$text.secondary" if status == "done" else "$text.primary",
+                },
             }
         ]
 
@@ -1272,6 +1366,7 @@ class TaskBoardPlugin:
             "radius": "md",
             "padding": "sm",
             "gap": "xs",
+            "node_style": _task_card_node_style(),
             "tooltip": truncate(task["content"], 200),
             "drag_type": "task_card",
             "drag_payload": {"task_id": tid},
@@ -1317,7 +1412,20 @@ class TaskBoardPlugin:
                     "children": [
                         {"kind": "dot", "tone": tone, "size": 7.0, "pulse": code == "in_progress" and bool(lane_tasks)},
                         {"kind": "text", "value": label, "style": "label"},
-                        {"kind": "text", "value": str(len(lane_tasks)), "style": "caption", "tone": "muted"},
+                        {
+                            "kind": "text",
+                            "value": str(len(lane_tasks)),
+                            "style": "caption",
+                            "tone": "muted",
+                            "node_style": {
+                                "bg": "$surface.inset",
+                                "border_color": "$border.hairline",
+                                "border_width": 1,
+                                "radius": 999,
+                                "padding": [1, 7],
+                                "text_color": "$text.secondary",
+                            },
+                        },
                     ],
                 }
             ]
@@ -1336,6 +1444,13 @@ class TaskBoardPlugin:
                 "children": [{"kind": "column", "gap": "sm", "children": cards}],
             })
 
+            lane_style = _surface_island_style(padding=10, radius=14)
+            if code == "in_progress" and lane_tasks:
+                lane_style["gradient"] = {
+                    "from": "$surface.island",
+                    "to": "$tint.soft",
+                    "angle_deg": 180,
+                }
             columns.append({
                 "kind": "box",
                 "key": f"kanban-col-{code}",
@@ -1346,6 +1461,7 @@ class TaskBoardPlugin:
                 "radius": "lg",
                 "padding": "sm",
                 "gap": "sm",
+                "node_style": lane_style,
                 "drop_accept": "task_card",
                 "drop_action_id": "move_task_drop",
                 "drop_payload": {"status": code, "before_task_id": None},
@@ -1376,6 +1492,19 @@ class TaskBoardPlugin:
                 "radius": "md",
                 "align": "center",
                 "gap": "sm",
+                "node_style": {
+                    "bg": "$surface.elevated",
+                    "border_color": "$border.highlight",
+                    "border_width": 1,
+                    "radius": 12,
+                    "elevation": "card",
+                    "inner_highlight": True,
+                    "hover": {
+                        "elevation": "raised",
+                        "border_color": "$accent",
+                    },
+                    "transition": dict(TRANSITION_FAST),
+                },
                 "children": [
                     {"kind": "icon", "name": "plus", "tone": "muted", "size": 14},
                     self._quick_add_input("输入新待办，按回车添加到「待办」…", grow=True),
@@ -1441,11 +1570,35 @@ class TaskBoardPlugin:
                             "children": [{"kind": "text", "value": value, "style": "caption",
                                           "tone": "muted", "align": "right", "truncate": True}],
                         })
+                row_style: dict[str, Any] = (
+                    {
+                        "bg": "$tint.selected",
+                        "border_color": "$border.highlight",
+                        "border_width": 1,
+                        "radius": 10,
+                        "elevation": "card",
+                        "inner_highlight": True,
+                        "transition": dict(TRANSITION_FAST),
+                    }
+                    if selected
+                    else {
+                        "bg": "$surface.elevated",
+                        "border_color": "$border.hairline",
+                        "border_width": 1,
+                        "radius": 10,
+                        "hover": {
+                            "bg": "$tint.soft",
+                            "border_color": "$border.highlight",
+                            "translate_y": -1,
+                        },
+                        "transition": dict(TRANSITION_FAST),
+                    }
+                )
                 list_items.append({
                     "kind": "box", "key": f"task-row-{tid}", "direction": "row",
                     "surface": "accent" if selected else "surface", "radius": "md",
                     "align": "center", "gap": "sm", "padding_x": "sm", "padding_y": "xs",
-                    "min_height": 48, "children": row,
+                    "min_height": 48, "node_style": row_style, "children": row,
                 })
             groups.append(
                 {
@@ -1456,6 +1609,7 @@ class TaskBoardPlugin:
                     "border": True,
                     "padding": "sm",
                     "radius": "lg",
+                    "node_style": _surface_island_style(padding=10, radius=14),
                     "children": [
                         {
                             "kind": "collapsible",
@@ -1464,7 +1618,7 @@ class TaskBoardPlugin:
                             "icon": "dot",
                             "tone": meta["tone"],
                             "default_open": True,
-                            "children": [{"kind": "column", "gap": "none", "children": list_items}],
+                            "children": [{"kind": "column", "gap": "xs", "children": list_items}],
                         }
                     ],
                 }
@@ -1556,12 +1710,14 @@ class TaskBoardPlugin:
             {
                 "kind": "section",
                 "title": "状态",
+                "node_style": _sidebar_section_style(),
                 "children": [{"kind": "list", "key": "status-nav", "items": nav_items}],
             },
             {"kind": "divider"},
             {
                 "kind": "section",
                 "title": "工作区",
+                "node_style": _sidebar_section_style(),
                 "children": [{"kind": "list", "key": "workspace-nav", "items": ws_items}],
             },
         ]
@@ -1580,6 +1736,7 @@ class TaskBoardPlugin:
                     "action_id": "reset_filters",
                     "tone": "ghost",
                     "full_width": True,
+                    "node_style": _sidebar_action_button_style(),
                 }
             )
         if counts["done"] > 0:
@@ -1590,6 +1747,7 @@ class TaskBoardPlugin:
                     "action_id": "clear_done", "icon": "trash-2",
                     "tone": "ghost",
                     "full_width": True,
+                    "node_style": _sidebar_action_button_style(),
                 }
             )
         if actions:
@@ -1606,6 +1764,55 @@ class TaskBoardPlugin:
             query=self.search_query,
         )
 
+        summary_pills: list[dict[str, Any]] = [
+            {
+                "kind": "text",
+                "value": f"{len(filtered)} 项"
+                if len(filtered) == all_counts["total"]
+                else f"{len(filtered)} / {all_counts['total']} 项",
+                "style": "caption",
+                "tone": "muted",
+                "node_style": {
+                    "bg": "$surface.inset",
+                    "border_color": "$border.hairline",
+                    "border_width": 1,
+                    "radius": 999,
+                    "padding": [3, 9],
+                    "text_color": "$text.secondary",
+                },
+            }
+        ]
+        if all_counts["in_progress"] > 0:
+            summary_pills.append(
+                {
+                    "kind": "badge",
+                    "label": f"进行中 {all_counts['in_progress']}",
+                    "tone": "info",
+                    "node_style": {
+                        "bg": "$tint.selected",
+                        "border_color": "$border.highlight",
+                        "border_width": 1,
+                        "radius": 999,
+                        "text_color": "$accent.text",
+                    },
+                }
+            )
+        if all_counts["needs_input"] > 0:
+            summary_pills.append(
+                {
+                    "kind": "badge",
+                    "label": f"待确认 {all_counts['needs_input']}",
+                    "tone": "warning",
+                    "node_style": {
+                        "bg": "$tint.soft",
+                        "border_color": "$border.highlight",
+                        "border_width": 1,
+                        "radius": 999,
+                        "text_color": "$status.warning",
+                    },
+                }
+            )
+
         toolbar = {
             "kind": "row",
             "key": "main-toolbar",
@@ -1613,6 +1820,7 @@ class TaskBoardPlugin:
             "justify": "between",
             "gap": "md",
             "wrap": False,
+            "node_style": _surface_island_style(padding=[8, 12], radius=14),
             "children": [
                 {
                     "kind": "row",
@@ -1630,14 +1838,7 @@ class TaskBoardPlugin:
                                 {"value": "list", "label": "列表"},
                             ],
                         },
-                        {
-                            "kind": "text",
-                            "value": f"{len(filtered)} 项"
-                            if len(filtered) == all_counts["total"]
-                            else f"{len(filtered)} / {all_counts['total']} 项",
-                            "style": "caption",
-                            "tone": "muted",
-                        },
+                        *summary_pills,
                     ],
                 },
                 {

@@ -16,6 +16,8 @@ settings_section_position = "top"
 [[entries.header_actions]]
 id = "mobile_status"
 placement = "system"
+scope = "global"
+surfaces = ["card"]
 icon = "smartphone"
 label = "手机远控"
 mode = "popover"

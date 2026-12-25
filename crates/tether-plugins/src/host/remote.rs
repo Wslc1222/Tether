@@ -84,6 +84,7 @@ impl WebViewEvents {
         if change == "removed" || (change == "enabled" && !s.enabled) {
             for state in self.remote.lock().unwrap().states.values_mut() {
                 for slot in [
+                    PluginSlot::MainView,
                     PluginSlot::RightPanel,
                     PluginSlot::CommandTab,
                     PluginSlot::Popover,

@@ -608,7 +608,7 @@ fn composer_choice<T: Clone + PartialEq + 'static>(
         .w_full()
         .min_w_0()
         .px_2()
-        .rounded(RADIUS_CONTROL)
+        .rounded(px(9.))
         .bg(palette.soft_bg)
         .accessibility_label(title_with_label.clone())
         .tooltip(title_with_label)

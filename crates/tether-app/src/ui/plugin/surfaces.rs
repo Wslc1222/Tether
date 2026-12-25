@@ -12,17 +12,18 @@ use gpui_kit::{
 use serde_json::Value;
 use tether_plugins::{
     ActivationMode, ContextRequirement, HeaderActionMode, HeaderActionPlacement, HeaderActionSpec,
-    ModalSize, PluginSlot, PopoverSize,
+    ModalSize, PluginSlot, PopoverSize, SurfaceMode,
 };
 
-use super::{icon_button, tone_color, PluginCard, PluginPopoverState, Surface, TetherWindow};
+use super::{
+    icon_button, tone_color, InspectorState, PluginCard, PluginPopoverState, Surface,
+    SurfaceSelection, TetherWindow,
+};
 use crate::{
     icons::AppIcon,
     ui::{
-        palette::{
-            tabular_numbers, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO,
-        },
-        View, CHROME_TOP, RAIL_WIDTH, SIDEBAR_WIDTH,
+        palette::{tabular_numbers, Palette, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO},
+        Edge, View, CHROME_TOP, GAP, MAIN_HEADER_BOTTOM, MIN_MAIN_WIDTH, RAIL_WIDTH, SIDEBAR_WIDTH,
     },
 };
 #[cfg(target_os = "macos")]
@@ -64,43 +65,42 @@ impl PluginCard {
 
 impl TetherWindow {
     // 同一个入口的可见性、RPC 打开和自动停靠必须基于同一份业务焦点。
-    fn context_action_allowed(&self, card: &PluginCard, action: &HeaderActionSpec) -> bool {
-        let manifest = &card.snapshot.manifest;
-        if manifest.slots.contains(&PluginSlot::MainView) && action.requires.is_empty() {
-            return matches!(&self.view, View::Plugin(id) if id == &manifest.id);
+    pub(super) fn context_action_allowed(
+        &self,
+        card: &PluginCard,
+        action: &HeaderActionSpec,
+    ) -> bool {
+        self.action_allowed_in(card, action, &self.view)
+    }
+
+    pub(super) fn action_allowed_in(
+        &self,
+        card: &PluginCard,
+        action: &HeaderActionSpec,
+        view: &View,
+    ) -> bool {
+        if !card.popover_available() {
+            return false;
         }
-        let runners = match &self.view {
-            View::Command => self.state.runners.iter().any(|runner| runner.available),
-            View::Plugin(id) => {
-                let Some(owner) = self.plugins.cards.get(id).filter(|owner| {
-                    owner.snapshot.enabled
-                        && owner
-                            .snapshot
-                            .manifest
-                            .entries
-                            .rail
-                            .as_ref()
-                            .is_some_and(|rail| rail.context_actions)
-                }) else {
-                    return false;
-                };
-                owner
-                    .snapshot
-                    .view_context
-                    .as_ref()
-                    .is_some_and(|focus| !focus.runner_ids.is_empty())
-            }
-            _ => return false,
+        let focus = self.file_context_in(&super::FileSource::Focus, view);
+        let owner = match view {
+            View::Plugin(id) => self.plugins.cards.get(id).filter(|c| c.snapshot.enabled),
+            _ => None,
         };
-        if action.requires.is_empty() {
-            return true;
-        }
-        let focus = self.file_context(&super::FileSource::Focus);
-        action.requires.iter().all(|requirement| match requirement {
-            ContextRequirement::Workspace => focus.workspace_id.is_some(),
-            ContextRequirement::Session => focus.session_id.is_some(),
-            ContextRequirement::Runners => runners,
-        })
+        let accepts = owner
+            .and_then(|c| c.snapshot.manifest.entries.rail.as_ref())
+            .is_some_and(|rail| rail.context_actions);
+        action.accepts_view(&card.snapshot.manifest, &focus.view, accepts)
+            && action.requires.iter().all(|requirement| match requirement {
+                ContextRequirement::Workspace => focus.workspace_id.is_some(),
+                ContextRequirement::Session => focus.session_id.is_some(),
+                ContextRequirement::Runners if *view == View::Command => {
+                    self.state.runners.iter().any(|runner| runner.available)
+                }
+                ContextRequirement::Runners => owner
+                    .and_then(|c| c.snapshot.view_context.as_ref())
+                    .is_some_and(|focus| !focus.runner_ids.is_empty()),
+            })
     }
 
     fn overlay_only(action: &HeaderActionSpec) -> bool {
@@ -150,21 +150,32 @@ impl TetherWindow {
         if slot != PluginSlot::RightPanel && manifest.webview_owns(PluginSlot::RightPanel) {
             if self.persistent_panel_owner() == Some(id) {
                 self.set_plugin_panel_open(false, cx);
-                self.plugins.panel_plugin = None;
+                self.plugins.right.panel_plugin = None;
             }
-            if self.plugins.inspector.as_deref() == Some(id) {
+            if self
+                .plugins
+                .right
+                .inspector
+                .as_ref()
+                .map(|s| s.plugin_id.as_str())
+                == Some(id)
+            {
                 self.dismiss_visible_panel(cx);
             }
         }
     }
 
     fn declarative_inspector(&self) -> bool {
-        self.plugins.inspector.as_ref().is_some_and(|id| {
-            self.plugins
-                .cards
-                .get(id)
-                .is_some_and(|card| !card.snapshot.manifest.webview_owns(PluginSlot::RightPanel))
-        })
+        self.plugins
+            .right
+            .inspector
+            .as_ref()
+            .is_some_and(|inspector| {
+                let id = &inspector.plugin_id;
+                self.plugins.cards.get(id).is_some_and(|card| {
+                    !card.snapshot.manifest.webview_owns(PluginSlot::RightPanel)
+                })
+            })
     }
 
     pub(in crate::ui) fn plugin_webview_target(&self) -> Option<(&str, PluginSlot)> {
@@ -175,8 +186,10 @@ impl TetherWindow {
         };
         if let Some(id) = self
             .plugins
+            .right
             .inspector
-            .as_deref()
+            .as_ref()
+            .map(|s| s.plugin_id.as_str())
             .filter(|id| owns(id, PluginSlot::RightPanel))
         {
             return Some((id, PluginSlot::RightPanel));
@@ -199,7 +212,70 @@ impl TetherWindow {
     }
 
     #[cfg(target_os = "macos")]
-    pub(in crate::ui) fn sync_plugin_webview(&self, window: &Window) {
+    pub(crate) fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.plugins.flushing {
+            return false;
+        }
+        if !self.plugin_webview.borrow().needs_flush(None) {
+            return true;
+        }
+        self.flush_before_leaving(None, window, cx);
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_before_leaving(
+        &mut self,
+        next: Option<super::WebNavigation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((token, ack)) = self.plugin_webview.borrow_mut().begin_flush() else {
+            return;
+        };
+        self.plugins.flushing = true;
+        let timeout = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(3));
+        cx.spawn_in(window, async move |view, cx| {
+            let confirmed = tokio::select! {
+                result = ack => result.unwrap_or(false),
+                _ = timeout => false,
+            };
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.plugins.flushing = false;
+                let ok = view
+                    .plugin_webview
+                    .borrow_mut()
+                    .finish_flush(token, confirmed);
+                let result = if ok {
+                    if let Some(next) = next {
+                        next.restore(view, cx);
+                        view.sync_plugin_webview(window, cx);
+                    } else {
+                        window.remove_window();
+                    }
+                    Ok(serde_json::json!({}))
+                } else {
+                    let message = "草稿同步未确认，已保留编辑页面，请重试";
+                    view.toast(super::ToastKind::Warning, message, cx);
+                    Err(tether_plugins::RpcError::unavailable(message))
+                };
+                if let Some(reply) = view.plugins.flush_reply.take() {
+                    let _ = reply.send(result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn sync_plugin_webview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let page = (|| {
             let (id, _) = self.plugin_webview_target()?;
             let snapshot = &self.plugins.cards.get(id)?.snapshot;
@@ -215,6 +291,22 @@ impl TetherWindow {
                 entry: spec.entry.clone(),
             })
         })();
+        // 同一页面跨槽位只变布局，不撤销文件授权。待确认时始终呈现原挂载。
+        if self.plugins.flushing {
+            if let Some(mounted) = self.plugins.mounted_web.clone() {
+                mounted.restore(self, cx);
+            }
+            return;
+        }
+        if self.plugin_webview.borrow().needs_flush(page.as_ref()) {
+            let next = super::WebNavigation::capture(self);
+            if let Some(mounted) = self.plugins.mounted_web.clone() {
+                mounted.restore(self, cx);
+            }
+            self.flush_before_leaving(Some(next), window, cx);
+            return;
+        }
+        self.plugins.mounted_web = page.as_ref().map(|_| super::WebNavigation::capture(self));
         let id = page.as_ref().map(|page| page.id.clone());
         if let Some(generation) = PluginWebViewHost::activate(&self.plugin_webview, page) {
             ensure_gpui_first_responder(window);
@@ -234,10 +326,10 @@ impl TetherWindow {
             .plugin_webview_target()
             .is_some_and(|(_, slot)| slot == PluginSlot::RightPanel);
         self.declarative_inspector()
-            || self
-                .open_overlays
-                .iter()
-                .any(|key| !panel || key.as_str() != "plugin-right-panel")
+            || self.open_overlays.iter().any(|key| {
+                !panel || !matches!(key.as_str(), "plugin-right-panel" | "plugin-system-popover")
+            })
+            || self.shell_drag.is_some()
             || self.model_picker.is_some()
             || (self.view == View::Command && self.slash_composer.is_open())
             || self.open_session_menu.is_some()
@@ -259,19 +351,42 @@ impl TetherWindow {
             .flat_map(|card| {
                 let manifest = &card.snapshot.manifest;
                 let plugin = &manifest.id;
-                let hidden = matches!(&self.view, View::Plugin(owner) if owner == plugin)
-                    && manifest
-                        .entries
-                        .rail
-                        .as_ref()
-                        .is_some_and(|rail| rail.hides_host_header());
+                let own_view = matches!(&self.view, View::Plugin(owner) if owner == plugin);
+                let hidden = manifest
+                    .entries
+                    .rail
+                    .as_ref()
+                    .is_some_and(|rail| rail.hides_host_header());
                 manifest
                     .entries
                     .header_actions
                     .iter()
                     .filter(move |action| {
-                        action.placement == placement
-                            && (system || !hidden && self.context_action_allowed(card, action))
+                        if action.placement != placement
+                            || !self.context_action_allowed(card, action)
+                        {
+                            return false;
+                        }
+                        if system || !own_view {
+                            return true;
+                        }
+                        if hidden && !manifest.slots.contains(&PluginSlot::HeaderTools) {
+                            return false;
+                        }
+                        // 自绘入口与清单共用动作 ID。其他插件的同名工具仍独立展示。
+                        let mut custom = false;
+                        if let Some(tools) = card.snapshot.views.get(&PluginSlot::HeaderTools) {
+                            use tether_plugins::UiNode;
+                            tools.visit(&mut |node| {
+                                custom |= matches!(
+                                    node,
+                                    UiNode::Button { action_id: Some(id), .. }
+                                        | UiNode::Box { action_id: Some(id), .. }
+                                        if *id == action.id
+                                );
+                            });
+                        }
+                        !custom
                     })
                     .map(move |action| {
                         let plugin = plugin.clone();
@@ -282,8 +397,30 @@ impl TetherWindow {
                             format!("plugin-header-action:{plugin}:{id}")
                         };
                         let popover = action.mode == HeaderActionMode::Popover;
-                        let selected = self.plugins.popover.as_ref().is_some_and(|popover| {
+                        // action 入口由插件自行决定形态。按下时保留业务浮卡，供点击后的状态查询使用。
+                        let card_trigger = popover
+                            || action
+                                .surfaces
+                                .as_ref()
+                                .is_some_and(|modes| modes.contains(&SurfaceMode::Card));
+                        let selected = self.popover_layer(system).is_some_and(|popover| {
                             popover.plugin_id == plugin && popover.action_id == id
+                        }) || (!system
+                            && self.right_surface().is_some_and(|s| {
+                                s.plugin_id == plugin && s.entry_id.as_ref() == Some(&id)
+                            }));
+                        let sticky = action.surfaces.as_ref().and_then(|modes| {
+                            if system || !popover {
+                                return None;
+                            }
+                            let preferred = self.right_surface().map(|s| s.mode).or_else(|| {
+                                self.plugins
+                                    .right
+                                    .views
+                                    .get(&self.view)
+                                    .map(|s| s.preferred_mode)
+                            })?;
+                            modes.contains(&preferred).then_some(preferred)
                         });
                         let header_badge =
                             badge(card.snapshot.header_badges.get(&id), cx).map(|badge| {
@@ -305,15 +442,39 @@ impl TetherWindow {
                             .tooltip(action.label.clone())
                             .accessibility_label(action.label.clone())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.activate_plugin_header_action(
-                                    &plugin, &id, popover, window, cx,
-                                );
+                                if let Some(mode) = sticky {
+                                    let command = super::rpc::SurfaceCommand::Set(
+                                        tether_plugins::SetSurfaceParams {
+                                            entry_id: Some(id.clone()),
+                                            open: !selected,
+                                            mode: Some(mode),
+                                        },
+                                    );
+                                    match view.apply_surface(&plugin, command, window, cx) {
+                                        Ok(()) if !selected => view.plugin_action(
+                                            &plugin,
+                                            &id,
+                                            Value::Null,
+                                            ("header_action", Some(mode.slot())),
+                                            |_| {},
+                                            cx,
+                                        ),
+                                        Err(e) => {
+                                            view.toast(super::ToastKind::Warning, e.message, cx)
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    view.activate_plugin_header_action(
+                                        &plugin, &id, popover, window, cx,
+                                    );
+                                }
                             }));
                         div()
                             .relative()
                             .child(button)
                             .children(header_badge)
-                            .children(popover.then(|| self.plugin_popover_trigger()))
+                            .children(card_trigger.then(|| self.plugin_popover_trigger(system)))
                             .when(
                                 system
                                     || !popover
@@ -348,14 +509,25 @@ impl TetherWindow {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let palette = Palette::current(cx);
-        let items: Vec<_> =
-            self.plugins
-                .cards
-                .values()
-                .filter(|card| card.running() && card.snapshot.manifest.entries.composer_footer)
-                .flat_map(|card| {
-                    let manifest = &card.snapshot.manifest;
-                    card.snapshot.status_items.iter().map(move |item| {
+        let items: Vec<_> = self
+            .plugins
+            .cards
+            .values()
+            .filter(|card| card.running() && card.snapshot.manifest.entries.composer_footer)
+            .flat_map(|card| {
+                let manifest = &card.snapshot.manifest;
+                card.snapshot
+                    .status_items
+                    .iter()
+                    .filter(move |item| {
+                        manifest
+                            .entries
+                            .header_actions
+                            .iter()
+                            .find(|a| Some(&a.id) == item.action_id.as_ref())
+                            .is_none_or(|action| self.context_action_allowed(card, action))
+                    })
+                    .map(move |item| {
                         let plugin = manifest.id.clone();
                         let selector = format!("plugin-status-item:{plugin}:{}", item.id);
                         let tint = tone_color(item.tone.as_deref(), cx);
@@ -443,23 +615,24 @@ impl TetherWindow {
                             .max_w_full()
                             .flex_shrink_0()
                             .child(element)
-                            .children(trigger.then(|| self.plugin_popover_trigger()))
+                            .children(trigger.then(|| self.plugin_popover_trigger(false)))
                     })
-                })
-                .collect();
+            })
+            .collect();
         let mut available = window.viewport_size().width - self.left_chrome_width();
         if self.plugin_panel_visible(window) {
-            available -= self.right_panel_width(window);
+            available -= self.right_panel_width(window) + px(GAP);
         } else if let Some(card) = self
             .plugins
+            .right
             .popover
             .as_ref()
             .filter(|p| p.docked)
             .and_then(|p| self.plugins.cards.get(&p.plugin_id))
         {
-            available -= card.popover_width() + px(12.);
+            available -= card.popover_width() + px(GAP * 2.);
         }
-        let show_hint = available >= px(640.);
+        let show_hint = available >= px(MIN_MAIN_WIDTH);
         (show_hint || !items.is_empty()).then(|| {
             crate::ui::chat::composer::footer()
                 .id("composer-footer")
@@ -490,8 +663,20 @@ impl TetherWindow {
         })
     }
 
-    fn plugin_popover_trigger(&self) -> impl IntoElement {
-        let triggers = self.plugins.popover_triggers.clone();
+    fn popover_layer(&self, system: bool) -> Option<&PluginPopoverState> {
+        if system {
+            self.plugins.right.system_popover.as_ref()
+        } else {
+            self.plugins.right.popover.as_ref()
+        }
+    }
+
+    fn plugin_popover_trigger(&self, system: bool) -> impl IntoElement {
+        let triggers = if system {
+            self.plugins.system_triggers.clone()
+        } else {
+            self.plugins.popover_triggers.clone()
+        };
         canvas(
             move |bounds, window, _| {
                 let clipped = bounds.intersect(&window.content_mask().bounds);
@@ -530,13 +715,28 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
+        let system = self
             .plugins
-            .popover
-            .as_ref()
-            .is_some_and(|popover| popover.plugin_id == plugin && popover.action_id == action_id)
+            .cards
+            .get(plugin)
+            .and_then(|c| {
+                c.snapshot
+                    .manifest
+                    .entries
+                    .header_actions
+                    .iter()
+                    .find(|a| a.id == action_id)
+            })
+            .is_some_and(Self::overlay_only);
+        if self
+            .popover_layer(system)
+            .is_some_and(|p| p.plugin_id == plugin && p.action_id == action_id)
         {
-            self.dismiss_plugin_popover(cx);
+            if system {
+                self.close_system_popover(cx);
+            } else {
+                self.dismiss_plugin_popover(cx);
+            }
             return false;
         }
         self.open_plugin_popover(plugin, action_id, window, cx)
@@ -563,55 +763,90 @@ impl TetherWindow {
             .entries
             .header_actions
             .iter()
-            .find(|action| action.id == action_id && action.mode == HeaderActionMode::Popover)
+            .find(|action| {
+                action.id == action_id
+                    && action
+                        .surface_modes(&card.snapshot.manifest.slots)
+                        .contains(&SurfaceMode::Card)
+            })
         else {
             return false;
         };
-        let transient = Self::overlay_only(action);
-        if self.view == View::BotWeb
-            || (action.placement == HeaderActionPlacement::Context
-                && !self.context_action_allowed(card, action))
-        {
+        if !self.context_action_allowed(card, action) {
             return false;
         }
-        let docked = !transient && self.popover_can_dock(window, card.popover_width());
-        if !transient {
-            self.plugins.inspector = None;
-            self.set_plugin_panel_open(false, cx);
-            self.plugins.popover_dismissed_views.remove(&self.view);
-            self.plugins
-                .last_popover
-                .insert(self.view.clone(), (plugin.into(), action_id.into()));
+        let system = Self::overlay_only(action);
+        if self
+            .popover_layer(system)
+            .is_some_and(|p| p.plugin_id == plugin && p.action_id == action_id)
+        {
+            return true;
         }
-        self.plugins.popover = Some(PluginPopoverState {
+        let docked = !system && self.popover_can_dock(window, card.popover_width());
+        let popover = PluginPopoverState {
             plugin_id: plugin.into(),
             action_id: action_id.into(),
             docked,
-            transient,
-        });
-        self.set_overlay_open("plugin-popover", !docked, cx);
+        };
+        if system {
+            self.plugins.right.system_popover = Some(popover);
+            self.set_overlay_open("plugin-system-popover", true, cx);
+        } else {
+            self.plugins.right.inspector = None;
+            self.set_plugin_panel_open(false, cx);
+            let state = self
+                .plugins
+                .right
+                .views
+                .entry(self.view.clone())
+                .or_default();
+            state.auto_open_suppressed = false;
+            state.last_entry = Some((plugin.into(), action_id.into()));
+            state.preferred_mode = SurfaceMode::Card;
+            state.active = Some(SurfaceSelection {
+                plugin_id: plugin.into(),
+                entry_id: Some(action_id.into()),
+                mode: SurfaceMode::Card,
+            });
+            self.plugins.right.popover = Some(popover);
+            self.set_overlay_open("plugin-popover", !docked, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(in crate::ui) fn close_system_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.plugins.right.system_popover.take().is_none() {
+            return false;
+        }
+        self.set_overlay_open("plugin-system-popover", false, cx);
         cx.notify();
         true
     }
 
     pub(super) fn dismiss_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        let transient = self.plugins.popover.as_ref().is_some_and(|p| p.transient);
-        if self.close_plugin_popover(cx) {
-            if transient {
-                return true;
-            }
-            self.plugins
-                .popover_dismissed_views
-                .insert(self.view.clone());
-            return true;
+        if !self.close_plugin_popover(cx) {
+            return false;
         }
-        false
+        self.plugins
+            .right
+            .views
+            .entry(self.view.clone())
+            .or_default()
+            .auto_open_suppressed = true;
+        true
     }
 
     pub(in crate::ui) fn close_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.plugins.popover.take().is_none() {
+        if self.plugins.right.popover.take().is_none() {
             return false;
         }
+        self.plugins
+            .right
+            .views
+            .entry(self.view.clone())
+            .or_default()
+            .active = None;
         self.set_overlay_open("plugin-popover", false, cx);
         cx.notify();
         true
@@ -794,32 +1029,157 @@ impl TetherWindow {
         )
     }
 
+    pub(super) fn right_surface(&self) -> Option<SurfaceSelection> {
+        let right = &self.plugins.right;
+        if let Some(inspector) = &right.inspector {
+            return Some(SurfaceSelection {
+                plugin_id: inspector.plugin_id.clone(),
+                entry_id: inspector.entry_id.clone(),
+                mode: SurfaceMode::Panel,
+            });
+        }
+        if let Some(owner) = self.persistent_panel_owner() {
+            let active = right.views.get(&self.view).and_then(|s| s.active.as_ref());
+            return Some(SurfaceSelection {
+                plugin_id: owner.into(),
+                entry_id: active
+                    .filter(|s| s.mode == SurfaceMode::Panel && s.plugin_id == owner)
+                    .and_then(|s| s.entry_id.clone()),
+                mode: SurfaceMode::Panel,
+            });
+        }
+        if let Some(p) = &right.popover {
+            return Some(SurfaceSelection {
+                plugin_id: p.plugin_id.clone(),
+                entry_id: Some(p.action_id.clone()),
+                mode: SurfaceMode::Card,
+            });
+        }
+        self.plugins
+            .active_command_tab
+            .as_ref()
+            .filter(|_| self.view == View::Command)
+            .map(|id| SurfaceSelection {
+                plugin_id: id.clone(),
+                entry_id: right.tab_entries.get(id).cloned(),
+                mode: SurfaceMode::Tab,
+            })
+    }
+
     pub(in crate::ui) fn switch_view_panel(&mut self, view: &View, cx: &mut Context<Self>) {
         if let Some(owner) = self.persistent_panel_owner().map(str::to_owned) {
-            self.plugins.parked_panels.insert(self.view.clone(), owner);
+            let slot = self
+                .plugins
+                .right
+                .views
+                .entry(self.view.clone())
+                .or_default();
+            slot.active.get_or_insert(SurfaceSelection {
+                plugin_id: owner,
+                entry_id: None,
+                mode: SurfaceMode::Panel,
+            });
         }
-        self.plugins.inspector = None;
-        self.set_plugin_panel_open(false, cx);
-        self.plugins.panel_plugin = None;
-        // 只恢复所属视图的持久辅栏。已激活的网页标签优先占用原生视图。
-        if let Some(id) = self.plugins.parked_panels.remove(view) {
-            if self.plugins.right_panel_allowed(&id, view)
-                && !(*view == View::Command
-                    && self.plugins.active_command_tab.as_ref() == Some(&id)
-                    && self.plugins.cards[&id]
-                        .snapshot
-                        .manifest
-                        .webview_owns(tether_plugins::PluginSlot::CommandTab))
+        self.plugins.right.inspector = None;
+        self.plugins.right.popover = None;
+        self.set_overlay_open("plugin-popover", false, cx);
+        self.close_system_popover(cx);
+        self.plugin_panel_open = false;
+        self.plugins.right.panel_plugin = None;
+        self.plugins.exiting_panel = None;
+        self.set_overlay_open("plugin-right-panel", false, cx);
+        let Some(active) = self
+            .plugins
+            .right
+            .views
+            .get(view)
+            .and_then(|s| s.active.as_ref())
+        else {
+            return;
+        };
+        let id = &active.plugin_id;
+        if let Some(key) = &active.entry_id {
+            let Some(card) = self.plugins.cards.get(id) else {
+                return;
+            };
+            let m = &card.snapshot.manifest;
+            let Some(entry) = m.entries.header_actions.iter().find(|a| &a.id == key) else {
+                return;
+            };
+            if !entry.surface_modes(&m.slots).contains(&active.mode)
+                || !self.action_allowed_in(card, entry, view)
             {
-                self.plugins.panel_plugin = Some(id);
-                self.plugin_panel_open = true;
-                self.plugins.exiting_panel = None;
+                return;
             }
+            if active.mode == SurfaceMode::Card && entry.explicit() {
+                self.plugins.right.popover = Some(PluginPopoverState {
+                    plugin_id: id.clone(),
+                    action_id: key.clone(),
+                    docked: false,
+                });
+            }
+        }
+        if active.mode == SurfaceMode::Panel
+            && self.plugins.right_panel_allowed(id, view)
+            && !(*view == View::Command
+                && self.plugins.active_command_tab.as_ref() == Some(id)
+                && self.plugins.cards[id]
+                    .snapshot
+                    .manifest
+                    .webview_owns(PluginSlot::CommandTab))
+        {
+            self.plugins.right.panel_plugin = Some(id.clone());
+            self.plugin_panel_open = true;
+        }
+    }
+
+    pub(in crate::ui) fn validate_right_surface(&mut self, cx: &mut Context<Self>) {
+        let valid = |plugin: &str, entry: &str, mode| {
+            self.plugins.cards.get(plugin).is_some_and(|c| {
+                let m = &c.snapshot.manifest;
+                m.entries.header_actions.iter().any(|a| {
+                    a.id == entry
+                        && a.surface_modes(&m.slots).contains(&mode)
+                        && self.context_action_allowed(c, a)
+                })
+            })
+        };
+        let invalid_panel = self.plugin_panel_open
+            && self
+                .plugins
+                .right
+                .views
+                .get(&self.view)
+                .and_then(|v| v.active.as_ref())
+                .is_some_and(|s| {
+                    s.entry_id
+                        .as_deref()
+                        .is_some_and(|id| !valid(&s.plugin_id, id, s.mode))
+                });
+        let invalid_inspector = self.plugins.right.inspector.as_ref().is_some_and(|s| {
+            s.entry_id
+                .as_deref()
+                .is_some_and(|id| !valid(&s.plugin_id, id, SurfaceMode::Panel))
+        });
+        let invalid_system = self
+            .plugins
+            .right
+            .system_popover
+            .as_ref()
+            .is_some_and(|p| !valid(&p.plugin_id, &p.action_id, SurfaceMode::Card));
+        if invalid_panel {
+            self.set_plugin_panel_open(false, cx);
+        }
+        if invalid_inspector {
+            self.dismiss_visible_panel(cx);
+        }
+        if invalid_system {
+            self.close_system_popover(cx);
         }
     }
 
     pub(in crate::ui) fn panel_open(&self) -> bool {
-        self.plugins.inspector.is_some() || self.plugin_panel_open
+        self.plugins.right.inspector.is_some() || self.plugin_panel_open
     }
 
     pub(in crate::ui) fn persistent_panel_owner(&self) -> Option<&str> {
@@ -836,12 +1196,15 @@ impl TetherWindow {
         self.select_webview_slot(&plugin, PluginSlot::RightPanel, cx);
         // 同一个右栏槽位不能同时充当底层辅栏和顶层检视器。
         let reuse = self.persistent_panel_owner() == Some(plugin.as_str());
-        self.plugins.inspector = (!reuse).then_some(plugin);
+        self.plugins.right.inspector = (!reuse).then_some(InspectorState {
+            plugin_id: plugin,
+            entry_id: None,
+        });
         cx.notify();
     }
 
     pub(in crate::ui) fn dismiss_visible_panel(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.plugins.inspector.take().is_some() {
+        if self.plugins.right.inspector.take().is_some() {
             if self.plugin_panel_open {
                 let restore = self
                     .plugins
@@ -864,7 +1227,7 @@ impl TetherWindow {
                     });
                 if !restore {
                     self.plugin_panel_open = false;
-                    self.plugins.panel_plugin = None;
+                    self.plugins.right.panel_plugin = None;
                 }
             }
             self.plugins.exiting_panel = None;
@@ -892,15 +1255,36 @@ impl TetherWindow {
             {
                 self.select_webview_slot(&id, PluginSlot::RightPanel, cx);
             }
-        } else if self.plugins.inspector.is_some() {
+        } else if self.plugins.right.inspector.is_some() {
             self.plugins.exiting_panel = None;
         } else if cx.reduce_motion() {
             self.set_overlay_open("plugin-right-panel", false, cx);
             self.plugins.exiting_panel = None;
         } else if self.plugin_panel_open {
-            self.plugins.exiting_panel = self.plugins.panel_plugin.clone();
+            self.plugins.exiting_panel = self.plugins.right.panel_plugin.clone();
         }
         let changed = self.plugin_panel_open != open;
+        let owner = self
+            .plugins
+            .persistent_panel_target(&self.view)
+            .map(str::to_owned);
+        let state = self
+            .plugins
+            .right
+            .views
+            .entry(self.view.clone())
+            .or_default();
+        if open {
+            state.active = owner.map(|plugin_id| SurfaceSelection {
+                plugin_id,
+                entry_id: None,
+                mode: SurfaceMode::Panel,
+            });
+            state.preferred_mode = SurfaceMode::Panel;
+        } else if changed {
+            state.active = None;
+            state.auto_open_suppressed = true;
+        }
         self.plugin_panel_open = open;
         cx.notify();
         changed
@@ -912,7 +1296,7 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.plugins.popover.as_ref().is_some_and(|p| {
+        if self.plugins.right.popover.as_ref().is_some_and(|p| {
             !self.plugins.cards.get(&p.plugin_id).is_some_and(|card| {
                 card.popover_available()
                     && card
@@ -923,8 +1307,8 @@ impl TetherWindow {
                         .iter()
                         .any(|a| {
                             a.id == p.action_id
-                                && (a.placement == HeaderActionPlacement::System
-                                    || self.context_action_allowed(card, a))
+                                && !Self::overlay_only(a)
+                                && self.context_action_allowed(card, a)
                         })
             })
         }) {
@@ -944,17 +1328,32 @@ impl TetherWindow {
             } else {
                 viewport_width
                     >= Self::popover_docking_threshold(
-                        px(RAIL_WIDTH + SIDEBAR_WIDTH),
+                        px(RAIL_WIDTH + SIDEBAR_WIDTH + GAP),
                         px(DEFAULT_POPOVER_WIDTH),
                     )
             }
         };
-        if self.plugins.popover_was_dockable.replace(dockable) == Some(false) && dockable {
-            self.plugins.popover_dismissed_views.clear();
+        // 旧 v3 将窗口重新拉宽视作恢复所有视图自动展开的显式操作。
+        if self.plugins.right.was_dockable.replace(dockable) == Some(false) && dockable {
+            for state in self.plugins.right.views.values_mut() {
+                state.auto_open_suppressed = false;
+            }
         }
+        let state = self
+            .plugins
+            .right
+            .views
+            .entry(self.view.clone())
+            .or_default();
         if !dockable
-            || self.plugins.popover.is_some()
-            || self.plugins.popover_dismissed_views.contains(&self.view)
+            || self.plugins.right.popover.is_some()
+            || state.auto_open_suppressed
+            || (self.view == View::Command
+                && self
+                    .plugins
+                    .active_command_tab
+                    .as_ref()
+                    .is_some_and(|id| self.plugins.right.tab_entries.contains_key(id)))
             || panel_visible
             || self.plugins.dialog.is_some()
             || self.plugins.modal.is_some()
@@ -962,7 +1361,8 @@ impl TetherWindow {
             return;
         }
 
-        let remembered = self.plugins.last_popover.get(&self.view);
+        let remembered = state.last_entry.clone();
+        let remembered = remembered.as_ref();
         // 同优先级保留插件 ID 和清单顺序。首次进入主视图先展示它自己的私有浮卡。
         let preferred = self
             .automatic_popovers()
@@ -984,23 +1384,184 @@ impl TetherWindow {
         }
     }
 
+    fn promoted_entry(&self, mode: SurfaceMode) -> Option<String> {
+        let active = self.right_surface()?;
+        let card = self.plugins.cards.get(&active.plugin_id)?;
+        let entry = card
+            .snapshot
+            .manifest
+            .entries
+            .header_actions
+            .iter()
+            .find(|a| Some(&a.id) == active.entry_id.as_ref())?;
+        (entry.surfaces.as_ref()?.contains(&mode) && self.context_action_allowed(card, entry))
+            .then(|| entry.id.clone())
+    }
+
+    pub(in crate::ui) fn panel_edge(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let plugin = self.plugins.visible_panel_id()?.to_owned();
+        let edge = Edge::Panel {
+            plugin,
+            tab: self.promoted_entry(SurfaceMode::Tab),
+            limit: self.panel_limit(window),
+        };
+        Some(
+            self.edge_handle(edge, window, cx)
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(GAP + 5.))
+                .pr(px(5.))
+                .occlude(),
+        )
+    }
+
+    pub(super) fn surface_handle(
+        &self,
+        mode: SurfaceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let active = self.right_surface().filter(|s| s.mode == mode)?;
+        let entry = self.promoted_entry(if mode == SurfaceMode::Panel {
+            SurfaceMode::Card
+        } else {
+            SurfaceMode::Panel
+        })?;
+        Some(self.edge_handle(
+            Edge::Morph {
+                plugin: active.plugin_id,
+                entry,
+                from: mode,
+            },
+            window,
+            cx,
+        ))
+    }
+
+    pub(in crate::ui) fn drag_valid(&self, edge: &Edge) -> bool {
+        match edge {
+            Edge::Sidebar => self.has_sidebar() && !self.sidebar_hidden(),
+            Edge::Panel { plugin, tab, .. } => {
+                self.panel_open()
+                    && self.plugins.visible_panel_id() == Some(plugin.as_str())
+                    && self.plugins.right_panel_available(plugin)
+                    && tab == &self.promoted_entry(SurfaceMode::Tab)
+            }
+            Edge::Morph {
+                plugin,
+                entry,
+                from,
+            } => {
+                self.right_surface().is_some_and(|s| {
+                    s.mode == *from && s.plugin_id == *plugin && s.entry_id.as_ref() == Some(entry)
+                }) && self.promoted_entry(*from).is_some()
+            }
+        }
+    }
+
+    pub(in crate::ui) fn finish_shell_drag(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some(mut drag) = self.shell_drag.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        window.prevent_default();
+        cx.notify();
+        if !self.drag_valid(&drag.edge) {
+            return;
+        }
+        drag.delta = drag.raw(event.position);
+        let double = event.click_count == 2;
+        let armed = drag.armed();
+        let width = drag.initial + drag.delta;
+        let (plugin, entry, mode) = match drag.edge {
+            Edge::Sidebar => {
+                if double {
+                    self.sidebar_width = SIDEBAR_WIDTH - GAP;
+                } else if armed {
+                    self.toggle_sidebar(cx);
+                } else {
+                    self.sidebar_width = width.clamp(200., 400.);
+                }
+                return;
+            }
+            Edge::Panel { plugin, limit, tab } => {
+                if double {
+                    self.plugins.panel_widths.remove(&plugin);
+                    return;
+                }
+                if !armed {
+                    self.plugins
+                        .panel_widths
+                        .insert(plugin, px(width.clamp(260., limit)));
+                    return;
+                }
+                let Some(key) = tab else { return };
+                (plugin, key, SurfaceMode::Tab)
+            }
+            Edge::Morph {
+                plugin,
+                entry,
+                from,
+            } if armed || double => (
+                plugin,
+                entry,
+                if from == SurfaceMode::Card {
+                    SurfaceMode::Panel
+                } else {
+                    SurfaceMode::Card
+                },
+            ),
+            _ => return,
+        };
+        let command = super::rpc::SurfaceCommand::Set(tether_plugins::SetSurfaceParams {
+            entry_id: Some(entry),
+            open: true,
+            mode: Some(mode),
+        });
+        if let Err(error) = self.apply_surface(&plugin, command, window, cx) {
+            self.toast(super::ToastKind::Warning, error.message, cx);
+        }
+    }
+
     pub(in crate::ui) fn plugin_popover(
         &mut self,
+        system: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(bool, Stateful<Div>)> {
-        let popover = self.plugins.popover.as_ref()?;
+        let popover = self.popover_layer(system)?;
         let plugin = popover.plugin_id.clone();
         let action_id = popover.action_id.clone();
         let width = self.plugins.cards.get(&plugin)?.popover_width();
-        let system = popover.transient;
+        let overlay_id = if system {
+            "plugin-system-popover"
+        } else {
+            "plugin-popover"
+        };
         let docked = !system && self.popover_can_dock(window, width);
-        if !docked && popover.docked {
-            self.close_plugin_popover(cx);
-            return None;
-        }
+        let progressive = !system
+            && (self.promoted_entry(SurfaceMode::Panel).is_some()
+                || self.promoted_entry(SurfaceMode::Tab).is_some());
         let sample = super::motion::presence(
-            "plugin-popover-layer",
+            if system {
+                "plugin-system-popover-layer"
+            } else {
+                "plugin-popover-layer"
+            },
             !docked,
             if docked {
                 std::time::Duration::ZERO
@@ -1010,8 +1571,10 @@ impl TetherWindow {
             window,
             cx,
         );
-        self.set_overlay_open("plugin-popover", !docked, cx);
-        self.plugins.popover.as_mut()?.docked = docked;
+        self.set_overlay_open(overlay_id, !docked, cx);
+        if !system {
+            self.plugins.right.popover.as_mut()?.docked = docked;
+        }
 
         let scroll_id = SharedString::from(format!("plugin-popover-scroll:{plugin}:{action_id}"));
         let palette = Palette::current(cx);
@@ -1036,43 +1599,62 @@ impl TetherWindow {
             &self.state,
             &self.thumbnails,
             &self.plugins.right_panel_triggers,
-            &self.plugins.popover_triggers,
+            if system {
+                &self.plugins.system_triggers
+            } else {
+                &self.plugins.popover_triggers
+            },
             &mut None,
             window,
             cx,
         );
-        let top = px(CHROME_TOP + 6.);
+        // 悬浮与停靠共用主岛内沿，跨过 1px 描边后再留出间距。
+        let inset = px(GAP * 2. + 1.);
+        let top = px(MAIN_HEADER_BOTTOM + GAP);
         let progress = if docked { 1. } else { sample.progress };
         let viewport = window.viewport_size();
-        let (bottom_space, height_limit) = if docked { (16., 560.) } else { (56., 480.) };
-        let height = (viewport.height - top - px(bottom_space))
-            .min(px(height_limit))
+        let height = (viewport.height - top - inset)
+            .min(px(if docked { 560. } else { 480. }))
             .max(px(0.));
-        let triggers = self.plugins.popover_triggers.clone();
+        let triggers = if system {
+            self.plugins.system_triggers.clone()
+        } else {
+            self.plugins.popover_triggers.clone()
+        };
+        let other_triggers = if system {
+            self.plugins.popover_triggers.clone()
+        } else {
+            self.plugins.system_triggers.clone()
+        };
+        let separate = system && self.plugins.right.popover.is_some();
         let show_header = card.snapshot.manifest.popover_header;
         let card = v_flex()
-            .id("plugin-popover")
-            .debug_selector(|| "plugin-popover".into())
+            .id(overlay_id)
+            .debug_selector(move || {
+                if separate {
+                    "plugin-system-popover"
+                } else {
+                    "plugin-popover"
+                }
+                .into()
+            })
             .flex_shrink_0()
             .w(width)
             .max_w((viewport.width - px(24.)).max(px(0.)))
             .max_h(height)
             .overflow_hidden()
-            .rounded(RADIUS_CARD)
+            .map(|el| crate::ui::raised(el, palette, 16., crate::ui::palette::Elevation::Raised))
             .bg(palette.surface_bg)
-            .when(docked, |card| {
-                card.border_1().border_color(palette.hairline)
-            })
             .when(!docked, |card| {
                 let viewport = Bounds::new(Point::default(), viewport);
                 super::motion::moving_surface(
                     card.absolute()
                         .map(|card| {
                             if system {
-                                card.left(px(RAIL_WIDTH + 10.))
+                                card.left(px(RAIL_WIDTH))
                                     .bottom(px(52. - 8. * (1. - progress)))
                             } else {
-                                card.top(top - px(8. * (1. - progress))).right(px(12.))
+                                card.top(top - px(8. * (1. - progress))).right(inset)
                             }
                         })
                         .occlude()
@@ -1083,9 +1665,18 @@ impl TetherWindow {
                                         .borrow()
                                         .iter()
                                         .any(|bounds| bounds.contains(&event.position))
+                                    && !other_triggers
+                                        .borrow()
+                                        .iter()
+                                        .any(|b| b.contains(&event.position))
+                                    && (system || view.plugins.right.system_popover.is_none())
                                     && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
                                 {
-                                    view.dismiss_plugin_popover(cx);
+                                    if system {
+                                        view.close_system_popover(cx);
+                                    } else {
+                                        view.dismiss_plugin_popover(cx);
+                                    }
                                 }
                             },
                         )),
@@ -1112,11 +1703,22 @@ impl TetherWindow {
                         )
                         .child(
                             icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
-                                .debug_selector(|| "close-plugin-popover".into())
+                                .debug_selector(move || {
+                                    if separate {
+                                        "close-plugin-system-popover"
+                                    } else {
+                                        "close-plugin-popover"
+                                    }
+                                    .into()
+                                })
                                 .size(px(22.))
                                 .text_color(palette.text_secondary)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.dismiss_plugin_popover(cx);
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if system {
+                                        view.close_system_popover(cx);
+                                    } else {
+                                        view.dismiss_plugin_popover(cx);
+                                    }
                                 })),
                         ),
                 )
@@ -1126,7 +1728,11 @@ impl TetherWindow {
                     .id(scroll_id.clone())
                     .min_h_0()
                     .p_2p5()
-                    .overflow_y_scroll()
+                    .when_else(
+                        progressive,
+                        |el| el.overflow_hidden(),
+                        |el| el.overflow_y_scroll(),
+                    )
                     .child(content.unwrap_or_else(|| {
                         Label::new("正在加载…")
                             .text_sm()
@@ -1138,7 +1744,19 @@ impl TetherWindow {
                 point(px(0.), px(0.)),
                 false,
                 cx,
-            ));
+            ))
+            .when(!system, |el| {
+                el.child(div().flex_shrink_0().h(px(self.morph_offset(
+                    SurfaceMode::Card,
+                    window,
+                    cx,
+                ))))
+            })
+            .children(
+                (!system)
+                    .then(|| self.surface_handle(SurfaceMode::Card, window, cx))
+                    .flatten(),
+            );
         Some((docked, card))
     }
 }
@@ -1198,6 +1816,7 @@ impl TetherWindow {
     pub(in crate::ui) fn plugin_main_header(
         &mut self,
         id: &str,
+        chrome: &mut Option<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
@@ -1213,6 +1832,35 @@ impl TetherWindow {
             .as_ref()
             .is_some_and(|entry| entry.hides_host_header());
         let title = manifest.name.clone();
+        // 两个槽位共享同一个可消费的占位内容，先渲染工具区。
+        let header_tools = manifest
+            .slots
+            .contains(&PluginSlot::HeaderTools)
+            .then(|| {
+                card.render_slot(
+                    PluginSlot::HeaderTools,
+                    false,
+                    workspace.as_deref(),
+                    &self.state,
+                    &self.thumbnails,
+                    &self.plugins.right_panel_triggers,
+                    &self.plugins.popover_triggers,
+                    &mut tools,
+                    window,
+                    cx,
+                )
+            })
+            .flatten();
+        *chrome = Some(
+            h_flex()
+                .debug_selector(|| "plugin-header-tools".into())
+                .min_w_0()
+                .h(px(CHROME_TOP))
+                .gap_2()
+                .justify_end()
+                .children(header_tools)
+                .children(tools.take()),
+        );
         let content = has_main_header
             .then(|| {
                 card.render_slot(
@@ -1233,21 +1881,13 @@ impl TetherWindow {
             .then(|| self.toast_element(true, window, cx))
             .flatten();
         let palette = Palette::current(cx);
-        let header = h_flex()
-            .h(px(CHROME_TOP))
-            .items_center()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(palette.hairline);
-        if has_main_header || !hide_header || tools.is_some() {
+        let header = crate::ui::browser_header(palette);
+        if has_main_header || !hide_header {
             Some(
                 header
                     .debug_selector(|| "plugin-main-header".into())
                     .when(toast.is_some(), |el| el.gap_3())
-                    .when(
-                        content.is_none() || toast.is_some() || tools.is_some(),
-                        |el| el.pr_4(),
-                    )
+                    .when(content.is_none() || toast.is_some(), |el| el.pr_4())
                     .child(match content {
                         Some(content) => v_flex()
                             .flex_1()
@@ -1264,8 +1904,7 @@ impl TetherWindow {
                     })
                     .children(
                         toast.map(|toast| toast.debug_selector(|| "plugin-header-toast".into())),
-                    )
-                    .children(tools),
+                    ),
             )
         } else {
             toast.map(|toast| {
@@ -1286,6 +1925,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let workspace = self.plugin_markdown_workspace();
+        #[cfg(target_os = "macos")]
         let palette = Palette::current(cx);
         let sidebar = slot == PluginSlot::LeftSidebar;
         let mounted = self.plugin_webview_target() == Some((id, slot));
@@ -1324,6 +1964,14 @@ impl TetherWindow {
                 } else {
                     let host = self.plugin_webview.clone();
                     let occluded = self.plugin_webview_occluded();
+                    // 左下角系统浮卡只有实际覆盖右侧原生页面时才隐藏它。
+                    let system_edge = self
+                        .plugins
+                        .right
+                        .system_popover
+                        .as_ref()
+                        .and_then(|p| self.plugins.cards.get(&p.plugin_id))
+                        .map(|card| px(RAIL_WIDTH) + card.popover_width());
                     let view = cx.weak_entity();
                     let window_cx = window.to_async(cx);
                     let dispatch = std::rc::Rc::new(
@@ -1363,6 +2011,8 @@ impl TetherWindow {
                         |_, _, _| (),
                         move |bounds, (), window, cx| {
                             let bounds = bounds.intersect(&window.content_mask().bounds);
+                            let occluded =
+                                occluded || system_edge.is_some_and(|x| x > bounds.left());
                             if occluded {
                                 window.paint_quad(gpui_kit::fill(bounds, palette.canvas_bg));
                             }
@@ -1449,15 +2099,7 @@ impl TetherWindow {
                 }
             })
             .min_h_0()
-            .when(sidebar, |el| {
-                el.w(px(SIDEBAR_WIDTH))
-                    .flex_shrink_0()
-                    .bg(palette.sidebar_bg)
-                    .border_r_1()
-                    .border_color(palette.hairline)
-                    // 左侧次级栏顶部为 macOS 红绿灯留出安全区，避免与插件标题重叠。
-                    .child(div().h(px(CHROME_TOP)).flex_shrink_0())
-            })
+            .when(sidebar, |el| el.w_full().h_full().flex_shrink_0())
             .when(!sidebar, |el| el.flex_1().min_w_0())
             .children(tab_toast)
             .child(content)
@@ -1478,18 +2120,26 @@ impl TetherWindow {
                             && (self.plugins.visible_panel_id() == Some(id.as_str())
                                 || self.plugin_webview_target() == Some((id.as_str(), slot)))
                     }
-                    PluginSlot::Popover => self
-                        .plugins
-                        .popover
-                        .as_ref()
-                        .is_some_and(|popover| &popover.plugin_id == id),
+                    PluginSlot::Popover => {
+                        self.plugins
+                            .right
+                            .popover
+                            .as_ref()
+                            .is_some_and(|popover| &popover.plugin_id == id)
+                            || self
+                                .plugins
+                                .right
+                                .system_popover
+                                .as_ref()
+                                .is_some_and(|p| &p.plugin_id == id)
+                    }
                     PluginSlot::SettingsSection => self.view == View::Settings,
                     PluginSlot::Modal => self
                         .plugins
                         .modal
                         .as_ref()
                         .is_some_and(|modal| &modal.plugin_id == id),
-                    PluginSlot::MainView | PluginSlot::MainHeader => {
+                    PluginSlot::MainView | PluginSlot::MainHeader | PluginSlot::HeaderTools => {
                         matches!(&self.view, View::Plugin(selected) if selected == id)
                     }
                     PluginSlot::LeftSidebar => {
@@ -1512,8 +2162,8 @@ impl TetherWindow {
             }
             if *slot == PluginSlot::RightPanel
                 && self.plugin_panel_open
-                && self.plugins.inspector.is_some()
-                && self.plugins.panel_plugin.as_ref() == Some(id)
+                && self.plugins.right.inspector.is_some()
+                && self.plugins.right.panel_plugin.as_ref() == Some(id)
             {
                 continue;
             }
@@ -1553,6 +2203,38 @@ impl TetherWindow {
             }
             self.state.prepare_referenced_timelines(runtime, sessions);
         }
+        let mut entries: Vec<_> = self.right_surface().into_iter().collect();
+        if let Some(id) = &self.plugins.active_command_tab {
+            if visible.contains(&(id.clone(), PluginSlot::CommandTab))
+                && !entries.iter().any(|s| s.mode == SurfaceMode::Tab)
+            {
+                entries.push(SurfaceSelection {
+                    plugin_id: id.clone(),
+                    entry_id: self.plugins.right.tab_entries.get(id).cloned(),
+                    mode: SurfaceMode::Tab,
+                });
+            }
+        }
+        if let Some(p) = &self.plugins.right.system_popover {
+            entries.push(SurfaceSelection {
+                plugin_id: p.plugin_id.clone(),
+                entry_id: Some(p.action_id.clone()),
+                mode: SurfaceMode::Card,
+            });
+        }
+        if let Some(worker) = worker {
+            for (from, to, show) in [
+                (&self.plugins.visible_entries, &entries, false),
+                (&entries, &self.plugins.visible_entries, true),
+            ] {
+                for selection in from.iter().filter(|s| !to.contains(s)) {
+                    if let Some(entry) = &selection.entry_id {
+                        worker.surface_changed(&selection.plugin_id, entry, selection.mode, show);
+                    }
+                }
+            }
+        }
+        self.plugins.visible_entries = entries;
         self.plugins.visible = visible;
     }
 }

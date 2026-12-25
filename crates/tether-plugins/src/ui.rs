@@ -82,11 +82,57 @@ pub enum PluginSlot {
     LeftSidebar,
     MainView,
     MainHeader,
+    HeaderTools,
     CommandTab,
     Popover,
     RightPanel,
     SettingsSection,
     Modal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceMode {
+    #[default]
+    Card,
+    Panel,
+    Tab,
+}
+
+impl SurfaceMode {
+    pub fn slot(self) -> PluginSlot {
+        match self {
+            Self::Card => PluginSlot::Popover,
+            Self::Panel => PluginSlot::RightPanel,
+            Self::Tab => PluginSlot::CommandTab,
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Card => "popover",
+            Self::Panel => "right_panel",
+            Self::Tab => "command_tab",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSurfaceParams {
+    pub open: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub entry_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode: Option<SurfaceMode>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +394,8 @@ pub struct TabStrip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename_action_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reorder_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_action_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_tooltip: Option<String>,
@@ -364,6 +412,7 @@ impl TabStrip {
         if std::iter::once(&self.select_action_id)
             .chain(self.close_action_id.iter())
             .chain(self.rename_action_id.iter())
+            .chain(self.reorder_action_id.iter())
             .chain(self.add_action_id.iter())
             .any(|action| action.trim().is_empty())
         {
@@ -458,11 +507,450 @@ fn diff_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error
     Ok(path)
 }
 
+/// 在协议边界统一检查有限数与闭区间，包括超出 f32 表示范围的输入。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Bounded<const MIN: i32, const MAX: i32>(pub f32);
+
+impl<const MIN: i32, const MAX: i32> TryFrom<f64> for Bounded<MIN, MAX> {
+    type Error = String;
+    fn try_from(value: f64) -> Result<Self, String> {
+        if !(f64::from(MIN)..=f64::from(MAX)).contains(&value) {
+            return Err(format!("必须为 {MIN} 到 {MAX} 之间的有限数值"));
+        }
+        Ok(Self(value as f32))
+    }
+}
+
+pub type Dimension = Bounded<1, 4096>;
+pub type LengthPx = Bounded<0, 4096>;
+pub type Coordinate = Bounded<-4096, 4096>;
+pub type Fraction = Bounded<0, 1>;
+pub type Angle = Bounded<-360, 360>;
+pub type VectorPoint = [Coordinate; 2];
+
+fn bounded_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MIN: usize>(
+    de: D,
+) -> Result<Vec<T>, D::Error> {
+    let items = Vec::<T>::deserialize(de)?;
+    if !(MIN..=256).contains(&items.len()) {
+        return Err(serde::de::Error::custom(format!(
+            "元素数量必须在 {MIN} 到 256 之间"
+        )));
+    }
+    Ok(items)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ColorToken {
+    #[serde(rename = "$canvas")]
+    Canvas,
+    #[serde(rename = "$surface.island")]
+    SurfaceIsland,
+    #[serde(rename = "$surface.elevated")]
+    SurfaceElevated,
+    #[serde(rename = "$surface.inset")]
+    SurfaceInset,
+    #[serde(rename = "$surface.soft")]
+    SurfaceSoft,
+    #[serde(rename = "$tint.soft")]
+    TintSoft,
+    #[serde(rename = "$tint.selected")]
+    TintSelected,
+    #[serde(rename = "$accent")]
+    Accent,
+    #[serde(rename = "$accent.fg")]
+    AccentFg,
+    #[serde(rename = "$accent.text")]
+    AccentText,
+    #[serde(rename = "$border.hairline")]
+    BorderHairline,
+    #[serde(rename = "$border.highlight")]
+    BorderHighlight,
+    #[serde(rename = "$text.primary")]
+    TextPrimary,
+    #[serde(rename = "$text.secondary")]
+    TextSecondary,
+    #[serde(rename = "$status.ok")]
+    StatusOk,
+    #[serde(rename = "$status.warning")]
+    StatusWarning,
+    #[serde(rename = "$status.error")]
+    StatusError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HexColor(pub u32);
+
+impl TryFrom<String> for HexColor {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let error = "颜色必须为 #RRGGBB 或 #RRGGBBAA";
+        let digits = value
+            .strip_prefix('#')
+            .filter(|s| matches!(s.len(), 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(error)?;
+        let n = u32::from_str_radix(digits, 16).map_err(|_| error)?;
+        Ok(Self(if digits.len() == 6 { (n << 8) | 255 } else { n }))
+    }
+}
+impl From<HexColor> for String {
+    fn from(value: HexColor) -> Self {
+        if value.0 & 255 == 255 {
+            format!("#{:06X}", value.0 >> 8)
+        } else {
+            format!("#{:08X}", value.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ColorRef {
+    Token(ColorToken),
+    Pair { light: HexColor, dark: HexColor },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Insets<T> {
+    All(T),
+    Axes([T; 2]),
+    Edges([T; 4]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Radius {
+    All(LengthPx),
+    Corners([LengthPx; 4]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodePosition {
+    Relative,
+    Absolute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeOverflow {
+    Visible,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeElevation {
+    None,
+    Card,
+    Raised,
+    Floating,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionDuration {
+    Fast,
+    Normal,
+    Slow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionEasing {
+    Ease,
+    Spring,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTransition {
+    pub duration: TransitionDuration,
+    pub easing: TransitionEasing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gradient {
+    pub from: ColorRef,
+    pub to: ColorRef,
+    pub angle_deg: Angle,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractionStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<NodeElevation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_x: Option<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_y: Option<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<Fraction>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Insets<LengthPx>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<Insets<Coordinate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<LengthPx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_grow: Option<Bounded<0, 100>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_shrink: Option<Bounded<0, 100>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<NodePosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<NodeOverflow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<Gradient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<NodeElevation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<Radius>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_width: Option<Bounded<0, 128>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_highlight: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<Fraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover: Option<Box<InteractionStyle>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<Box<InteractionStyle>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<NodeTransition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarSegment {
+    pub value: Bounded<0, 1000000000>,
+    pub color: ColorRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarGroup {
+    pub label: String,
+    #[serde(deserialize_with = "bounded_list::<_,_,1>")]
+    pub series: Vec<BarSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeterItem {
+    pub title: String,
+    pub value: Fraction,
+    pub color: ColorRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "variant", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChartData {
+    Ring {
+        value: Fraction,
+        color: ColorRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ring_width: Option<Bounded<1, 128>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Dimension>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+    },
+    Bar {
+        #[serde(deserialize_with = "bar_groups")]
+        groups: Vec<BarGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stacked: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<Dimension>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_value: Option<Bounded<1, 1000000000>>,
+    },
+    Sparkline {
+        #[serde(deserialize_with = "bounded_list::<_,_,2>")]
+        points: Vec<Bounded<-1000000000, 1000000000>>,
+        color: ColorRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<Dimension>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<bool>,
+    },
+    Meter {
+        #[serde(deserialize_with = "bounded_list::<_,_,1>")]
+        items: Vec<MeterItem>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Chart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_style: Option<NodeStyle>,
+    #[serde(flatten)]
+    pub data: ChartData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VectorShape {
+    Rect {
+        x: Coordinate,
+        y: Coordinate,
+        width: Dimension,
+        height: Dimension,
+    },
+    RoundRect {
+        x: Coordinate,
+        y: Coordinate,
+        width: Dimension,
+        height: Dimension,
+        radius: LengthPx,
+    },
+    Circle {
+        cx: Coordinate,
+        cy: Coordinate,
+        r: Dimension,
+    },
+    Arc {
+        cx: Coordinate,
+        cy: Coordinate,
+        r: Dimension,
+        start_deg: Angle,
+        end_deg: Angle,
+    },
+    Line {
+        x1: Coordinate,
+        y1: Coordinate,
+        x2: Coordinate,
+        y2: Coordinate,
+    },
+    Polyline {
+        #[serde(deserialize_with = "bounded_list::<_,_,2>")]
+        points: Vec<VectorPoint>,
+    },
+    Polygon {
+        #[serde(deserialize_with = "bounded_list::<_,_,3>")]
+        points: Vec<VectorPoint>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<ColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<Bounded<0, 128>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<Fraction>,
+    #[serde(flatten)]
+    pub shape: VectorShape,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_style: Option<NodeStyle>,
+    pub width: Dimension,
+    pub height: Dimension,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_box: Option<(Coordinate, Coordinate, Dimension, Dimension)>,
+    #[serde(deserialize_with = "vector_commands")]
+    pub commands: Vec<VectorCommand>,
+}
+
+// 多组数据与多条路径共用一个节点预算，避免两个嵌套数组放大绘制量。
+fn bar_groups<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<BarGroup>, D::Error> {
+    let groups = bounded_list::<_, BarGroup, 1>(de)?;
+    if groups.iter().map(|g| g.series.len()).sum::<usize>() > 256 {
+        return Err(serde::de::Error::custom("bar 各组数据点合计不能超过 256"));
+    }
+    Ok(groups)
+}
+
+fn vector_commands<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<VectorCommand>, D::Error> {
+    let commands = bounded_list::<_, VectorCommand, 0>(de)?;
+    let points = commands
+        .iter()
+        .map(|cmd| match &cmd.shape {
+            VectorShape::Polyline { points } | VectorShape::Polygon { points } => points.len(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    if points > 256 {
+        return Err(serde::de::Error::custom(
+            "vector 各路径 points 合计不能超过 256",
+        ));
+    }
+    Ok(commands)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiNode {
+    Chart(Box<Chart>),
+    Vector(Box<Vector>),
     /// 通用弹性容器（参考 ChatKit Box），支持层级表面、内边距、圆角、对齐、尺寸与点击事件。
     Box {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reveal_on_hover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,6 +1029,8 @@ pub enum UiNode {
         drop_payload: Option<Value>,
     },
     Row {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reveal_on_hover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +1049,8 @@ pub enum UiNode {
     },
     Column {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         children: Vec<UiNode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -571,6 +1063,8 @@ pub enum UiNode {
         grow: Option<bool>,
     },
     Grid {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         #[serde(deserialize_with = "grid_columns")]
@@ -617,6 +1111,8 @@ pub enum UiNode {
     },
     Card {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         enter: Option<UiEntrance>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visible: Option<bool>,
@@ -659,6 +1155,8 @@ pub enum UiNode {
         drop_payload: Option<Value>,
     },
     Section {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enter: Option<UiEntrance>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -703,6 +1201,8 @@ pub enum UiNode {
     },
     Text {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         shimmer: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -721,6 +1221,8 @@ pub enum UiNode {
         selectable: Option<bool>,
     },
     Badge {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pulse: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +1330,8 @@ pub enum UiNode {
     },
     Stat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         label: String,
         value: String,
@@ -839,6 +1343,8 @@ pub enum UiNode {
         tone: Option<String>,
     },
     Progress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variant: Option<ProgressVariant>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -932,6 +1438,8 @@ pub enum UiNode {
         description: Option<String>,
     },
     Button {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_style: Option<NodeStyle>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         menu_items: Vec<MenuItem>,
         #[serde(flatten, deserialize_with = "deserialize_diff_target")]
@@ -1077,8 +1585,29 @@ pub enum UiNode {
 }
 
 impl UiNode {
+    pub fn node_style(&self) -> Option<&NodeStyle> {
+        match self {
+            Self::Chart(chart) => chart.node_style.as_ref(),
+            Self::Vector(vector) => vector.node_style.as_ref(),
+            Self::Box { node_style, .. }
+            | Self::Row { node_style, .. }
+            | Self::Column { node_style, .. }
+            | Self::Grid { node_style, .. }
+            | Self::Card { node_style, .. }
+            | Self::Section { node_style, .. }
+            | Self::Text { node_style, .. }
+            | Self::Badge { node_style, .. }
+            | Self::Button { node_style, .. }
+            | Self::Stat { node_style, .. }
+            | Self::Progress { node_style, .. } => node_style.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn key(&self) -> Option<&str> {
         match self {
+            Self::Chart(chart) => chart.key.as_deref(),
+            Self::Vector(vector) => vector.key.as_deref(),
             Self::TabStrip(strip) => strip.key.as_deref(),
             Self::DiffEditor(editor) => editor.key.as_deref(),
             Self::ChatComposer(composer) => composer.key.as_deref(),

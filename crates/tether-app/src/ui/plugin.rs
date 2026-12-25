@@ -1,9 +1,11 @@
+mod charts;
 mod composer;
 mod images;
 mod management;
 mod message;
 mod rpc;
 mod settings;
+mod style;
 mod surfaces;
 mod tab_strip;
 mod timeline;
@@ -80,13 +82,18 @@ const MAX_PENDING_TEXTAREA_ECHOES: usize = 32;
 #[derive(Default)]
 pub(super) struct PluginsState {
     pub(super) worker: Option<PluginWorker>,
+    #[cfg(target_os = "macos")]
+    mounted_web: Option<WebNavigation>,
+    #[cfg(target_os = "macos")]
+    flushing: bool,
+    #[cfg(target_os = "macos")]
+    flush_reply: Option<tokio::sync::oneshot::Sender<Result<Value, tether_plugins::RpcError>>>,
     discovery: Option<tokio::sync::watch::Receiver<PluginCatalog>>,
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
-    // panel_plugin 与窗口的 plugin_panel_open 只描述持久辅栏。
-    pub(super) panel_plugin: Option<String>,
-    parked_panels: HashMap<View, String>,
-    pub(super) inspector: Option<String>,
+    pub(super) right: RightSurfaceState,
+    visible_entries: Vec<SurfaceSelection>,
+    system_triggers: OverlayTriggers,
     pub(super) panel_widths: HashMap<String, Pixels>,
     pub(super) command_tabs: Vec<CommandTab>,
     pub(super) active_command_tab: Option<String>,
@@ -101,13 +108,93 @@ pub(super) struct PluginsState {
     scan: u64,
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
-    pub(super) popover: Option<PluginPopoverState>,
-    last_popover: HashMap<View, (String, String)>,
-    popover_dismissed_views: HashSet<View>,
-    popover_was_dockable: Option<bool>,
+
     pub(super) popover_triggers: OverlayTriggers,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct WebNavigation {
+    view: View,
+    right: RightSurfaceState,
+    panel_open: bool,
+    active_tab: Option<String>,
+    tabs: Vec<CommandTab>,
+    sessions: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl WebNavigation {
+    fn capture(window: &TetherWindow) -> Self {
+        Self {
+            view: window.view.clone(),
+            right: window.plugins.right.clone(),
+            panel_open: window.plugin_panel_open,
+            active_tab: window.plugins.active_command_tab.clone(),
+            tabs: window.plugins.command_tabs.clone(),
+            sessions: window.show_sessions_in_sidebar,
+        }
+    }
+
+    fn restore(self, window: &mut TetherWindow, cx: &mut Context<TetherWindow>) {
+        window.view = self.view;
+        window.plugin_panel_open = self.panel_open;
+        window.plugins.right = self.right;
+        window.plugins.active_command_tab = self.active_tab;
+        window.plugins.command_tabs = self.tabs;
+        window.plugins.exiting_panel = None;
+        window.show_sessions_in_sidebar = self.sessions;
+        window.set_overlay_open(
+            "plugin-system-popover",
+            window.plugins.right.system_popover.is_some(),
+            cx,
+        );
+        window.set_overlay_open(
+            "plugin-popover",
+            window
+                .plugins
+                .right
+                .popover
+                .as_ref()
+                .is_some_and(|p| !p.docked),
+            cx,
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RightSurfaceState {
+    views: HashMap<View, ViewRightSurface>,
+    pub(super) inspector: Option<InspectorState>,
+    pub(super) system_popover: Option<PluginPopoverState>,
+    pub(super) popover: Option<PluginPopoverState>,
+    pub(super) panel_plugin: Option<String>,
+    pub(super) tab_entries: HashMap<String, String>,
+    was_dockable: Option<bool>,
+}
+
+#[derive(Clone)]
+pub(super) struct InspectorState {
+    plugin_id: String,
+    entry_id: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct ViewRightSurface {
+    active: Option<SurfaceSelection>,
+    preferred_mode: tether_plugins::SurfaceMode,
+    last_entry: Option<(String, String)>,
+    auto_open_suppressed: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SurfaceSelection {
+    plugin_id: String,
+    entry_id: Option<String>,
+    mode: tether_plugins::SurfaceMode,
+}
+
+#[derive(Clone)]
 pub(super) struct CommandTab {
     pub(super) return_view: Option<View>,
     pub(super) plugin_id: String,
@@ -120,11 +207,11 @@ pub(super) struct CommandTab {
 #[derive(Clone)]
 struct ResizeRightPanel;
 
+#[derive(Clone)]
 pub(super) struct PluginPopoverState {
     pub(super) plugin_id: String,
     action_id: String,
     pub(super) docked: bool,
-    pub(super) transient: bool,
 }
 
 struct PluginModal {
@@ -144,9 +231,13 @@ enum Surface {
 
 impl Surface {
     fn clickable(self, element: Stateful<Div>) -> Stateful<Div> {
-        element.when(self == Self::Slot(PluginSlot::MainHeader), |el| {
-            el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        })
+        element.when(
+            matches!(
+                self,
+                Self::Slot(PluginSlot::MainHeader | PluginSlot::HeaderTools)
+            ),
+            |el| el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
+        )
     }
 
     fn origin(self) -> (&'static str, Option<PluginSlot>) {
@@ -715,6 +806,7 @@ impl TetherWindow {
                         | "ui.set_right_panel"
                         | "ui.set_command_tab"
                         | "ui.set_modal"
+                        | "ui.set_surface"
                         | "ui.set_popover"
                 );
                 let catalog = if needs_catalog && discovery.borrow().scan == 0 {
@@ -811,8 +903,17 @@ impl TetherWindow {
                 .get(id)
                 .is_some_and(PluginCard::rail_enabled)
         };
-        self.plugins.parked_panels.retain(|_, id| available(id));
-        self.plugins.last_popover.retain(|_, (id, _)| available(id));
+        self.plugins.right.views.retain(|_, state| {
+            state
+                .active
+                .as_ref()
+                .is_none_or(|s| available(&s.plugin_id))
+                && state
+                    .last_entry
+                    .as_ref()
+                    .is_none_or(|(id, _)| available(id))
+        });
+        self.plugins.right.tab_entries.retain(|id, _| available(id));
         self.plugins
             .panel_widths
             .retain(|id, _| self.plugins.cards.contains_key(id));
@@ -821,8 +922,8 @@ impl TetherWindow {
                 tab.return_view = None;
             }
         }
-        if self.plugins.inspector.as_ref().is_some_and(|id| {
-            !self.plugins.cards.get(id).is_some_and(|c| {
+        if self.plugins.right.inspector.as_ref().is_some_and(|state| {
+            !self.plugins.cards.get(&state.plugin_id).is_some_and(|c| {
                 c.snapshot.enabled
                     && c.running()
                     && c.snapshot.manifest.slots.contains(&PluginSlot::RightPanel)
@@ -831,7 +932,7 @@ impl TetherWindow {
             self.dismiss_visible_panel(cx);
         }
         if self.plugin_panel_open
-            && self.plugins.panel_plugin.as_ref().is_some_and(|id| {
+            && self.plugins.right.panel_plugin.as_ref().is_some_and(|id| {
                 !self.plugins.cards.get(id).is_some_and(|c| {
                     c.snapshot.enabled
                         && c.running()
@@ -840,7 +941,7 @@ impl TetherWindow {
             })
         {
             self.set_plugin_panel_open(false, cx);
-            self.plugins.panel_plugin = None;
+            self.plugins.right.panel_plugin = None;
         }
         self.plugins.command_tabs.retain(|tab| {
             self.plugins.cards.get(&tab.plugin_id).is_some_and(|card| {
@@ -876,7 +977,7 @@ impl TetherWindow {
         }) {
             self.close_plugin_modal(window, cx);
         }
-        if self.plugins.popover.as_ref().is_some_and(|popover| {
+        if self.plugins.right.popover.as_ref().is_some_and(|popover| {
             !self
                 .plugins
                 .cards
@@ -886,7 +987,7 @@ impl TetherWindow {
             self.close_plugin_popover(cx);
         }
         #[cfg(target_os = "macos")]
-        self.sync_plugin_webview(window);
+        self.sync_plugin_webview(window, cx);
         cx.notify();
     }
 
@@ -952,8 +1053,16 @@ slots = ["right_panel"]
     }
 
     pub(super) fn file_context(&self, file_source: &FileSource) -> tether_plugins::FileContext {
+        self.file_context_in(file_source, &self.view)
+    }
+
+    fn file_context_in(
+        &self,
+        file_source: &FileSource,
+        view: &View,
+    ) -> tether_plugins::FileContext {
         let mut context = tether_plugins::FileContext {
-            view: match &self.view {
+            view: match view {
                 View::Plugin(id) => format!("plugin:{id}"),
                 view => view.key().to_owned(),
             },
@@ -972,7 +1081,7 @@ slots = ["right_panel"]
             }
         } else if matches!(file_source, FileSource::Unavailable) {
             return context;
-        } else if let View::Plugin(id) = &self.view {
+        } else if let View::Plugin(id) = view {
             if let Some(focus) = self
                 .plugins
                 .cards
@@ -992,7 +1101,7 @@ slots = ["right_panel"]
                     })
                 });
             }
-        } else if self.view == View::Command {
+        } else if *view == View::Command {
             let session = self.state.active().map(|row| &row.session);
             context.session_id = session.map(|s| s.id.clone());
             context.workspace_id = session
@@ -1013,6 +1122,7 @@ slots = ["right_panel"]
 
     pub(super) fn plugin_panel(
         &mut self,
+        overlay: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1074,12 +1184,11 @@ slots = ["right_panel"]
             .relative()
             .w(self.right_panel_width(window))
             .flex_shrink_0()
-            .border_l_1()
-            .border_color(palette.hairline)
-            .bg(palette.sidebar_bg)
             .child(
                 h_flex()
                     .debug_selector(|| "plugin-panel-header".into())
+                    // 浮层从窗口顶部开始，跨过内侧描边与全局顶栏对齐。
+                    .when(overlay, |header| header.mt(px(-1.)))
                     .h(px(CHROME_TOP))
                     .flex_shrink_0()
                     .gap_1()
@@ -1129,6 +1238,7 @@ slots = ["right_panel"]
                             .into_any_element()
                     })),
             )
+            .children(self.surface_handle(tether_plugins::SurfaceMode::Panel, window, cx))
             .child(
                 div()
                     .id("resize-plugin-panel")
@@ -1139,7 +1249,6 @@ slots = ["right_panel"]
                     .bottom_0()
                     .w(px(5.))
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|style| style.bg(palette.accent.opacity(0.35)))
                     .on_drag(ResizeRightPanel, |_, _, _, cx| cx.new(|_| Empty))
                     .on_drag_move(cx.listener(
                         |view, event: &DragMoveEvent<ResizeRightPanel>, window, cx| {
@@ -1251,6 +1360,7 @@ slots = ["right_panel"]
             surface_background: Palette::current(cx).canvas_bg,
             cx,
             primary_foreground: None,
+            frame: Default::default(),
             stretch_width: true,
         }
         .root(&output.node);
@@ -1471,12 +1581,14 @@ impl PluginCard {
                         palette.surface_bg
                     }
                     PluginSlot::LeftSidebar | PluginSlot::RightPanel => palette.sidebar_bg,
-                    PluginSlot::MainView | PluginSlot::MainHeader | PluginSlot::CommandTab => {
-                        palette.canvas_bg
-                    }
+                    PluginSlot::MainView
+                    | PluginSlot::MainHeader
+                    | PluginSlot::HeaderTools
+                    | PluginSlot::CommandTab => palette.canvas_bg,
                 },
                 cx,
                 primary_foreground: None,
+                frame: Default::default(),
                 stretch_width: true,
             }
             .root(root),
@@ -1507,16 +1619,22 @@ impl PluginsState {
         self.right_panel_available(plugin)
             && match view {
                 View::Plugin(owner) => owner == plugin,
-                View::Command => !self.cards[plugin]
-                    .snapshot
-                    .manifest
-                    .slots
-                    .contains(&PluginSlot::MainView),
+                View::Command => {
+                    let manifest = &self.cards[plugin].snapshot.manifest;
+                    !manifest.slots.contains(&PluginSlot::MainView)
+                        || manifest.entries.header_actions.iter().any(|a| {
+                            a.scope == Some(tether_plugins::ActionScope::Context)
+                                && a.accepts_view(manifest, "command", false)
+                                && a.surface_modes(&manifest.slots)
+                                    .contains(&tether_plugins::SurfaceMode::Panel)
+                        })
+                }
                 _ => false,
             }
     }
 
     pub(super) fn begin_frame(&mut self) {
+        self.system_triggers.borrow_mut().clear();
         self.popover_triggers.borrow_mut().clear();
         self.right_panel_triggers.borrow_mut().clear();
         for card in self.cards.values_mut() {
@@ -1546,18 +1664,22 @@ impl PluginsState {
     }
 
     pub(super) fn visible_panel_id(&self) -> Option<&str> {
-        self.inspector.as_deref().or(self.panel_plugin.as_deref())
+        self.right
+            .inspector
+            .as_ref()
+            .map(|s| s.plugin_id.as_str())
+            .or(self.right.panel_plugin.as_deref())
     }
 
     pub(super) fn right_panel_target(&self, view: &View) -> Option<&str> {
-        if let Some(id) = self.inspector.as_deref() {
+        if let Some(id) = self.right.inspector.as_ref().map(|s| s.plugin_id.as_str()) {
             return (*view != View::BotWeb).then_some(id);
         }
         self.persistent_panel_target(view)
     }
 
     fn persistent_panel_target(&self, view: &View) -> Option<&str> {
-        if let Some(id) = self.panel_plugin.as_deref() {
+        if let Some(id) = self.right.panel_plugin.as_deref() {
             return self.right_panel_allowed(id, view).then_some(id);
         }
         if let View::Plugin(id) = view {
@@ -1739,6 +1861,7 @@ struct PluginRenderer<'a, 'cx> {
     window: &'a mut Window,
     cx: &'a mut Context<'cx, TetherWindow>,
     primary_foreground: Option<Hsla>,
+    frame: style::NodeFrame,
     surface_background: Hsla,
     stretch_width: bool,
 }
@@ -1753,8 +1876,24 @@ impl PluginRenderer<'_, '_> {
         let child = window.with_element_namespace(id.clone(), |window| {
             PluginRenderer { window, ..self }.render_root(node)
         });
-        // Immediate render-time state and deferred element state use the same surface identity.
-        PluginSurfaceTree { id, child }.into_any()
+        // 绝对定位不参与父级尺寸计算。将其绘制和命中区域一起限制在插件根与槽位的交集内。
+        let absolute = |n: &UiNode| {
+            n.node_style()
+                .is_some_and(|s| s.position == Some(tether_plugins::ui::NodePosition::Absolute))
+        };
+        let mut clip = false;
+        node.visit(&mut |n| clip |= absolute(n));
+        let child = if absolute(node) {
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(child)
+                .into_any_element()
+        } else {
+            child
+        };
+        PluginSurfaceTree { id, child, clip }.into_any()
     }
 
     fn render_root(&mut self, node: &UiNode) -> AnyElement {
@@ -1865,8 +2004,57 @@ impl PluginRenderer<'_, '_> {
             None
         };
         let reveal_path = path.clone();
-        let element = match node {
+        let inherited = self.primary_foreground;
+        let frame = self.sample_style(node, &path);
+        let previous = std::mem::replace(&mut self.frame, frame);
+        if matches!(
+            node,
+            UiNode::Box { .. }
+                | UiNode::Row { .. }
+                | UiNode::Column { .. }
+                | UiNode::Card { .. }
+                | UiNode::Grid { .. }
+                | UiNode::Section { .. }
+        ) {
+            self.primary_foreground = self.frame.foreground.or(inherited);
+        }
+        let element = self.render_element(node, path, stretch_height);
+        self.primary_foreground = inherited;
+        self.frame = previous;
+        let element = element?;
+        Some(match motion {
+            Some((enter, visible, progress)) if progress < 1. => {
+                let content = div()
+                    .relative()
+                    .when(enter == Some(UiEntrance::SlideUp), |el| {
+                        el.top(px(6. * (1. - progress)))
+                    })
+                    .opacity(progress)
+                    .child(element);
+                if visible.is_some() {
+                    motion::reveal(
+                        (ElementId::from("plugin-node-reveal"), reveal_path),
+                        progress,
+                        content,
+                    )
+                } else {
+                    content.into_any_element()
+                }
+            }
+            _ => element,
+        })
+    }
+
+    fn render_element(
+        &mut self,
+        node: &UiNode,
+        path: SharedString,
+        stretch_height: bool,
+    ) -> Option<AnyElement> {
+        Some(match node {
             UiNode::ContextActions { .. } => self.context_actions.take()?.into_any_element(),
+            UiNode::Chart(chart) => self.render_chart(node, &chart.data, path),
+            UiNode::Vector(vector) => self.render_vector(node, vector, path),
             UiNode::Box { .. } => self.render_box(node, path, stretch_height),
             UiNode::Row { .. } | UiNode::Column { .. } => {
                 self.render_stack(node, path, stretch_height)
@@ -1975,27 +2163,6 @@ impl PluginRenderer<'_, '_> {
             | UiNode::Segmented { .. } => self.render_control(node, path),
             UiNode::TabStrip(strip) => self.tab_strip(strip, path),
             UiNode::ModelPicker { .. } => self.model_picker(node, path),
-        };
-        Some(match motion {
-            Some((enter, visible, progress)) if progress < 1. => {
-                let content = div()
-                    .relative()
-                    .when(enter == Some(UiEntrance::SlideUp), |el| {
-                        el.top(px(6. * (1. - progress)))
-                    })
-                    .opacity(progress)
-                    .child(element);
-                if visible.is_some() {
-                    motion::reveal(
-                        (ElementId::from("plugin-node-reveal"), reveal_path),
-                        progress,
-                        content,
-                    )
-                } else {
-                    content.into_any_element()
-                }
-            }
-            _ => element,
         })
     }
 
@@ -2027,7 +2194,7 @@ impl PluginRenderer<'_, '_> {
             self.surface_background = inherited_background.blend(background);
         }
         if background.is_some_and(|color| color.a == 1.) {
-            self.primary_foreground = None;
+            self.primary_foreground = self.frame.foreground;
         }
         let rendered = self.render_children(children, path);
         self.primary_foreground = foreground;
@@ -2037,11 +2204,12 @@ impl PluginRenderer<'_, '_> {
 
     fn hover_parent(
         &mut self,
+        node: &UiNode,
         container: Stateful<Div>,
         children: &[UiNode],
         path: &SharedString,
     ) -> Stateful<Div> {
-        if !children.iter().any(reveals_on_hover) {
+        if style::interactive(node) || !children.iter().any(reveals_on_hover) {
             return container;
         }
         let state = motion::pointer_state(path.clone().into(), self.window, self.cx);
@@ -2297,7 +2465,9 @@ impl PluginRenderer<'_, '_> {
             self.surface_background = inherited_background.blend(background);
         }
         let mut local_foreground = None;
-        if is_primary {
+        if self.frame.foreground.is_some() {
+            local_foreground = foreground;
+        } else if is_primary {
             self.primary_foreground = Some(palette.accent_foreground);
             local_foreground = self.primary_foreground;
         } else if foreground.is_some() && background.is_some_and(|color| color.a == 1.) {
@@ -2390,23 +2560,28 @@ impl PluginRenderer<'_, '_> {
             let slot = self.slot;
             let payload = payload.clone().unwrap_or(Value::Null);
             let hover = background.map_or(palette.hover(), |bg| bg.blend(palette.hover()));
-            container = motion::interactive_surface(
-                container,
-                path,
-                background.unwrap_or_else(transparent_black),
-                hover,
-                self.window,
-                self.cx,
-            )
+            container = if style::interactive(node) {
+                container.cursor_pointer()
+            } else {
+                motion::interactive_surface(
+                    container,
+                    path.clone(),
+                    background.unwrap_or_else(transparent_black),
+                    hover,
+                    self.window,
+                    self.cx,
+                )
+            }
             .map(|el| self.slot.clickable(el))
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
         } else {
-            container = self.hover_parent(container, children, &path);
+            container = self.hover_parent(node, container, children, &path);
         }
         let mut container = self
             .container_interactions(container, node)
+            .map(|el| self.styled_node(el, node))
             .children(rendered)
             .into_any_element();
         if action_id.is_some() {
@@ -2450,7 +2625,8 @@ impl PluginRenderer<'_, '_> {
                             .when(self.fixed_main || stretch_height, |el| el.min_h_0())
                     });
                 container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
-                self.hover_parent(container, children, &path)
+                self.hover_parent(node, container, children, &path)
+                    .map(|el| self.styled_node(el, node))
                     .children(rendered)
                     .into_any_element()
             }
@@ -2477,7 +2653,8 @@ impl PluginRenderer<'_, '_> {
                             .when(self.fixed_main || stretch_height, |el| el.min_h_0())
                     });
                 container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
-                self.hover_parent(container, children, &path)
+                self.hover_parent(node, container, children, &path)
+                    .map(|el| self.styled_node(el, node))
                     .children(rendered)
                     .into_any_element()
             }
@@ -2530,37 +2707,43 @@ impl PluginRenderer<'_, '_> {
             .when(border.unwrap_or(true), |el| {
                 el.border_1().border_color(palette.hairline)
             })
-            .children(
-                title
-                    .as_ref()
-                    .map(|title| Label::new(title.clone()).text_sm().font_semibold()),
-            )
+            .children(title.as_ref().map(|title| {
+                Label::new(title.clone())
+                    .when_some(self.frame.foreground, |el, c| el.text_color(c))
+                    .text_sm()
+                    .font_semibold()
+            }))
             .children(subtitle.as_ref().map(|subtitle| {
                 Label::new(subtitle.clone())
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(self.frame.foreground.unwrap_or(theme.muted_foreground))
             }));
         if let Some(action) = action_id.clone() {
             let plugin = self.plugin.to_owned();
             let slot = self.slot;
             let payload = payload.clone().unwrap_or(Value::Null);
             let hover = bg.map_or(palette.hover(), |bg| bg.blend(palette.hover()));
-            card = motion::interactive_surface(
-                card,
-                path,
-                bg.unwrap_or_else(transparent_black),
-                hover,
-                self.window,
-                self.cx,
-            )
+            card = if style::interactive(node) {
+                card.cursor_pointer()
+            } else {
+                motion::interactive_surface(
+                    card,
+                    path.clone(),
+                    bg.unwrap_or_else(transparent_black),
+                    hover,
+                    self.window,
+                    self.cx,
+                )
+            }
             .map(|el| self.slot.clickable(el))
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
         } else {
-            card = self.hover_parent(card, children, &path);
+            card = self.hover_parent(node, card, children, &path);
         }
         self.container_interactions(card, node)
+            .map(|el| self.styled_node(el, node))
             .children(rendered)
             .into_any_element()
     }
@@ -2608,6 +2791,7 @@ impl PluginRenderer<'_, '_> {
             })
             .child(
                 Label::new(title.clone())
+                    .when_some(self.frame.foreground, |el, c| el.text_color(c))
                     .text_sm()
                     .font_semibold()
                     .min_w_0()
@@ -2620,13 +2804,14 @@ impl PluginRenderer<'_, '_> {
             }));
         v_flex()
             .id(path.clone())
-            .map(|el| self.hover_parent(el, children, &path))
+            .map(|el| self.hover_parent(node, el, children, &path))
             .min_w_0()
             .max_w_full()
             .when(bg.is_none(), |el| el.pt_1())
             .when_some(bg, |el, color| el.bg(color).rounded(RADIUS_CARD))
             .p(pad)
             .gap(px(default_gap))
+            .map(|el| self.styled_node(el, node))
             .child(header)
             .children(rendered)
             .into_any_element()
@@ -2652,7 +2837,10 @@ impl PluginRenderer<'_, '_> {
             .filter_map(|(index, node)| self.node(node, format!("{path}/{index}").into(), grow))
             .collect::<Vec<_>>();
         let columns = usize::from(*columns);
-        let grid_gap = spacing_px(gap.as_deref(), 10.);
+        let grid_gap = node
+            .node_style()
+            .and_then(|s| s.gap)
+            .map_or_else(|| spacing_px(gap.as_deref(), 10.), |n| px(n.0));
         let min_w = min_column_width.unwrap_or(84.).max(40.);
         let mut iter = rendered.into_iter();
         let mut rows = Vec::new();
@@ -2682,12 +2870,13 @@ impl PluginRenderer<'_, '_> {
             row_idx += 1;
         }
         v_flex()
-            .id(path)
+            .id(path.clone())
             .debug_selector(|| "plugin-node:grid".into())
             .w_full()
             .min_w_0()
             .gap(grid_gap)
             .when(grow, |grid| grid.flex_1().min_h_0().h_full())
+            .map(|el| self.styled_node(el, node))
             .children(rows)
             .into_any_element()
     }
@@ -3372,7 +3561,7 @@ impl PluginRenderer<'_, '_> {
                 if *selectable == Some(true) {
                     // 点击文字时接过输入框的焦点，让复制动作沿当前槽位的焦点树派发。
                     div()
-                        .id(path)
+                        .id(path.clone())
                         .focusable()
                         .when(!value.is_empty(), |text| {
                             text.role(Role::Label).aria_value(value.clone())
@@ -3384,9 +3573,39 @@ impl PluginRenderer<'_, '_> {
                         })
                         .refine_style(&style)
                         .when(max_lines.is_some(), |text| text.text_ellipsis())
+                        .map(|el| self.styled_node(el, node))
                         .child(SelectableText::new("selectable-text", value.clone()))
                         .test_text(value.clone())
                         .into_any_element()
+                } else if node.node_style().is_some() {
+                    let mut el = self.styled_node(
+                        div()
+                            .id(path.clone())
+                            .line_height(rems(1.25))
+                            .text_color(theme.foreground)
+                            .refine_style(&style),
+                        node,
+                    );
+                    if *shimmer == Some(true) {
+                        let fg = el.text_style().color.unwrap_or(palette.text_primary);
+                        let text = StyleRefinement {
+                            text: el.text_style().clone(),
+                            ..Default::default()
+                        };
+                        el.child(motion::shimmer_text(
+                            value.clone().into(),
+                            text,
+                            fg,
+                            self.cx,
+                        ))
+                        .into_any_element()
+                    } else {
+                        el.role(Role::Label)
+                            .aria_value(value.clone())
+                            .child(value.clone())
+                            .test_text(value.clone())
+                            .into_any_element()
+                    }
                 } else if *shimmer == Some(true) {
                     motion::shimmer_text(
                         value.clone().into(),
@@ -3396,7 +3615,7 @@ impl PluginRenderer<'_, '_> {
                     )
                 } else {
                     Label::new(value.clone())
-                        .id(path)
+                        .id(path.clone())
                         .refine_style(&style)
                         .into_any_element()
                 }
@@ -3444,25 +3663,35 @@ impl PluginRenderer<'_, '_> {
                             .flex_shrink_0()
                             .text_color(mark)
                     }))
-                    .child(
-                        Label::new(label.clone())
-                            .text_xs()
-                            .text_color(fg)
-                            .min_w_0()
-                            .truncate(),
-                    );
+                    .map(|el| self.styled_node(el, node));
+                let fg = badge.text_style().color.unwrap_or(fg);
+                badge = badge.child(
+                    Label::new(label.clone())
+                        .text_xs()
+                        .text_color(fg)
+                        .min_w_0()
+                        .truncate(),
+                );
                 if let Some(action) = action_id.clone() {
                     let plugin = self.plugin.to_owned();
                     let origin = self.slot.origin();
                     let payload = payload.clone().unwrap_or(Value::Null);
-                    badge = motion::interactive_surface(
-                        badge,
-                        path,
-                        tint.opacity(0.09),
-                        tint.opacity(0.14),
-                        self.window,
-                        self.cx,
-                    )
+                    badge = if style::interactive(node)
+                        || node
+                            .node_style()
+                            .is_some_and(|s| s.bg.is_some() || s.gradient.is_some())
+                    {
+                        badge.cursor_pointer()
+                    } else {
+                        motion::interactive_surface(
+                            badge,
+                            path.clone(),
+                            tint.opacity(0.09),
+                            tint.opacity(0.14),
+                            self.window,
+                            self.cx,
+                        )
+                    }
                     .role(Role::Button)
                     .aria_label(label.clone())
                     .map(|el| self.slot.clickable(el))
@@ -3789,13 +4018,16 @@ impl PluginRenderer<'_, '_> {
             } => {
                 let value_color = self.primary_foreground.unwrap_or(theme.foreground);
                 let label_color = self.primary_foreground.unwrap_or(theme.muted_foreground);
-                v_flex()
-                    .id(path)
+                let mut stat = v_flex()
+                    .id(path.clone())
                     .debug_selector(|| "plugin-node:stat".into())
                     .w_full()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(Label::new(label.clone()).text_xs().text_color(label_color))
+                    .map(|el| self.styled_node(el, node));
+                let value_color = stat.text_style().color.unwrap_or(value_color);
+                let label_color = stat.text_style().color.unwrap_or(label_color);
+                stat.child(Label::new(label.clone()).text_xs().text_color(label_color))
                     .child(
                         h_flex()
                             .items_baseline()
@@ -3841,7 +4073,7 @@ impl PluginRenderer<'_, '_> {
                     .or_else(|| tone_color(tone.as_deref(), self.cx))
                     .unwrap_or(theme.primary);
                 let mut card = v_flex()
-                    .id(path)
+                    .id(path.clone())
                     .debug_selector(|| "plugin-node:progress".into())
                     .w_full()
                     .min_w_0()
@@ -3912,7 +4144,11 @@ impl PluginRenderer<'_, '_> {
                                                 .text_size(px(if small { 10. } else { 11. }))
                                                 .font_medium()
                                                 .font_features(tabular_numbers())
-                                                .text_color(palette.text_primary),
+                                                .text_color(
+                                                    self.frame
+                                                        .foreground
+                                                        .unwrap_or(palette.text_primary),
+                                                ),
                                         ),
                                     )
                                 }),
@@ -3920,6 +4156,7 @@ impl PluginRenderer<'_, '_> {
                         .when_some(label.clone(), |el, text| {
                             el.child(
                                 Label::new(text)
+                                    .when_some(self.frame.foreground, |el, c| el.text_color(c))
                                     .text_xs()
                                     .font_medium()
                                     .max_w_full()
@@ -3932,33 +4169,37 @@ impl PluginRenderer<'_, '_> {
                             h_flex()
                                 .justify_between()
                                 .gap_2()
-                                .children(
-                                    label.as_ref().map(|label| {
-                                        Label::new(label.clone()).text_xs().font_medium()
-                                    }),
-                                )
+                                .children(label.as_ref().map(|label| {
+                                    Label::new(label.clone())
+                                        .when_some(self.frame.foreground, |el, c| el.text_color(c))
+                                        .text_xs()
+                                        .font_medium()
+                                }))
                                 .children(value_label.as_ref().map(|value| {
                                     Label::new(value.clone())
                                         .text_xs()
                                         .font_features(tabular_numbers())
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(
+                                            self.frame.foreground.unwrap_or(theme.muted_foreground),
+                                        )
                                 })),
                         )
                         .child(indicator);
                 }
-                card.when_some(caption.clone(), |el, text| {
-                    el.child(
-                        Label::new(text)
-                            .text_size(px(11.))
-                            .text_color(palette.text_secondary)
-                            .max_w_full()
-                            .truncate(),
-                    )
-                })
-                .when_some(tooltip.clone(), |el, tip| {
-                    el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                .into_any_element()
+                self.styled_node(card, node)
+                    .when_some(caption.clone(), |el, text| {
+                        el.child(
+                            Label::new(text)
+                                .text_size(px(11.))
+                                .text_color(self.frame.foreground.unwrap_or(palette.text_secondary))
+                                .max_w_full()
+                                .truncate(),
+                        )
+                    })
+                    .when_some(tooltip.clone(), |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .into_any_element()
             }
             UiNode::KeyValue { items, .. } => v_flex()
                 .id(path)
@@ -4081,8 +4322,16 @@ impl PluginRenderer<'_, '_> {
                     .min_w_0()
                     .max_w_full()
                     .disabled(disabled)
-                    .tooltip(tooltip.as_ref().unwrap_or(label).clone())
                     .accessibility_label(label.clone());
+                let tip = tooltip.as_ref().unwrap_or(label).clone();
+                if style::interactive(node) && !disabled {
+                    // 组件托管提示和节点样式都需要独占 on_hover。原生提示不占用该监听器。
+                    button
+                        .interactivity()
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+                } else {
+                    button = button.tooltip(tip);
+                }
                 button = match tone.as_deref() {
                     Some("primary") => button.primary(),
                     Some("secondary") => button.secondary(),
@@ -4114,6 +4363,42 @@ impl PluginRenderer<'_, '_> {
                 } else {
                     button.when(self.stretch_width, |el| el.self_start())
                 };
+                button = self.styled_node(button, node);
+                // Button 在实例样式之后应用自己的 hover / active 配色，同步当前帧。
+                if !disabled && node.node_style().is_some() {
+                    let bg = button
+                        .style()
+                        .background
+                        .as_ref()
+                        .and_then(|fill| fill.color()?.as_solid());
+                    let fg = button.text_style().color;
+                    let border = button.style().border_color;
+                    if bg.is_some() || fg.is_some() || border.is_some() {
+                        let (base, ink) = match tone.as_deref() {
+                            Some("primary") => (palette.accent, palette.accent_foreground),
+                            Some("secondary") => (palette.inset_bg, palette.text_primary),
+                            Some("ghost") => (transparent_black(), palette.text_primary),
+                            _ => tone_color(tone.as_deref(), self.cx)
+                                .map_or((transparent_black(), palette.text_primary), |c| {
+                                    (c.opacity(0.1), c)
+                                }),
+                        };
+                        let color = bg.unwrap_or(base);
+                        button = button
+                            .custom(
+                                gpui_kit::component::button::ButtonCustomVariant::new(self.cx)
+                                    .foreground(fg.unwrap_or(ink))
+                                    .color(border.unwrap_or(palette.control_border))
+                                    .hover(color)
+                                    .active(color),
+                            )
+                            .when(
+                                bg.is_none()
+                                    && node.node_style().is_some_and(|s| s.gradient.is_none()),
+                                |button| button.bg(base),
+                            );
+                    }
+                }
                 if let Some(icon) = icon {
                     button = button.icon(Icon::new(icon).size(px(13.)));
                 }
@@ -4121,7 +4406,12 @@ impl PluginRenderer<'_, '_> {
                     if tone.as_deref() == Some("primary") {
                         button.label(label.clone())
                     } else {
-                        button.child(Label::new(label.clone()).min_w_0().truncate())
+                        button.child(
+                            Label::new(label.clone())
+                                .when_some(self.frame.foreground, |el, c| el.text_color(c))
+                                .min_w_0()
+                                .truncate(),
+                        )
                     }
                 });
                 let mut button = if !menu_items.is_empty() && !disabled {
@@ -4823,6 +5113,7 @@ impl PluginRenderer<'_, '_> {
 }
 
 struct PluginSurfaceTree {
+    clip: bool,
     id: ElementId,
     child: AnyElement,
 }
@@ -4853,25 +5144,29 @@ impl Element for PluginSurfaceTree {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.child.prepaint(window, cx);
+        window.with_content_mask(self.clip.then_some(ContentMask { bounds }), |window| {
+            self.child.prepaint(window, cx)
+        });
     }
 
     fn paint(
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.child.paint(window, cx);
+        window.with_content_mask(self.clip.then_some(ContentMask { bounds }), |window| {
+            self.child.paint(window, cx)
+        });
     }
 }
 
@@ -5176,6 +5471,7 @@ mod header_tests {
                         surface_background: Palette::current(cx).canvas_bg,
                         cx,
                         primary_foreground: None,
+                        frame: Default::default(),
                         stretch_width: true,
                     }
                     .root(&node)

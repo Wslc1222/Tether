@@ -2,6 +2,7 @@ use std::{fs, sync::Arc, time::Duration};
 use tether_core::{AccessMode, SessionOrigin, SqliteStore, TetherRuntime};
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
+    ui::ChartData,
     PluginHost, PluginState, UiNode,
 };
 
@@ -307,9 +308,19 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                     .iter()
                     .any(|item| item.label == "上下文 25%" && item.active)
                 {
-                    assert!(serde_json::to_string(tree)
-                        .unwrap()
-                        .contains("25 / 100 (25%)"));
+                    let mut ring = false;
+                    let mut stat = false;
+                    tree.visit(&mut |node| match node {
+                        UiNode::Chart(chart) if chart.key.as_deref() == Some("ctx-ring") => {
+                            ring = matches!(&chart.data, ChartData::Ring { value, value_label: Some(label), .. }
+                                if value.0 == 0.25 && label == "25%");
+                        }
+                        UiNode::Stat { label, value, unit: Some(unit), .. } if label == "上下文占用" => {
+                            stat = value == "25%" && unit == "25 / 100";
+                        }
+                        _ => {}
+                    });
+                    assert!(ring && stat);
                     break;
                 }
             }
@@ -342,11 +353,13 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                     UiNode::Text { value, .. } if value == "测试执行器" => {
                         runner_heading = true
                     }
-                    UiNode::Progress {
-                        variant: Some(tether_plugins::ui::ProgressVariant::Bar),
-                        value_label: Some(value),
-                        ..
-                    } if value == "20%" => remaining_bar = true,
+                    UiNode::Chart(chart) => {
+                        if let ChartData::Meter { items } = &chart.data {
+                            remaining_bar |= items.iter().any(|item| {
+                                item.value_label.as_deref() == Some("20%") && item.value.0 == 0.2
+                            });
+                        }
+                    }
                     _ => {}
                 });
                 if quota_page {

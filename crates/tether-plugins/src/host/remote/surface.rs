@@ -1,4 +1,5 @@
 use super::*;
+use crate::{HeaderActionPlacement, SurfaceMode};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Default)]
@@ -12,6 +13,8 @@ pub(in crate::host) enum ActionOrigin {
 #[derive(Default)]
 pub(super) struct SurfaceState {
     right_panel: Value,
+    active_main: Option<(String, bool)>,
+    right_surface: Option<(String, Option<String>, SurfaceMode)>,
     command_tabs: Vec<Value>,
     popover: Value,
     modal: Value,
@@ -28,6 +31,56 @@ impl SurfaceState {
         params: &Value,
     ) {
         let id = &m.id;
+        if slot == PluginSlot::MainView {
+            if open {
+                self.active_main = Some((
+                    format!("plugin:{id}"),
+                    m.entries
+                        .rail
+                        .as_ref()
+                        .is_some_and(|rail| rail.context_actions),
+                ));
+            } else if self
+                .active_main
+                .as_ref()
+                .is_some_and(|(v, _)| v.strip_prefix("plugin:") == Some(id))
+            {
+                self.active_main = None;
+            }
+            return;
+        }
+        if !open
+            && self
+                .right_surface
+                .as_ref()
+                .is_some_and(|(owner, _, mode)| owner == id && mode.slot() == slot)
+        {
+            self.right_surface = None;
+        }
+        if open && params.is_null() {
+            let mode = match slot {
+                PluginSlot::Popover => Some(SurfaceMode::Card),
+                PluginSlot::RightPanel => Some(SurfaceMode::Panel),
+                PluginSlot::CommandTab => Some(SurfaceMode::Tab),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                let mut entries = m
+                    .entries
+                    .header_actions
+                    .iter()
+                    .filter(|a| a.surface_modes(&m.slots).contains(&mode));
+                let entry = entries.next().filter(|_| entries.next().is_none());
+                if !entry.is_some_and(|a| a.placement == HeaderActionPlacement::System)
+                    && self
+                        .right_surface
+                        .as_ref()
+                        .is_none_or(|(owner, _, old)| owner != id || mode != *old)
+                {
+                    self.right_surface = Some((id.clone(), entry.map(|a| a.id.clone()), mode));
+                }
+            }
+        }
         let title = params["title"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -93,7 +146,7 @@ impl SurfaceState {
                     .unwrap_or_default();
                 json!({"plugin_id":id,"action_id":action,"mode":"overlay","pinned":false})
             }
-            _ => unreachable!(),
+            _ => return,
         };
     }
 }
@@ -171,6 +224,9 @@ impl RpcDispatcher {
             };
             Some(json!({
                 "right_panel": panel,
+                "right_surface": state.right_surface.as_ref().map(|(plugin_id,entry_id,mode)| json!({
+                    "plugin_id":plugin_id,"entry_id":entry_id,"mode":mode,"visible":true
+                })),
                 "command_tabs": state.command_tabs,
                 "popover": state.popover,
                 "modal": state.modal
@@ -350,50 +406,127 @@ impl RpcDispatcher {
         params: Value,
     ) -> Result<Value, RpcError> {
         let id = &self.manifest.id;
+        let progressive = method == "ui.set_surface";
+        let entry_id = params["entry_id"]
+            .as_str()
+            .or_else(|| params["action_id"].as_str());
+        let requested = match kind {
+            "popover" => Some(SurfaceMode::Card),
+            "right_panel" => Some(SurfaceMode::Panel),
+            "command_tab" => Some(SurfaceMode::Tab),
+            "toast" | "modal" => None,
+            _ => return Err(RpcError::invalid_params("未知表面类型")),
+        };
+        let mut candidates = self.manifest.entries.header_actions.iter().filter(|entry| {
+            entry_id.is_none_or(|id| entry.id == id)
+                && requested
+                    .is_some_and(|mode| entry.surface_modes(&self.manifest.slots).contains(&mode))
+        });
+        let entry = candidates.next().filter(|_| candidates.next().is_none());
+        let system = entry.is_some_and(|e| e.placement == HeaderActionPlacement::System);
+        let open = params["open"] == true;
+        let focus = params["focus"] != false;
+        let tracked = requested.is_some() && !system && focus && params["role"] != "inspector";
+        let process = self.view.data.lock().unwrap().rpc.clone();
+        let focus_context = self
+            .host
+            .upgrade()
+            .map(|h| h.focus.lock().unwrap().clone())
+            .unwrap_or_default();
+        let mut wire = params.clone();
+        if progressive {
+            wire = json!({"open":open});
+            if requested == Some(SurfaceMode::Card) {
+                wire["action_id"] = json!(entry_id);
+            }
+        }
         let (has_remote, remote_only) = self.route(|remote, targets, remote_only, origin| {
             let has_remote = !targets.is_empty();
-            if kind != "toast" && matches!(origin, ActionOrigin::Desktop) {
-                return (false, false);
+            if (kind != "toast" && matches!(origin, ActionOrigin::Desktop)) || (!has_remote && progressive) {
+                return Ok((false, false));
             }
             if !has_remote || (kind == "toast" && !matches!(origin, ActionOrigin::Remote(_))) {
                 for rpc in remote.subscribers.values() {
-                    rpc.try_notify(
-                        "plugins.surface_event",
-                        json!({"plugin_id":id,"surface_id":null,"kind":kind,"params":params}),
-                    );
+                    rpc.try_notify("plugins.surface_event",
+                        json!({"plugin_id":id,"surface_id":null,"kind":kind,"params":wire}));
                 }
-                return (has_remote, remote_only);
+                return Ok((has_remote, remote_only));
             }
             for key in targets {
                 let Some(rpc) = remote.subscribers.get(&key.0) else {
+                    if remote_only { return Err(RpcError::unavailable("远程宿主未订阅 plugins")); }
                     continue;
                 };
-                let event = json!({
-                    "plugin_id": id,
-                    "surface_id": key.1,
-                    "kind": kind,
-                    "params": params
-                });
-                if !rpc.try_notify("plugins.surface_event", event) {
-                    continue;
+                let page_active = remote.active.get(&key).is_some_and(|page| page.plugin_id == *id);
+                let notify = |entry: Option<&str>, mode:SurfaceMode, visible:bool| {
+                    let Some(entry_id) = entry else {return};
+                    let change = json!({"entry_id":entry_id,"mode":mode,"visible":visible});
+                    if let Some(process) = &process { process.try_notify("ui.surface_changed", change.clone()); }
+                    if page_active {
+                        rpc.try_notify("plugins.webview_event", json!({"plugin_id":id,"surface_id":key.1,"event":"ui.surface_changed","params":change}));
+                    }
+                };
+                let state = remote.states.entry(key.clone()).or_default();
+                if open && requested.is_some() && (progressive || self.manifest.entries.header_actions.iter().any(|e| e.explicit())) {
+                    let Some(action) = entry else { return Err(RpcError::invalid_params("无法确定入口")); };
+                    let (view, accepts) = state.active_main.as_ref().map_or(("command",false), |(v,a)| (v.as_str(),*a));
+                    if !action.accepts_view(&self.manifest, view, accepts) || !action.requires.iter().all(|r| {
+                        use crate::ContextRequirement::*;
+                        focus_context.view == view && match r {
+                            Workspace => focus_context.workspace_id.is_some(),
+                            Session => focus_context.session_id.is_some(),
+                            Runners => !focus_context.runner_ids.is_empty(),
+                        }
+                    }) {
+                        if remote_only { return Err(RpcError::unavailable("当前视图不接纳该入口")); }
+                        continue;
+                    }
                 }
-                let slot = match kind {
-                    "modal" => PluginSlot::Modal,
-                    "right_panel" => PluginSlot::RightPanel,
-                    "command_tab" => PluginSlot::CommandTab,
-                    "popover" => PluginSlot::Popover,
-                    "toast" => continue,
-                    _ => unreachable!(),
+                let send = |kind: &str, params: &Value| {
+                    if rpc.try_notify("plugins.surface_event", json!({
+                        "plugin_id":id,"surface_id":key.1,"kind":kind,"params":params
+                    })) { Ok(()) } else { Err(RpcError::unavailable("无法投递远程形态")) }
                 };
-                remote.states.entry(key).or_default().update(
-                    &self.manifest,
-                    slot,
-                    params["open"] == true,
-                    &params,
-                );
+                let mut mode = requested;
+                if progressive && params.get("mode").is_none() {
+                    if let Some((owner, old_entry, old)) = &state.right_surface {
+                        if owner == id && old_entry.as_deref() == entry_id { mode = Some(*old); }
+                    }
+                }
+                let target = mode.map(|mode| (id.clone(), entry.map(|e| e.id.clone()), mode));
+                let before = state.right_surface.clone();
+                if tracked {
+                    if progressive && (open == (before == target)) { continue; }
+                    if let Some((owner, old_entry, old)) = &before {
+                        if open && owner == id && Some(*old) != mode {
+                            send(old.kind(), &json!({"open":false}))?;
+                            state.update(&self.manifest, old.slot(), false, &Value::Null);
+                            notify(old_entry.as_deref(),*old,false);
+                        }
+                    }
+                }
+                let mut payload = wire.clone();
+                if progressive && mode != Some(SurfaceMode::Card) { payload = json!({"open":open}); }
+                if system && progressive && (open == (state.popover["plugin_id"] == *id && state.popover["action_id"].as_str() == entry_id)) {continue;}
+                send(mode.map(SurfaceMode::kind).unwrap_or(kind), &payload)?;
+                if kind != "toast" {
+                    let slot = mode.map_or(PluginSlot::Modal, SurfaceMode::slot);
+                    state.update(&self.manifest, slot, open, &payload);
+                    if tracked && open { state.right_surface = target; }
+                    if let Some(mode) = mode {
+                        if tracked && before != state.right_surface {
+                            if let Some((owner, old_entry, old)) = &before {
+                                if owner == id && *old == mode {notify(old_entry.as_deref(),*old,false);}
+                            }
+                            if open { notify(entry.map(|a|a.id.as_str()), mode, true); }
+                        } else if system {
+                            notify(entry_id,mode,open);
+                        }
+                    }
+                }
             }
-            (has_remote, remote_only)
-        });
+            Ok((has_remote, remote_only))
+        })?;
         if remote_only {
             return Ok(json!({}));
         }

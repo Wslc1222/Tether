@@ -462,6 +462,25 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_surface"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_surface"}}}
+        ]
+      },
+      "then": {"required":["params"],"properties":{"params":{
+        "type":"object","required":["open"],"additionalProperties":false,
+        "properties":{"entry_id":{"type":"string","minLength":1},"open":{"type":"boolean"},"mode":{"$ref":"#/$defs/SurfaceMode"}}
+      }}}
+    },
+    {
+      "if":{"required":["event"],"properties":{"event":{"const":"ui.surface_changed"}}},
+      "then":{"required":["params"],"properties":{"params":{
+        "type":"object","required":["entry_id","mode","visible"],"additionalProperties":false,
+        "properties":{"entry_id":{"type":"string"},"visible":{"type":"boolean"},"mode":{"$ref":"#/$defs/SurfaceMode"}}
+      }}}
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "ui.set_command_tab"}}},
           {"required": ["event"], "properties": {"event": {"const": "ui.set_command_tab"}}}
         ]
@@ -776,6 +795,34 @@
           }
         }
       }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.get_appearance"}}},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "maxProperties": 0}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.set_theme"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {
+          "type": "object", "required": ["mode"], "additionalProperties": false,
+          "properties": {"mode": {"$ref": "#/$defs/ThemePreference"}}
+        }}
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.set_accent"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {
+          "type": "object", "required": ["hex"], "additionalProperties": false,
+          "properties": {"hex": {"anyOf": [{"$ref": "#/$defs/AccentHex"}, {"type": "null"}]}}
+        }}
+      }
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "app.appearance_changed"}}},
+      "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/AppearanceState"}}}
     },
     {
       "if": {"required": ["method"], "properties": {"method": {"const": "app.set_motion_mode"}}},
@@ -2314,13 +2361,361 @@
         "payload": {}
       }
     },
+    "ColorRef": {
+      "oneOf": [
+        {
+          "enum": [
+            "$canvas",
+            "$surface.island",
+            "$surface.elevated",
+            "$surface.inset",
+            "$surface.soft",
+            "$tint.soft",
+            "$tint.selected",
+            "$accent",
+            "$accent.fg",
+            "$accent.text",
+            "$border.hairline",
+            "$border.highlight",
+            "$text.primary",
+            "$text.secondary",
+            "$status.ok",
+            "$status.warning",
+            "$status.error"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "light": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"},
+            "dark": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"}
+          },
+          "required": ["light", "dark"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InteractionStyle": {
+      "type": "object",
+      "properties": {
+        "bg": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "border_color": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "text_color": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "elevation": {"anyOf": [{"enum": ["none", "card", "raised", "floating"]}, {"type": "null"}]},
+        "opacity": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
+        "translate_x": {"anyOf": [{"type": "number", "minimum": -4096, "maximum": 4096}, {"type": "null"}]},
+        "translate_y": {"anyOf": [{"type": "number", "minimum": -4096, "maximum": 4096}, {"type": "null"}]}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "NodeStyle": {
+      "type": "object",
+      "properties": {
+        "padding": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {"type": "number", "minimum": 0, "maximum": 4096},
+                {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 4096}, "minItems": 2, "maxItems": 2},
+                {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 4096}, "minItems": 4, "maxItems": 4}
+              ]
+            },
+            {"type": "null"}
+          ]
+        },
+        "margin": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {"type": "number", "minimum": -4096, "maximum": 4096},
+                {"type": "array", "items": {"type": "number", "minimum": -4096, "maximum": 4096}, "minItems": 2, "maxItems": 2},
+                {"type": "array", "items": {"type": "number", "minimum": -4096, "maximum": 4096}, "minItems": 4, "maxItems": 4}
+              ]
+            },
+            {"type": "null"}
+          ]
+        },
+        "gap": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "width": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "height": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "min_width": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "max_width": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "min_height": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "max_height": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 4096}, {"type": "null"}]},
+        "flex_grow": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 100}, {"type": "null"}]},
+        "flex_shrink": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 100}, {"type": "null"}]},
+        "position": {"anyOf": [{"enum": ["relative", "absolute"]}, {"type": "null"}]},
+        "top": {"anyOf": [{"type": "number", "minimum": -4096, "maximum": 4096}, {"type": "null"}]},
+        "right": {"anyOf": [{"type": "number", "minimum": -4096, "maximum": 4096}, {"type": "null"}]},
+        "bottom": {"anyOf": [{"type": "number", "minimum": -4096, "maximum": 4096}, {"type": "null"}]},
+        "left": {"anyOf": [{"type": "number", "minimum": -4096, "maximum": 4096}, {"type": "null"}]},
+        "overflow": {"anyOf": [{"enum": ["visible", "hidden"]}, {"type": "null"}]},
+        "bg": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "border_color": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "text_color": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "elevation": {"anyOf": [{"enum": ["none", "card", "raised", "floating"]}, {"type": "null"}]},
+        "opacity": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
+        "gradient": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {"from": {"$ref": "#/$defs/ColorRef"}, "to": {"$ref": "#/$defs/ColorRef"}, "angle_deg": {"type": "number", "minimum": -360, "maximum": 360}},
+              "required": ["from", "to", "angle_deg"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "radius": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {"type": "number", "minimum": 0, "maximum": 4096},
+                {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 4096}, "minItems": 4, "maxItems": 4}
+              ]
+            },
+            {"type": "null"}
+          ]
+        },
+        "border_width": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 128}, {"type": "null"}]},
+        "inner_highlight": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+        "hover": {"anyOf": [{"$ref": "#/$defs/InteractionStyle"}, {"type": "null"}]},
+        "active": {"anyOf": [{"$ref": "#/$defs/InteractionStyle"}, {"type": "null"}]},
+        "transition": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {"duration": {"enum": ["fast", "normal", "slow"]}, "easing": {"enum": ["ease", "spring"]}},
+              "required": ["duration", "easing"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "BarSegment": {
+      "type": "object",
+      "properties": {
+        "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "value": {"type": "number", "minimum": 0, "maximum": 1000000000},
+        "color": {"$ref": "#/$defs/ColorRef"}
+      },
+      "required": ["value", "color"],
+      "additionalProperties": false
+    },
+    "BarGroup": {
+      "type": "object",
+      "properties": {"label": {"type": "string"}, "series": {"type": "array", "items": {"$ref": "#/$defs/BarSegment"}, "minItems": 1, "maxItems": 256}},
+      "required": ["label", "series"],
+      "additionalProperties": false
+    },
+    "MeterItem": {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string"},
+        "value": {"type": "number", "minimum": 0, "maximum": 1},
+        "color": {"$ref": "#/$defs/ColorRef"},
+        "value_label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "reset": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      },
+      "required": ["title", "value", "color"],
+      "additionalProperties": false
+    },
+    "Chart": {
+      "description": "bar 各组 series 合计最多 256 项，由宿主校验。",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "chart"},
+            "variant": {"const": "ring"},
+            "key": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
+            "value": {"type": "number", "minimum": 0, "maximum": 1},
+            "color": {"$ref": "#/$defs/ColorRef"},
+            "ring_width": {"anyOf": [{"type": "number", "minimum": 1, "maximum": 128}, {"type": "null"}]},
+            "size": {"anyOf": [{"type": "number", "minimum": 1, "maximum": 4096}, {"type": "null"}]},
+            "value_label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "subtitle": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+          },
+          "required": ["kind", "variant", "value", "color"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "chart"},
+            "variant": {"const": "bar"},
+            "key": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
+            "groups": {"type": "array", "items": {"$ref": "#/$defs/BarGroup"}, "minItems": 1, "maxItems": 256},
+            "stacked": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            "height": {"anyOf": [{"type": "number", "minimum": 1, "maximum": 4096}, {"type": "null"}]},
+            "max_value": {"anyOf": [{"type": "number", "minimum": 1, "maximum": 1000000000}, {"type": "null"}]}
+          },
+          "required": ["kind", "variant", "groups"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "chart"},
+            "variant": {"const": "sparkline"},
+            "key": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
+            "points": {"type": "array", "items": {"type": "number", "minimum": -1000000000, "maximum": 1000000000}, "minItems": 2, "maxItems": 256},
+            "color": {"$ref": "#/$defs/ColorRef"},
+            "area": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            "height": {"anyOf": [{"type": "number", "minimum": 1, "maximum": 4096}, {"type": "null"}]}
+          },
+          "required": ["kind", "variant", "points", "color"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "chart"},
+            "variant": {"const": "meter"},
+            "key": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
+            "items": {"type": "array", "items": {"$ref": "#/$defs/MeterItem"}, "minItems": 1, "maxItems": 256}
+          },
+          "required": ["kind", "variant", "items"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "VectorCommand": {
+      "type": "object",
+      "properties": {
+        "fill": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "stroke": {"anyOf": [{"$ref": "#/$defs/ColorRef"}, {"type": "null"}]},
+        "stroke_width": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 128}, {"type": "null"}]},
+        "opacity": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {"const": "rect"},
+            "x": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "y": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "width": {"type": "number", "minimum": 1, "maximum": 4096},
+            "height": {"type": "number", "minimum": 1, "maximum": 4096}
+          },
+          "required": ["kind", "x", "y", "width", "height"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "round_rect"},
+            "x": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "y": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "width": {"type": "number", "minimum": 1, "maximum": 4096},
+            "height": {"type": "number", "minimum": 1, "maximum": 4096},
+            "radius": {"type": "number", "minimum": 0, "maximum": 4096}
+          },
+          "required": ["kind", "x", "y", "width", "height", "radius"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "circle"},
+            "cx": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "cy": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "r": {"type": "number", "minimum": 1, "maximum": 4096}
+          },
+          "required": ["kind", "cx", "cy", "r"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "arc"},
+            "cx": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "cy": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "r": {"type": "number", "minimum": 1, "maximum": 4096},
+            "start_deg": {"type": "number", "minimum": -360, "maximum": 360},
+            "end_deg": {"type": "number", "minimum": -360, "maximum": 360}
+          },
+          "required": ["kind", "cx", "cy", "r", "start_deg", "end_deg"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "line"},
+            "x1": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "y1": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "x2": {"type": "number", "minimum": -4096, "maximum": 4096},
+            "y2": {"type": "number", "minimum": -4096, "maximum": 4096}
+          },
+          "required": ["kind", "x1", "y1", "x2", "y2"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "polyline"},
+            "points": {
+              "type": "array",
+              "items": {"type": "array", "items": {"type": "number", "minimum": -4096, "maximum": 4096}, "minItems": 2, "maxItems": 2},
+              "minItems": 2,
+              "maxItems": 256
+            }
+          },
+          "required": ["kind", "points"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "polygon"},
+            "points": {
+              "type": "array",
+              "items": {"type": "array", "items": {"type": "number", "minimum": -4096, "maximum": 4096}, "minItems": 2, "maxItems": 2},
+              "minItems": 3,
+              "maxItems": 256
+            }
+          },
+          "required": ["kind", "points"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Vector": {
+      "description": "各指令 points 合计最多 256 项，由宿主校验。",
+      "type": "object",
+      "properties": {
+        "kind": {"const": "vector"},
+        "key": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
+        "width": {"type": "number", "minimum": 1, "maximum": 4096},
+        "height": {"type": "number", "minimum": 1, "maximum": 4096},
+        "view_box": {
+          "anyOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {"type": "number", "minimum": -4096, "maximum": 4096},
+                {"type": "number", "minimum": -4096, "maximum": 4096},
+                {"type": "number", "minimum": 1, "maximum": 4096},
+                {"type": "number", "minimum": 1, "maximum": 4096}
+              ],
+              "minItems": 4,
+              "maxItems": 4
+            },
+            {"type": "null"}
+          ]
+        },
+        "commands": {"type": "array", "items": {"$ref": "#/$defs/VectorCommand"}, "minItems": 0, "maxItems": 256}
+      },
+      "required": ["kind", "width", "height", "commands"],
+      "additionalProperties": false
+    },
     "UiNode": {
       "$comment": "递归分支先匹配 kind，再校验子节点。各分支原有的 kind 约束保持一致。",
       "oneOf": [
+        {"$ref": "#/$defs/Chart"},
+        {"$ref": "#/$defs/Vector"},
         {"if": {"required": ["kind"], "properties": {"kind": {"const": "row"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "row"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "reveal_on_hover": {"type": "boolean", "default": false},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "gap": {"type": ["string", "null"]},
@@ -2337,6 +2732,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "column"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "gap": {"type": ["string", "null"]},
             "align": {"type": ["string", "null"]},
@@ -2351,6 +2747,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "box"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "reveal_on_hover": {"type": "boolean", "default": false},
             "enter": {"enum": ["none", "fade", "slide_up", null]},
             "visible": {"type": ["boolean", "null"]},
@@ -2395,6 +2792,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "grid"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "grow": {"type": ["boolean", "null"]},
             "columns": {"type": "integer", "minimum": 1, "maximum": 4},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
@@ -2409,6 +2807,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "card"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "enter": {"enum": ["none", "fade", "slide_up", null]},
             "visible": {"type": ["boolean", "null"]},
             "height": {"type": ["number", "null"]},
@@ -2436,6 +2835,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "section"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "enter": {"enum": ["none", "fade", "slide_up", null]},
             "visible": {"type": ["boolean", "null"]},
             "title": {"type": "string"},
@@ -2506,6 +2906,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "text"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "shimmer": {"type": ["boolean", "null"]},
             "max_lines": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
             "selectable": {"type": ["boolean", "null"]},
@@ -2523,6 +2924,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "badge"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "pulse": {"type": ["boolean", "null"]},
             "action_id": {"type": ["string", "null"]},
             "payload": {},
@@ -2628,6 +3030,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "stat"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "label": {"type": "string"},
             "value": {"type": "string"},
             "unit": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -2642,6 +3045,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "progress"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "variant": {"enum": ["bar", "circle", null]},
             "value": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
             "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -2755,6 +3159,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "button"},
+            "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "menu_items": {"type": "array", "items": {"$ref": "#/$defs/MenuItem"}},
             "diff_action": {"enum": ["save", "discard"]},
             "diff_key": {"type": "string"},
@@ -2860,6 +3265,7 @@
             "active_id": {"type": ["string", "null"]},
             "select_action_id": {"type": "string", "pattern": "\\S"},
             "close_action_id": {"type": ["string", "null"], "pattern": "\\S"},
+            "reorder_action_id": {"type": ["string", "null"], "pattern": "\\S", "description": "标签拖排动作 ID，ui.action 载荷为 {id, target_id, ids}。"},
             "rename_action_id": {"type": ["string", "null"], "pattern": "\\S"},
             "add_action_id": {"type": ["string", "null"], "pattern": "\\S"},
             "add_tooltip": {"type": ["string", "null"], "default": "新建"},
@@ -3355,7 +3761,8 @@
       "properties": {"payload": {}},
       "required": ["payload"]
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "command_tab", "popover", "right_panel", "settings_section", "modal"]},
+    "SurfaceMode": {"enum":["card","panel","tab"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "header_tools", "command_tab", "popover", "right_panel", "settings_section", "modal"]},
     "ListItem": {
       "type": "object",
       "properties": {
@@ -3421,6 +3828,22 @@
       "additionalProperties": false,
       "required": ["theme"]
     },
+    "ThemePreference": {"enum": ["system", "light", "dark"]},
+    "AccentHex": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$", "maxLength": 7},
+    "AppearanceState": {
+      "$ref": "#/$defs/MotionPreferencePair",
+      "type": "object",
+      "properties": {
+        "theme_preference": {"$ref": "#/$defs/ThemePreference"},
+        "theme": {"enum": ["light", "dark"]},
+        "accent_hex": {"$ref": "#/$defs/AccentHex"},
+        "motion_mode": {"enum": ["crisp", "lively"]},
+        "reduce_motion": {"type": "boolean"},
+        "tokens": {"type": "object", "additionalProperties": {"type": "string"}}
+      },
+      "required": ["theme_preference", "theme", "accent_hex", "motion_mode", "reduce_motion", "tokens"],
+      "additionalProperties": false
+    },
     "MotionPreferencePair": {
       "oneOf": [
         {"properties": {"motion_mode": {"const": "crisp"}, "reduce_motion": {"const": true}}},
@@ -3460,6 +3883,11 @@
               "active": {"type": "boolean"}
             }
           }
+        },
+        "right_surface": {
+          "type":["object","null"],"additionalProperties":false,
+          "required":["plugin_id","entry_id","mode","visible"],
+          "properties":{"plugin_id":{"type":"string"},"entry_id":{"type":["string","null"]},"mode":{"$ref":"#/$defs/SurfaceMode"},"visible":{"type":"boolean"}}
         },
         "right_panel": {
           "type": "object",

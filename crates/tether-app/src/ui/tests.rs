@@ -193,6 +193,100 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn dark_islands_have_rounded_edges_and_reveal_grips_only_on_interaction(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        Theme::change(ThemeMode::Dark, None, cx);
+        super::Palette::new(true).apply(cx);
+    });
+    let handle = cx.open_window(size(px(1500.), px(640.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Command, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.load_test_right_panel(window, cx);
+            view.set_plugin_panel_open(true, cx);
+        })
+        .unwrap();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let chrome = visual.debug_bounds("window-chrome").unwrap();
+    let pill = visual.debug_bounds("rail-selection").unwrap();
+    let icon = visual.debug_bounds("rail-item:command").unwrap();
+    assert_eq!(pill.center(), icon.center());
+    assert!(pill.size.width > icon.size.width);
+    let p = super::Palette::new(true);
+    assert!(p.island_border.a <= 0.08);
+    for (selector, fill) in [
+        ("rail-island", p.rail_bg),
+        ("sidebar-island", p.sidebar_bg),
+        ("main-island", p.island_bg),
+        ("plugin-right-panel", p.island_bg),
+        ("plugin-tab:session:empty", p.surface_bg),
+        ("rail-selection", p.selected_bg()),
+    ] {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector}"));
+        visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let bounds = bounds.scale(scale);
+            let quads = window.painted_quads();
+            assert!(
+                quads
+                    .iter()
+                    .any(|q| q.bounds == bounds && q.background == fill.into()),
+                "{selector}"
+            );
+            assert!(
+                quads.iter().any(|q| q.bounds == bounds
+                    && q.border_color == p.island_border
+                    && q.corner_radii.top_left > px(0.).scale(scale)),
+                "{selector}"
+            );
+            assert!(
+                !quads.iter().any(|q| q.bounds.top() == bounds.top()
+                    && bounds.contains(&q.bounds.center())
+                    && q.bounds.size.height == px(1.).scale(scale)
+                    && !q.background.is_transparent()),
+                "{selector}"
+            );
+        });
+    }
+    visual.update(|window, _| {
+        let bounds = chrome.scale(window.scale_factor());
+        assert!(!window
+            .painted_quads()
+            .iter()
+            .any(|q| q.bounds == bounds && !q.background.is_transparent()));
+    });
+    for selector in ["sidebar-resize", "panel-resize"] {
+        let gap = visual.debug_bounds(selector).unwrap();
+        let visible = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                window.painted_quads().iter().any(|q| {
+                    gap.scale(scale).contains(&q.bounds.center())
+                        && q.bounds.size == size(px(3.), px(36.)).scale(scale)
+                        && !q.background.is_transparent()
+                })
+            })
+        };
+        assert!(!visible(&mut visual), "{selector}");
+        visual.simulate_mouse_move(
+            point(gap.center().x, gap.top() + px(60.)),
+            None,
+            Default::default(),
+        );
+        assert!(visible(&mut visual), "{selector}");
+        visual.simulate_mouse_move(chrome.center(), None, Default::default());
+        assert!(!visible(&mut visual), "{selector}");
+    }
+}
+
+#[gpui_kit::test]
 fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
@@ -587,9 +681,12 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
     let nav = visual.debug_bounds("settings-nav-general").unwrap();
     let scroll = visual.debug_bounds("settings-sections").unwrap();
     let sidebar = visual.debug_bounds("settings-sidebar").unwrap();
-    assert_eq!(sidebar.left(), px(super::RAIL_WIDTH));
-    assert_eq!(sidebar.size.width, px(super::SIDEBAR_WIDTH));
-    assert_eq!(scroll.left(), sidebar.right());
+    let island = visual.debug_bounds("sidebar-island").unwrap();
+    assert_eq!(island.left(), px(super::RAIL_WIDTH));
+    assert_eq!(island.size.width, px(super::SIDEBAR_WIDTH - super::GAP));
+    assert_eq!(sidebar.left(), island.left() + px(1.));
+    assert_eq!(sidebar.right(), island.right() - px(1.));
+    assert_eq!(scroll.left(), island.right() + px(super::GAP + 1.));
     assert!(scroll.size.width > px(350.));
     for (nav_selector, card_selector, expected) in [
         (
@@ -1072,4 +1169,39 @@ fn deletion_confirmation_blocks_reentry_and_releases_after_cancel_or_error(
                 .unwrap();
         }
     }
+}
+
+#[gpui_kit::test]
+fn hsb_drag_previews_locally_until_release(cx: &mut TestAppContext) {
+    use super::palette::{Palette, DEFAULT_ACCENT};
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(980.), px(900.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Settings, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let pad = visual.debug_bounds("accent-sb").unwrap();
+    let target = point(pad.left() + px(1.), pad.bottom() - px(1.));
+    visual.simulate_mouse_down(pad.center(), MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(target, MouseButton::Left, Default::default());
+    assert_eq!(
+        visual.update(|_, cx| Palette::current(cx).raw_accent),
+        DEFAULT_ACCENT
+    );
+    visual.simulate_mouse_up(target, MouseButton::Left, Default::default());
+    let committed = visual.update(|_, cx| Palette::current(cx).raw_accent);
+    assert!(committed < 0x040404, "{committed:06X}");
+    let hue = visual.debug_bounds("accent-hue").unwrap();
+    visual.simulate_click(hue.center(), Default::default());
+    visual.simulate_click(
+        point(pad.right() - px(1.), pad.top() + px(1.)),
+        Default::default(),
+    );
+    let cyan = visual.update(|_, cx| rgb(Palette::current(cx).raw_accent));
+    assert!(cyan.r < 0.02 && cyan.g > 0.98 && cyan.b > 0.98, "{cyan:?}");
+    let reset = visual.debug_bounds("accent-reset").unwrap();
+    visual.simulate_click(reset.center(), Default::default());
+    assert_eq!(
+        visual.update(|_, cx| Palette::current(cx).raw_accent),
+        0x111111
+    );
 }

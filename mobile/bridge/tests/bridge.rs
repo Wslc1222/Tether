@@ -1367,7 +1367,12 @@ async fn real_header_action_toggles_before_mount_and_task_dialog_round_trips() {
             fs::copy(src.join(file), dst.join(file)).unwrap();
         }
     }
-    let (host, mut relay, _) = start_remote_host(tmp.path()).await;
+    let (host, mut relay, workspace_id) = start_remote_host(tmp.path()).await;
+    host.push_app_state(tether_plugins::PluginAppState {
+        active_view: Some("command".into()),
+        active_workspace_id: Some(workspace_id),
+        ..Default::default()
+    });
     let hello = json!({"type":"auth.hello","device_id":"device","device_token":"local"});
     for conn in ["b", "a"] {
         phone_send(&mut relay, conn, hello.clone()).await;

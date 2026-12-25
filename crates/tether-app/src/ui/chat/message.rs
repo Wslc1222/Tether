@@ -32,7 +32,7 @@ use crate::{
 use super::super::{
     icon_button,
     markdown::{changed_file_target, FileSource},
-    palette::{tabular_numbers, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO},
+    palette::{tabular_numbers, RADIUS_CARD, RADIUS_CONTROL, RADIUS_MICRO},
     Palette, TetherWindow, ToastKind,
 };
 
@@ -191,14 +191,18 @@ impl<'a> Message<'a> {
                 |el| el.gap_2(),
             )
             .when(user_bubble, |el| {
-                el.max_w(px(560.))
-                    .rounded(RADIUS_DIALOG)
-                    .bg(palette.soft_bg)
-                    .px(px(13.))
-                    .py(px(12.))
-                    .text_size(px(14.))
-                    .line_height(px(19.))
-                    .text_color(palette.text_body)
+                crate::ui::raised(
+                    el.max_w(px(560.)),
+                    palette,
+                    16.,
+                    crate::ui::palette::Elevation::Card,
+                )
+                .bg(palette.selected_bg())
+                .px(px(13.))
+                .py(px(12.))
+                .text_size(px(14.))
+                .line_height(px(19.))
+                .text_color(palette.text_body)
             })
             .when(
                 compact || alert.is_some() || self.card_tone.is_some(),
@@ -864,8 +868,11 @@ impl TetherWindow {
                     .mx(px(-11.))
                     .px(px(11.))
                     .py_2()
-                    .rounded(RADIUS_CARD)
-                    .hover(|style| style.bg(palette.hover()));
+                    .map(|row| {
+                        crate::ui::raised(row, palette, 14., crate::ui::palette::Elevation::Card)
+                    })
+                    .bg(palette.surface_bg)
+                    .hover(|style| style.bg(palette.surface_bg.blend(palette.hover())));
             }
         }
         row.child(message.render(cx))

@@ -47,8 +47,11 @@ class WorkspaceDiff:
         self.hint = ""
         self.empty = ""
         self.slot = None
+        self.surface_mode = None
         self.tab_open: bool = False
         self.popover_visible = False
+        self.overview_category = "all"
+        self.overview_page = 0
         self.modes = {PANEL: "unified", TAB: "split", MODAL: "split"}
         self.soft_wrap = False
         self.query = ""
@@ -122,10 +125,18 @@ class WorkspaceDiff:
 
     def render(self) -> None:
         if self.popover_visible:
+            if self.overview_category != "all" and not ui.filter_by_category(self.changes, self.overview_category):
+                self.overview_category = "all"
+                self.overview_page = 0
+            _, total_pages = ui.overview_page_count(
+                self.repositories, self.expanded, self.overview_category,
+            )
+            self.overview_page = min(max(self.overview_page, 0), total_pages - 1)
             root = ui.overview(
                 self.name, self.repositories, self.changes, self.repo_id, self.expanded,
                 self.selected_path, self.dirty, self.empty, self.focus_workspace_id != self.loaded_workspace_id,
                 draft_protected=self.draft_protected, hint=self.hint, inspector=self.focus_view != "command",
+                category=self.overview_category, page=self.overview_page,
             )
             notify("ui.render", slot=POPOVER, root=root)
         if self.slot:
@@ -211,6 +222,8 @@ class WorkspaceDiff:
             self.query = self.repo_filter = self.repo_id = ""
             self.expanded.clear()
             self.file_groups.clear()
+            self.overview_category = "all"
+            self.overview_page = 0
             self.picker_open = False
             self.preview = None
         if self.repo_filter not in repositories or len(repositories) < 2:
@@ -350,6 +363,27 @@ class WorkspaceDiff:
             if ((self.slot or self.popover_visible) and session["workspace_id"] == self.active_id
                     and session["status"] in ("completed", "failed", "cancelled")):
                 self.refresh_at = time.monotonic() + 0.3
+        elif event == "ui.surface_changed":
+            if params.get("entry_id") != "toggle_diff":
+                return
+            mode = params.get("mode")
+            visible = bool(params.get("visible"))
+            if mode not in ("card", "panel", "tab"):
+                return
+            if visible:
+                self.surface_mode = mode
+                if mode == "card":
+                    self.popover_visible = True
+                    self.refresh(opening=True)
+                elif mode == "panel":
+                    self.prepare_slot(PANEL)
+                elif mode == "tab":
+                    self.tab_open = True
+                    self.prepare_slot(TAB)
+                    if self.tab_workspace is None:
+                        self.tab_workspace = self.workspace
+            elif self.surface_mode == mode:
+                self.surface_mode = None
         elif event == "ui.slot_state" and params["slot"] == POPOVER:
             if self.popover_visible != params["visible"]:
                 self.popover_visible = params["visible"]
@@ -373,6 +407,9 @@ class WorkspaceDiff:
                 if not self.popover_visible:
                     self.refresh_at = None
         elif event == "ui.action":
+            if params["action_id"] == "toggle_diff" and params.get("slot") in (PANEL, TAB):
+                # 宿主按上次形态直接展开面板或标签，挂载通知负责渲染，不能再打开摘要卡。
+                return
             if params["action_id"] == "toggle_diff" and params.get("slot", POPOVER) is None:
                 # 旧版无槽位顶栏动作仍按发起端的面板状态切换。
                 self.toggle_id += 1
@@ -398,6 +435,22 @@ class WorkspaceDiff:
         if action == "overview.close":
             self.popover_visible = False
             notify("ui.set_popover", open=False)
+            return
+        if action == "overview.category":
+            category = payload.get("value", "all")
+            if category in ui.CARD_CATEGORIES:
+                self.overview_category = category
+                self.overview_page = 0
+                self.render()
+            return
+        if action == "overview.page":
+            target = payload.get("page")
+            delta = payload.get("delta")
+            if isinstance(target, int) and not isinstance(target, bool):
+                self.overview_page = max(0, target)
+            elif isinstance(delta, int) and not isinstance(delta, bool):
+                self.overview_page = max(0, self.overview_page + delta)
+            self.render()
             return
         if action in ("overview.toggle", "diff.toggle"):
             expanded = self.expanded if action == "overview.toggle" else self.file_groups

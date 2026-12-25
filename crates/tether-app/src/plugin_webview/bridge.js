@@ -7,8 +7,13 @@ const send = window.webkit.messageHandlers.tetherPlugin.postMessage.bind(
 let nextId = 0;
 let initialization;
 let style;
+const beforeDeactivate = new Set();
+function registerGuard() {
+    send(JSON.stringify({ generation, page, kind: "guard", enabled: beforeDeactivate.size > 0 }));
+}
 
-function theme({ theme, css, motion_mode, reduce_motion }, notify) {
+function theme({ appearance, css }, notify) {
+    const { theme, motion_mode, reduce_motion } = appearance;
     const apply = () => {
         const root = document.documentElement;
         const previous = root.dataset.tetherTheme;
@@ -22,6 +27,9 @@ function theme({ theme, css, motion_mode, reduce_motion }, notify) {
             root.prepend(style);
         }
         style.textContent = css;
+        if (notify) {
+            window.dispatchEvent(new CustomEvent("appearancechange", { detail: appearance }));
+        }
         if (notify && previous !== theme) {
             window.dispatchEvent(new CustomEvent("themechange", { detail: { theme } }));
         }
@@ -74,6 +82,14 @@ Object.defineProperty(window, "tether", {
             });
         },
         invoke,
+        onBeforeDeactivate(handler) {
+            if (typeof handler !== "function") throw new TypeError("需要回调函数");
+            beforeDeactivate.add(handler);
+            registerGuard();
+            return () => {
+                if (beforeDeactivate.delete(handler)) registerGuard();
+            };
+        },
         subscribe(topics) {
             return invoke("events.subscribe", { topics });
         },
@@ -95,7 +111,11 @@ Object.defineProperty(window, "tether", {
 Object.defineProperty(window, "__tetherHostDeliver", {
     value(message) {
         if (message.generation !== generation || message.page !== page) return;
-        if (message.theme) {
+        if (message.flush !== undefined) {
+            const respond = ok => send(JSON.stringify({ generation, page, kind: "flushed", token: message.flush, ok }));
+            Promise.all([...beforeDeactivate].map(fn => Promise.resolve().then(() => fn())))
+                .then(results => respond(results.every(value => value !== false)), () => respond(false));
+        } else if (message.theme) {
             theme(message.theme, true);
         } else if (message.event) {
             for (const listener of [...(listeners.get(message.event) ?? [])]) {

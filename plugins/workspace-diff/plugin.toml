@@ -13,7 +13,9 @@ right_panel_width = 480
 
 [[entries.header_actions]]
 id = "toggle_diff"
+scope = "context"
 requires = ["workspace"]
+surfaces = ["card", "panel", "tab"]
 icon = "file-diff"
 label = "代码变更"
 mode = "popover"

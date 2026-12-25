@@ -1,5 +1,5 @@
 use crate::{
-    ui::{PluginSlot, SelectOption},
+    ui::{PluginSlot, SelectOption, SetSurfaceParams, SurfaceMode},
     PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,28 @@ fn default_popover_header() -> bool {
 }
 
 impl PluginManifest {
+    pub fn resolve_surface(
+        &self,
+        request: &SetSurfaceParams,
+    ) -> Result<&HeaderActionSpec, crate::RpcError> {
+        let mut matching = self.entries.header_actions.iter().filter(|action| {
+            request.entry_id.as_ref().is_none_or(|id| id == &action.id)
+                && action
+                    .surface_modes(&self.slots)
+                    .iter()
+                    .any(|mode| request.mode.is_none_or(|m| m == *mode))
+        });
+        let entry = matching
+            .next()
+            .ok_or_else(|| crate::RpcError::invalid_params("未声明该入口或形态"))?;
+        if matching.next().is_some() {
+            return Err(crate::RpcError::invalid_params(
+                "多个入口可用，请指定 entry_id",
+            ));
+        }
+        Ok(entry)
+    }
+
     pub fn webview_owns(&self, slot: PluginSlot) -> bool {
         self.webview
             .as_ref()
@@ -374,6 +396,14 @@ pub enum ContextRequirement {
     Runners,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionScope {
+    ViewLocal,
+    Context,
+    Global,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HeaderActionSpec {
     pub id: String,
@@ -384,6 +414,55 @@ pub struct HeaderActionSpec {
     pub placement: HeaderActionPlacement,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<ContextRequirement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ActionScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surfaces: Option<Vec<SurfaceMode>>,
+}
+
+impl HeaderActionSpec {
+    pub fn surface_modes(&self, slots: &[PluginSlot]) -> Vec<SurfaceMode> {
+        if let Some(modes) = &self.surfaces {
+            return modes.clone();
+        }
+        [SurfaceMode::Card, SurfaceMode::Panel, SurfaceMode::Tab]
+            .into_iter()
+            .filter(|mode| {
+                slots.contains(&mode.slot())
+                    && match mode {
+                        SurfaceMode::Card => self.mode == HeaderActionMode::Popover,
+                        _ => self.placement != HeaderActionPlacement::System,
+                    }
+            })
+            .collect()
+    }
+
+    pub fn explicit(&self) -> bool {
+        self.scope.is_some() || self.views.is_some() || self.surfaces.is_some()
+    }
+
+    pub fn accepts_view(&self, manifest: &PluginManifest, view: &str, accepts_tools: bool) -> bool {
+        if view == "bot_web"
+            || self
+                .views
+                .as_ref()
+                .is_some_and(|views| !views.iter().any(|v| v == view))
+        {
+            return false;
+        }
+        let local = view.strip_prefix("plugin:") == Some(manifest.id.as_str());
+        match self.scope {
+            Some(ActionScope::Global) => self.placement == HeaderActionPlacement::System,
+            Some(ActionScope::ViewLocal) => local,
+            None if self.placement == HeaderActionPlacement::System => true,
+            None if manifest.slots.contains(&PluginSlot::MainView) && self.requires.is_empty() => {
+                local
+            }
+            _ => view == "command" || (view.starts_with("plugin:") && accepts_tools),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for HeaderActionSpec {
@@ -399,10 +478,42 @@ impl<'de> Deserialize<'de> for HeaderActionSpec {
             placement: HeaderActionPlacement,
             #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
             requires: Option<Vec<ContextRequirement>>,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            scope: Option<ActionScope>,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            views: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            surfaces: Option<Vec<SurfaceMode>>,
         }
         let action = Action::deserialize(de)?;
         if action.placement == HeaderActionPlacement::System && action.requires.is_some() {
             return Err(serde::de::Error::custom("系统入口不能声明 requires"));
+        }
+        if action.scope == Some(ActionScope::Global)
+            && action.placement != HeaderActionPlacement::System
+        {
+            return Err(serde::de::Error::custom("global 仅用于系统入口"));
+        }
+        if action.views.as_ref().is_some_and(|views| {
+            views
+                .iter()
+                .enumerate()
+                .any(|(i, v)| v.trim().is_empty() || views[..i].contains(v))
+        }) {
+            return Err(serde::de::Error::custom("views 视图名不能为空或重复"));
+        }
+        if action.surfaces.as_ref().is_some_and(|modes| {
+            modes.is_empty()
+                || modes.iter().enumerate().any(|(i, m)| {
+                    modes[..i].contains(m)
+                        || (action.placement == HeaderActionPlacement::System
+                            && *m != SurfaceMode::Card)
+                })
+                || (action.mode == HeaderActionMode::Popover && !modes.contains(&SurfaceMode::Card))
+        }) {
+            return Err(serde::de::Error::custom(
+                "surfaces 必须非空、无重复且与入口模式一致",
+            ));
         }
         let requires = action.requires.unwrap_or_default();
         if requires
@@ -418,6 +529,9 @@ impl<'de> Deserialize<'de> for HeaderActionSpec {
             label: action.label,
             mode: action.mode,
             placement: action.placement,
+            scope: action.scope,
+            views: action.views,
+            surfaces: action.surfaces,
             requires,
         })
     }
@@ -558,7 +672,7 @@ pub(crate) fn read_manifest(
             ));
         }
     }
-    if slots.contains(&PluginSlot::MainHeader)
+    if (slots.contains(&PluginSlot::MainHeader) || slots.contains(&PluginSlot::HeaderTools))
         && (!slots.contains(&PluginSlot::MainView)
             || !manifest
                 .entries
@@ -567,7 +681,7 @@ pub(crate) fn read_manifest(
                 .is_some_and(|rail| rail.target == RailTarget::MainView))
     {
         return Err(ManifestError::Invalid(
-            "main_header 需要 main_view 槽位和指向 main_view 的 entries.rail",
+            "main_header / header_tools 需要 main_view 槽位和指向 main_view 的 entries.rail",
         ));
     }
 
@@ -729,13 +843,29 @@ pub(crate) fn read_manifest(
             "header_actions 最多 2 项，id 必须合法且唯一，icon 和 label 不能为空",
         ));
     }
-    if actions
-        .iter()
-        .any(|action| action.mode == HeaderActionMode::Popover)
-        != manifest.slots.contains(&PluginSlot::Popover)
+    for action in actions {
+        if action.scope == Some(ActionScope::ViewLocal) && !slots.contains(&PluginSlot::MainView) {
+            return Err(ManifestError::Invalid("view_local 需要 main_view"));
+        }
+        if action
+            .surfaces
+            .iter()
+            .flatten()
+            .any(|mode| !slots.contains(&mode.slot()))
+        {
+            return Err(ManifestError::Invalid("surfaces 缺少对应槽位"));
+        }
+    }
+    if actions.iter().any(|action| {
+        action.mode == HeaderActionMode::Popover
+            || action
+                .surfaces
+                .as_ref()
+                .is_some_and(|m| m.contains(&SurfaceMode::Card))
+    }) != manifest.slots.contains(&PluginSlot::Popover)
     {
         return Err(ManifestError::Invalid(
-            r#"popover 槽位和 mode = "popover" 的 header_actions 必须同时声明"#,
+            r#"popover 槽位和浮卡入口必须同时声明"#,
         ));
     }
 

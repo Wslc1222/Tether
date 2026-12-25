@@ -6,12 +6,14 @@ entry = "python3 -B main.py"
 description = "在右侧面板与指挥台标签页中预览工作区及会话文件，支持代码、文档、图片、PDF、音视频、表格、归档与 Quick Look 兜底。"
 icon = "file-text"
 subscribe = ["workspaces", "sessions", "focus"]
-slots = ["right_panel", "command_tab"]
+slots = ["popover", "right_panel", "command_tab"]
 right_panel_width = 500
 
 [[entries.header_actions]]
 id = "toggle_preview"
+scope = "context"
 requires = ["workspace"]
+surfaces = ["card", "panel", "tab"]
 icon = "file-text"
 label = "文件预览"
 mode = "action"

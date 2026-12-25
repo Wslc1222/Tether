@@ -994,6 +994,7 @@ def call_tool(app, params, reply=None):
                     group_id, topic_id, idempotency_key, requester_id, requester_name,
                     title, summary, options, allow_freeform,
                 )
+                app.group_changed(group_id)
                 payload = {
                     "decision_id": decision["decision_id"],
                     "group_id": group_id,

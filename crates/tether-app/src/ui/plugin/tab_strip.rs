@@ -46,7 +46,8 @@ impl PluginRenderer<'_, '_> {
                 .as_ref()
                 .map(|_| strip.add_tooltip.as_deref().unwrap_or("新建")),
             grow: strip.grow.unwrap_or(true),
-            max_width: strip.tab_max_width.unwrap_or(200.),
+            max_width: strip.tab_max_width.unwrap_or(210.),
+            reorder_from: strip.reorder_action_id.as_ref().map(|_| 0),
         };
         let origin = self.slot.origin();
         let plugin = self.plugin.to_owned();
@@ -56,6 +57,25 @@ impl PluginRenderer<'_, '_> {
                 TabAction::Select(id) => (Some(&actions.select_action_id), Some(id)),
                 TabAction::Rename(id) => (actions.rename_action_id.as_ref(), Some(id)),
                 TabAction::Close(id) => (actions.close_action_id.as_ref(), Some(id)),
+                TabAction::Reorder { from, to } => {
+                    if let Some(action) = &actions.reorder_action_id {
+                        let mut ids = actions
+                            .items
+                            .iter()
+                            .map(|item| item.id.clone())
+                            .collect::<Vec<_>>();
+                        crate::ui::tab_strip::reorder(&mut ids, from, to, String::as_str);
+                        view.plugin_action(
+                            &plugin,
+                            action,
+                            json!({"id":from,"target_id":to,"ids":ids}),
+                            origin,
+                            |_| {},
+                            cx,
+                        );
+                    }
+                    return;
+                }
                 TabAction::Add => (actions.add_action_id.as_ref(), None),
             };
             let Some(action) = action else { return };

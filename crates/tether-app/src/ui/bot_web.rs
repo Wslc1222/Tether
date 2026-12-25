@@ -3,7 +3,6 @@ use std::{collections::HashMap, env, rc::Rc, time::Duration};
 
 use gpui_kit::{
     base::async_util::{unbounded, Sender},
-    prelude::FluentBuilder as _,
     *,
 };
 #[cfg(target_os = "macos")]
@@ -33,7 +32,7 @@ use crate::{
 
 #[cfg(target_os = "macos")]
 use super::{
-    bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette, status_dot,
+    bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette,
     toast::ToastKind, CHROME_TOP,
 };
 use super::{TetherWindow, View};
@@ -92,6 +91,7 @@ mod tests {
 
 pub(super) struct BotWebState {
     selected: Option<String>,
+    order: Vec<String>,
     #[cfg(target_os = "macos")]
     preview_url: Option<String>,
     #[cfg(target_os = "macos")]
@@ -112,6 +112,7 @@ struct BotPage {
 impl BotWebState {
     pub(super) fn new() -> Self {
         Self {
+            order: Vec::new(),
             #[cfg(not(test))]
             selected: {
                 let defaults = NSUserDefaults::standardUserDefaults();
@@ -390,10 +391,23 @@ impl TetherWindow {
         cx.notify();
     }
 
-    pub(super) fn bot_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn bot_web_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, Div) {
         let palette = Palette::current(cx);
         let manager = self.bridge.manager();
-        let bots: Vec<_> = self.bridge.web_bots().collect();
+        let mut bots: Vec<_> = self.bridge.web_bots().collect();
+        self.bot_web
+            .order
+            .retain(|id| bots.iter().any(|(bot, _)| bot.id == *id));
+        for (bot, _) in &bots {
+            if !self.bot_web.order.iter().any(|id| bot.id == *id) {
+                self.bot_web.order.push(bot.id.to_string());
+            }
+        }
+        bots.sort_by_key(|(bot, _)| self.bot_web.order.iter().position(|id| bot.id == *id));
         let selected = self.selected_web_bot();
         let page = selected.as_ref().and_then(|bot| {
             let url = manager?.web_url(bot.id.as_ref())?;
@@ -480,50 +494,46 @@ impl TetherWindow {
                 let _ = overlay.update(cx, |v, cx| v.set_overlay_open("web-more", *open, cx));
             });
 
-        let (sessions_icon, sessions_label) = if self.web_sessions_collapsed {
-            (AppIcon::PanelLeftOpen, "展开会话栏")
-        } else {
-            (AppIcon::PanelLeftClose, "收起会话栏")
-        };
-        let choices = bots
-            .into_iter()
-            .map(|(bot, state)| {
-                let id = bot.id.to_string();
-                let choice_id = SharedString::from(format!("web-choice/{id}"));
-                let active = selected.as_ref().is_some_and(|selected| selected.id == id);
-                let (_, color) = connection_appearance(state, cx);
-                let tooltip = bot_web_bridge_tooltip(state);
-                let button = Button::new(SharedString::from(id.clone()))
-                    .h(px(26.))
-                    .px(px(10.))
-                    .text_size(px(12.5))
-                    .flex_shrink_0()
-                    .label(bot.display_name.to_string())
-                    .when(state != BotConnectionState::Disconnected, |button| {
-                        button.child(status_dot(color))
-                    })
-                    .accessibility_label(format!("{}，{tooltip}", bot.display_name))
-                    .tooltip(tooltip)
-                    .tooltip_placement(Placement::Left)
-                    .toggled(active)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !active {
-                            view.select_bot_web(&id, window, cx);
-                        }
-                    }));
-                quiet_button(
-                    button,
-                    choice_id,
-                    if active {
-                        (palette.soft_bg, palette.text_primary)
-                    } else {
-                        (transparent_black(), palette.text_secondary)
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .collect::<Vec<_>>();
+        let choices = super::tab_strip::TabStrip {
+            items: bots
+                .iter()
+                .map(|(bot, state)| {
+                    let (_, color) = connection_appearance(*state, cx);
+                    super::tab_strip::Tab {
+                        id: bot.id.as_ref(),
+                        label: bot.display_name.as_ref(),
+                        tooltip: format!(
+                            "{} · {}",
+                            bot.display_name,
+                            bot_web_bridge_tooltip(*state)
+                        ),
+                        dot: Some((color, false)),
+                        icon: None,
+                        badge: self
+                            .unread_bot_webs
+                            .contains(bot.id.as_ref())
+                            .then_some(("", palette.unread_dot)),
+                        close: None,
+                    }
+                })
+                .collect(),
+            active_id: selected.as_ref().map(|bot| bot.id.as_ref()),
+            add_tooltip: None,
+            grow: true,
+            max_width: 210.,
+            reorder_from: Some(0),
+        }
+        .render("web-bots".into(), window, cx, |view, action, window, cx| {
+            use super::tab_strip::TabAction;
+            match action {
+                TabAction::Select(id) => view.select_bot_web(id, window, cx),
+                TabAction::Reorder { from, to } => {
+                    super::tab_strip::reorder(&mut view.bot_web.order, from, to, String::as_str);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
         let return_home = off_entry.then(|| {
             let button = Button::new("web-return-home")
                 .h(px(26.))
@@ -552,26 +562,8 @@ impl TetherWindow {
             .h(px(CHROME_TOP))
             .min_w_0()
             .flex_shrink_0()
-            .gap(px(12.))
-            .px_2()
-            .pl(px(if self.web_sessions_collapsed { 24. } else { 8. }))
-            .border_b_1()
-            .border_color(palette.hairline)
+            .gap_2()
             .text_color(palette.text_secondary)
-            .child(
-                web_button("toggle-web-sessions", sessions_icon, sessions_label)
-                    .toggled(self.web_sessions_collapsed)
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_web_sessions(cx))),
-            )
-            .child(
-                h_flex()
-                    .id("web-bots")
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .children(choices),
-            )
             // 原生网页位于 GPUI 之上，工具条保留可点击的瞬态反馈。
             .children(self.toast_element(true, window, cx))
             .child(
@@ -620,11 +612,16 @@ impl TetherWindow {
             self.bot_web.hide(window, View::BotWeb);
             div().flex_1().min_h_0().into_any_element()
         } else if let Some(page) = page {
-            canvas(|_, _, _| (), move |bounds, (), _, _| page.show(bounds))
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .into_any_element()
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    page.show(bounds.intersect(&window.content_mask().bounds))
+                },
+            )
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .into_any_element()
         } else {
             self.bot_web.hide(window, self.view.clone());
             let message =
@@ -645,14 +642,21 @@ impl TetherWindow {
                 .into_any_element()
         };
 
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(palette.canvas_bg)
-            .child(toolbar)
-            .child(content)
+        (
+            toolbar,
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(palette.island_bg)
+                .child(
+                    super::browser_header(palette)
+                        .debug_selector(|| "bot-tabs".into())
+                        .child(choices),
+                )
+                .child(content),
+        )
     }
 }
 
