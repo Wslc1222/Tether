@@ -9,7 +9,7 @@
   <body>
     <header>
       <div class="brand"><i></i>Tether <small>Android 远控端</small></div>
-      <div class="tools"><button id="theme"></button><button id="pure" title="全屏纯手机模式"></button></div>
+      <div class="tools"><button id="pure" title="全屏纯手机模式"></button></div>
     </header>
     <main>
       <section id="stage">
@@ -20,7 +20,7 @@
           <h1>浮空底栏工作台</h1>
           <b>V2</b>
         </div>
-        <p>右滑切换会话，底栏直达任务与插件。<br />轻点下方场景，在手机里试用。</p>
+        <p>右滑展开当前页面的抽屉。<br />点选场景，直接试用对应操作。</p>
         <section id="scenes"></section>
         <div class="links">
           <button id="reset">重置演示</button><a href="app.html" target="_blank" rel="noopener">独立打开</a>
@@ -32,16 +32,14 @@
     <script src="ui.js"></script>
     <script>
       const scenes = [
-        ['drawer', 'sidebar', '会话抽屉', '左滑关闭，点工作区 + 新建'],
-        ['new', 'new', '一句话新建', '横滑参数，点输入框收起底栏'],
-        ['context', 'sliders', '会话上下文', '点击标题查看用量、调整模型'],
-        ['quick', 'shield', '跨会话快批', '留在当前对话处理命令'],
-        ['tasks', 'layers', '任务流', '右滑批准，左滑拒绝'],
-        ['question', 'help', '多步提问', '选择选项或输入自定义回答'],
-        ['steer', 'pulse', '运行中插话', '发送插话或随时停止'],
-        ['plugins', 'pin', '插件钉选', '最多两个，长按底栏图标移除'],
-        ['agent-group', 'users', '智能体群聊', '横滑话题，切换后发送消息'],
-        ['workspace-diff', 'diff', '代码变更', '选文件，带入对话审阅'],
+        ['chat', 'sidebar', '对话 · 工作区与会话', '搜索历史，短滑管理，点工作区 + 新建'],
+        ['tasks', 'layers', '待办 · 筛选与审批', '按状态、范围、来源筛选，滑卡批复'],
+        ['agent-group', 'users', '群聊 · 跨工作区协作', '切群、建话题，点成员回填 @'],
+        ['workspace-diff', 'diff', 'Diff · 多仓库审阅', '筛未审阅文件，带入对应仓库对话'],
+        ['file-preview', 'file', '文件 · 目录树', '搜索文件名，展开目录切换预览'],
+        ['usage-panel', 'gauge', '用量 · 调用与 Token', '调整周期、执行器和工作区'],
+        ['plugins', 'grid', '插件 · 钉选管理', '最多钉选两个，长按底栏图标取消'],
+        ['hosts', 'server', '主机 · 设备与设置', '切换主机、配对，查看额度与调整权限和主题'],
       ]
       const frame = $('iframe')
       let dark = false
@@ -58,8 +56,6 @@
       function setTheme(value) {
         dark = value
         document.body.classList.toggle('dark', dark)
-        $('#theme').innerHTML = icon(dark ? 'sun' : 'moon') + '<span>' + (dark ? '浅色' : '深色') + '</span>'
-        $('#theme').title = dark ? '切换浅色' : '切换深色'
         $('a').href = 'app.html' + (dark ? '#dark' : '')
       }
       function fit() {
@@ -78,10 +74,6 @@
         document.body.classList.toggle('pure')
         fit()
         scrollTo(0, 0)
-      }
-      $('#theme').onclick = () => {
-        setTheme(!dark)
-        frame.contentWindow.postMessage({ theme: dark }, '*')
       }
       $('#pure').onclick = $('#exit').onclick = toggle
       $('#scenes').onclick = (e) => {

@@ -2,7 +2,7 @@
 const state = {
   activeHostId: 'mbp-studio',
   activeSessionId: 'sess-reconnect',
-  globalPermission: 'native',
+  globalPermission: 'cli_default',
   hosts: [
     {
       id: 'mbp-studio',
@@ -125,24 +125,10 @@ const state = {
     },
   ],
   permissions: [
-    {
-      id: 'native',
-      label: '跟随 CLI 原生',
-      short: '原生',
-      desc: '危险写操作和外部命令弹窗审批',
-    },
-    {
-      id: 'readonly',
-      label: '只读模式',
-      short: '只读',
-      desc: '仅允许读取文件与分析，禁止落盘',
-    },
-    {
-      id: 'auto',
-      label: '自动执行',
-      short: '自动',
-      desc: '工作区白名单内自动放行，提速迭代',
-    },
+    { id: 'cli_default', label: '跟随 CLI 原生' },
+    { id: 'read_only', label: '只读' },
+    { id: 'auto_execute', label: '自动执行' },
+    { id: 'full_access', label: '完全访问' },
   ],
   sessions: [
     {
@@ -153,8 +139,9 @@ const state = {
       runnerId: 'codex',
       model: 'GPT-5.4',
       effort: '高',
-      permission: 'native',
+      permission: 'cli_default',
       status: 'done',
+      notification: true,
       progress: 100,
       pendingApproval: null,
       pendingQuestion: null,
@@ -233,7 +220,7 @@ const state = {
       runnerId: 'agy',
       model: 'Gemini 3.1 Pro',
       effort: '极高',
-      permission: 'auto',
+      permission: 'auto_execute',
       status: 'running',
       progress: 64,
       pendingApproval: null,
@@ -280,7 +267,7 @@ const state = {
       runnerId: 'codex',
       model: 'GPT-5.4',
       effort: '高',
-      permission: 'native',
+      permission: 'cli_default',
       status: 'approval',
       progress: 78,
       pendingApproval: {
@@ -326,7 +313,7 @@ const state = {
       runnerId: 'agy',
       model: 'Gemini 3.1 Pro',
       effort: '极高',
-      permission: 'auto',
+      permission: 'auto_execute',
       status: 'question',
       progress: 64,
       pendingApproval: null,
@@ -364,8 +351,9 @@ const state = {
       runnerId: 'agy',
       model: 'Gemini Neon',
       effort: '中',
-      permission: 'native',
+      permission: 'cli_default',
       status: 'done',
+      notification: true,
       progress: 100,
       pendingApproval: null,
       pendingQuestion: null,
@@ -411,7 +399,7 @@ const state = {
       runnerId: 'claude',
       model: 'Sonnet 4.6',
       effort: '高',
-      permission: 'readonly',
+      permission: 'read_only',
       status: 'idle',
       progress: 100,
       pendingApproval: null,
@@ -450,8 +438,9 @@ const state = {
       runnerId: 'agy',
       model: 'Gemini Neon',
       effort: '中',
-      permission: 'native',
+      permission: 'cli_default',
       status: 'done',
+      notification: true,
       progress: 100,
       pendingApproval: null,
       pendingQuestion: null,
@@ -513,11 +502,11 @@ const state = {
     },
     {
       id: 'usage-panel',
-      name: '用量面板',
+      name: '用量分析',
       shortName: '用量',
       icon: 'gauge',
-      desc: 'Codex / Antigravity 配额与消耗趋势',
-      badge: '62% 剩余',
+      desc: '调用趋势与 Token 消耗明细',
+
       accent: '#F59E0B',
       pinned: false,
     },
@@ -533,7 +522,6 @@ const state = {
     },
   ],
   agentGroup: {
-    topic: 'Tether Android 交互重塑',
     members: [
       {
         id: 'planner',
@@ -588,7 +576,7 @@ const state = {
         role: 'Lead',
         color: '#6366F1',
         time: '11:16',
-        text: '@你 切网压测用 200 并发还是 1000 并发？请在任务流确认参数。',
+        text: '@你 切网压测用 200 并发还是 1000 并发？请在待办确认参数。',
       },
       {
         id: 'ag2',
@@ -602,6 +590,7 @@ const state = {
   },
   diffs: [
     {
+      repo: 'Tether',
       file: 'mobile/bridge/src/transport.rs',
       add: 42,
       del: 11,
@@ -650,6 +639,7 @@ const state = {
       ],
     },
     {
+      repo: 'Tether',
       file: 'mobile/PROTOCOL.md',
       add: 14,
       del: 2,
@@ -674,7 +664,8 @@ const state = {
       ],
     },
     {
-      file: 'mobile/relay/tests/frame_limit.rs',
+      repo: 'mobile-relay',
+      file: 'tests/frame_limit.rs',
       add: 38,
       del: 4,
       status: 'A',
@@ -709,9 +700,55 @@ const state = {
         },
       ],
     },
+    {
+      repo: 'Tether',
+      file: 'mobile/bridge/src/probe_old.rs',
+      status: 'D',
+      add: 0,
+      del: 22,
+      hunks: [
+        { type: 'hunk', text: '@@ -1,22 +0,0 @@' },
+        { type: 'del', text: '-pub const TIMEOUT_SECS: u64 = 15;' },
+        { type: 'del', text: '-pub fn reset_cursor() {' },
+        { type: 'del', text: '-    cursor.clear();' },
+        { type: 'del', text: '-}' },
+      ],
+    },
+    {
+      repo: 'mobile-relay',
+      file: 'src/ws.rs',
+      status: 'M',
+      add: 17,
+      del: 6,
+      hunks: [
+        { type: 'hunk', text: '@@ -33,6 +33,9 @@ relay_message' },
+        { type: 'ctx', text: ' pub async fn handle(frame: Frame) {' },
+        { type: 'del', text: '-    forward(frame).await;' },
+        { type: 'add', text: '+    if frame.len() > MAX_FRAME_BYTES {' },
+        { type: 'add', text: '+        return reject(frame);' },
+        { type: 'add', text: '+    }' },
+        { type: 'add', text: '+    forward(frame).await;' },
+        { type: 'ctx', text: ' }' },
+      ],
+    },
+    {
+      repo: 'mobile-relay',
+      file: 'tests/legacy_ping.rs',
+      status: 'D',
+      add: 0,
+      del: 16,
+      hunks: [
+        { type: 'hunk', text: '@@ -1,16 +0,0 @@' },
+        { type: 'del', text: '-#[test]' },
+        { type: 'del', text: '-fn ping_once() {' },
+        { type: 'del', text: '-    assert!(ping().is_ok());' },
+        { type: 'del', text: '-}' },
+      ],
+    },
   ],
   files: [
     {
+      workspace: 'Tether',
       path: 'mobile/PROTOCOL.md',
       size: '32.8 KB',
       lang: 'markdown',
@@ -720,6 +757,7 @@ const state = {
         '# Tether Mobile LAN, Relay & Client Protocol (v1)\n\n1. 手机优先尝试已固定证书的局域网直连（超时 3000ms）。\n2. 不可用时自动回退自建中继，复用 last_seq 游标不丢帧。\n3. 单帧严格限制 8 MiB，中继零业务明文落盘。',
     },
     {
+      workspace: 'Tether',
       path: 'mobile/bridge/src/transport.rs',
       size: '6.4 KB',
       lang: 'rust',
@@ -728,12 +766,49 @@ const state = {
         'pub const LAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3000);\n\npub struct TransportCoordinator {\n    pub host_id: String,\n    pub cursor: ReplayCursor,\n    pub prefer_lan: bool,\n}',
     },
     {
+      workspace: 'Tether',
       path: 'ARCHITECTURE.md',
       size: '18.2 KB',
       lang: 'markdown',
       updated: '2 小时前',
       content:
         '# Tether 架构设计\n\n- tether-core：零 UI 依赖会话状态机与事件总线\n- tether-bots：Dot / Grok Bot 适配器\n- tether-plugins：声明式 UI + 子进程隔离宿主\n- tether-app：GPUI 极简桌面宿主',
+    },
+    {
+      workspace: 'mobile-relay',
+      path: 'src/ws.rs',
+      size: '5.1 KB',
+      lang: 'rust',
+      updated: '15 分钟前',
+      content:
+        'pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;\n\npub async fn handle(frame: Frame) {\n    if frame.len() > MAX_FRAME_BYTES {\n        return reject(frame);\n    }\n    forward(frame).await;\n}',
+    },
+    {
+      workspace: 'mobile-relay',
+      path: 'tests/frame_limit.rs',
+      size: '1.2 KB',
+      lang: 'rust',
+      updated: '刚刚',
+      content:
+        '#[tokio::test]\nasync fn rejects_large_frames() {\n    let payload = vec![0; MAX_FRAME_BYTES + 1];\n    assert!(send_frame(payload).await.is_err());\n}',
+    },
+    {
+      workspace: 'docs',
+      path: 'guides/pairing.md',
+      size: '2.5 KB',
+      lang: 'markdown',
+      updated: '昨天',
+      content:
+        '# 配对新设备\n\n在手机「主机」页选择扫码配对，用手机扫描桌面端显示的配对码。\n\n配对成功后，设备列表会显示连接方式和延迟。',
+    },
+    {
+      workspace: 'docs',
+      path: 'PLUGIN_CONTRACT.md',
+      size: '8.2 KB',
+      lang: 'markdown',
+      updated: '昨天',
+      content:
+        '# 插件协议 v3\n\n- 插件进程独立运行。\n- 宿主负责渲染声明式视图。\n- 远端仅接收经过授权的界面。',
     },
   ],
   quickPrompts: [
@@ -755,3 +830,44 @@ const state = {
     },
   ],
 }
+
+// 每个话题有独立的消息、未读标志与草稿键。
+const rooms = [
+  ['Tether', 'Tether 迭代', ['Android 重构', '交互验收', '桌面端同步']],
+  ['Tether', '插件研发', ['插件协议', 'WebView 预览']],
+  ['mobile-relay', '中继研发', ['心跳压测', '弱网回退']],
+  ['mobile-relay', '部署值班', ['节点巡检', '灰度发布']],
+  ['docs', '文档协作', ['配对指南', '接口校对']],
+  ['docs', '版本发布', ['更新日志', '发布检查']],
+].map(([workspace, name, titles], id) => ({
+  workspace,
+  name,
+  id,
+  members: id % 2 ? state.agentGroup.members.slice(1) : state.agentGroup.members,
+  topics: titles.map((title, i) => ({
+    title,
+    unread: (id === 0 && i === 1) || (id === 2 && i === 0) || (id === 4 && i === 1),
+    list:
+      id === 0 && i === 0
+        ? state.agentGroup.messages
+        : [
+            {
+              ...state.agentGroup.messages[id % 2],
+              text: '「' + title + '」本轮改动已整理好，讨论范围限定在 ' + workspace + '。',
+            },
+            { ...state.agentGroup.messages[2], text: '我来核对这次的变更。@你 有需要优先验证的场景吗？' },
+          ],
+  })),
+}))
+
+// 演示账本与会话树分离，清除通知不会改写历史消耗。
+const ledger = state.sessions.map((s, index) => ({
+  workspace: s.workspace,
+  hostId: s.hostId,
+  runner: s.runnerId,
+  title: s.title,
+  days: Array.from({ length: 30 }, (_, i) => {
+    const calls = ((i * 17 + index * 13 + i * index * 7 + i * i * 3) % 47) + 4
+    return { calls, tokens: calls * (285 + ((index * 73 + i * 17) % 301)) }
+  }),
+}))

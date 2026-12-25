@@ -99,6 +99,7 @@ function formatInline(s) {
     .replace(/\*([^*]+)\*/g, '<em>$1</em>')
 }
 const strokes = {
+  unmarked: 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0',
   sidebar: 'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16M5.8 8H6m-.2 4H6',
   new: 'M12 4H6Q3 4 3 7V18Q3 21 6 21H17Q20 21 20 18V12M10 14L11 10L19 2L22 5L14 13Z',
   more: 'M5 12h.1M12 12h.1M19 12h.1',

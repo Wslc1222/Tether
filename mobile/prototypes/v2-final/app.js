@@ -2,29 +2,10 @@ const phone = $('#phone'),
   canvas = $('main'),
   feed = $('#feed'),
   drawer = $('#drawer'),
-  composer = $('#composer'),
-  nav = $('nav')
-const { hosts, plugins, runners, workspaces, permissions, sessions, agentGroup, diffs, files, quickPrompts } =
+  composer = $('#composer')
+const { hosts, plugins, runners, workspaces, permissions, sessions, diffs, files, quickPrompts } =
   state
 const [group, diff, usage, preview] = plugins.map((p) => p.id)
-const topics = [
-  { title: 'Android 迭代', list: agentGroup.messages },
-  ...['网络与中继', '验收记录', '插件设计', '版本发布'].map((title, i) => ({
-    title,
-    unread: i < 2,
-    list: [
-      {
-        ...agentGroup.messages[i % 3],
-        text: [
-          '中继节点已部署。等待下一轮心跳延迟数据。',
-          '切换到 5G 后检查是否漏帧，已覆盖 4 台设备。',
-          '钉选后保留插件的独立入口，支持长按移除。',
-          '发布前还需要确认灰度名单。',
-        ][i],
-      },
-    ],
-  })),
-]
 const questions = [
   { text: '压测并发上限设为多少？', choices: ['200 并发（推荐）', '1000 并发'] },
   { text: '本轮压测持续多久？', choices: ['5 分钟', '15 分钟', '30 分钟'] },
@@ -38,16 +19,11 @@ const statusLabel = {
   stopped: '已停止',
 }
 const labels = { workspace: '工作区', model: '执行器与模型', effort: '思考深度', permission: '权限模式' }
-const names = { chat: '对话', tasks: '任务流', plugins: '插件', hosts: '主机' }
+const names = { chat: '对话', tasks: '待办', plugins: '插件', hosts: '主机' }
 const panelIcons = { chat: 'chat', tasks: 'layers', plugins: 'grid', hosts: 'server' }
-const gateSeed = sessions.find((s) => s.pendingApproval),
-  questionSeed = sessions.find((s) => s.pendingQuestion)
-const seeds = structuredClone({
-  approve: gateSeed,
-  question: questionSeed,
-  steer: sessions[1],
-  home: sessions[0],
-})
+let room = rooms[0],
+  repo = diffs[0].repo,
+  unreviewed = false
 let page = 'chat',
   topic = 0,
   change = 0,
@@ -75,7 +51,7 @@ const isLive = (s) => ['running', 'approval', 'question'].includes(s.status)
 const pinned = () => plugins.filter((p) => p.pinned)
 const plugin = (id) => plugins.find((p) => p.id === id)
 const runner = (s) => runners.find((r) => r.id === s.runnerId)
-const key = () => (page === 'chat' ? current()?.id : page === group ? 'topic' + topic : page)
+const key = () => (page === 'chat' ? current()?.id : page === group ? 'topic-' + room.id + '-' + topic : page)
 const dark = () => document.documentElement.dataset.theme === 'dark'
 const badge = '<i class="badge"></i>',
   dot = '<i class="dot"></i>'
@@ -102,7 +78,6 @@ function toast(text) {
 function theme(value) {
   document.documentElement.dataset.theme = value ? 'dark' : 'light'
   if (parent !== window) parent.postMessage({ theme: value }, '*')
-  if (drawerOpen) drawerFooter()
   if (page === 'hosts') $('#appearance').innerHTML = themeButton()
 }
 function themeButton() {
@@ -111,38 +86,168 @@ function themeButton() {
 function status(s) {
   return `<small class="state ${s.status}">${isLive(s) ? dot : ''}${statusLabel[s.status]}${s.status === 'running' ? ' · ' + s.progress + '%' : ''}</small>`
 }
-function sessionRow(s, hot = false) {
-  return `<div class="session ${s === current() ? 'selected' : ''}">
- ${b('session:' + s.id, `<span class="truncate">${esc(s.title)}</span>${hot ? `<small>${s.workspace} ${status(s)}</small>` : ''}`, 'session-link')}
- ${ib('more:' + s.id, 'more', '会话操作', 'more')}</div>`
+const drawerNames = {
+  chat: '工作区与历史会话',
+  tasks: '待办筛选与工作区范围',
+  [group]: '跨工作区群聊与话题',
+  [diff]: '变更文件与仓库',
+  [preview]: '工作区文件树',
+  [usage]: '用量分析范围',
+}
+const searches = { chat: '搜索会话或工作区', [group]: '搜索群聊、话题或工作区', [preview]: '搜索文件名或路径' }
+const workspaceOptions = ['全部', ...workspaces.map((w) => w.id)]
+const taskOptions = {
+  status: ['状态', ['全部待办', '待审批', '待回答', '运行中', '刚完成']],
+  scope: ['工作区', workspaceOptions],
+  source: ['来源', ['全部', '手机', '本机', 'Bot']],
+}
+const usageOptions = {
+  period: ['统计周期', ['7 天', '14 天', '30 天']],
+  executor: ['执行器', ['全部', ...runners.map((r) => r.name)]],
+  workspace: ['工作区', workspaceOptions],
+}
+const taskFilters = { status: 0, scope: 0, source: 0 }
+const usageFilters = { period: 0, executor: 0, workspace: 0 }
+const repos = [...new Set(diffs.map((d) => d.repo))]
+const originOf = (s) =>
+  ({ mobile: '手机', steer: '手机', local: '本机', dot: 'Bot' })[
+    s.messages.find((m) => m.role === 'user')?.origin
+  ] || '手机'
+const unread = (r) => r.topics.some((t) => t.unread)
+const totals = (list) =>
+  `<ins>+${list.reduce((sum, f) => sum + f.add, 0)}</ins><del>−${list.reduce((sum, f) => sum + f.del, 0)}</del>`
+function filterControls(options, filters) {
+  return Object.entries(options)
+    .map(
+      ([field, [label, items]]) =>
+        `<h3>${label}</h3><div class="filters">${items.map((item, i) => b('filter:' + field + ':' + i, item, filters[field] === i ? 'picked' : '')).join('')}</div>`,
+    )
+    .join('')
+}
+function sessionRow(s) {
+  const actions = (isLive(s) ? b('stop:' + s.id, '停止', 'soft') : '') + b('confirm:' + s.id, '删除', 'danger')
+  return `<div class="session-wrap">
+ <div class="swipe-actions" inert>${actions}</div>
+ <div class="session ${s === current() ? 'selected' : ''}">
+ ${b('session:' + s.id, `<span class="truncate">${esc(s.title)}</span>${isLive(s) ? status(s) : ''}`, 'session-link')}
+ ${ib('reveal:' + s.id, 'more', '会话操作', 'more')}</div></div>`
+}
+function chatTree(query) {
+  return workspaces
+    .map((w) => {
+      const list = activeSessions().filter(
+        (s) => s.workspace === w.id && (s.title + ' ' + s.workspace).toLowerCase().includes(query),
+      )
+      if (query && !list.length && !w.name.toLowerCase().includes(query)) return ''
+      const closed = folded.has(w.id) && !query
+      return `<div class="workspace row">${b('fold:' + w.id, icon(closed ? 'chevronRight' : 'chevronDown') + icon('folder') + w.name + '<em>' + list.length + '</em>')}${ib('new:' + w.id, 'plus', '在 ' + w.name + ' 新建', 'more')}</div>
+  ${closed ? '' : list.map(sessionRow).join('')}`
+    })
+    .join('')
+}
+function groupTree(query) {
+  return workspaces
+    .map((w) => {
+      const groups = rooms
+        .filter((r) => r.workspace === w.id)
+        .map((r) => {
+          const items = r.topics
+            .map((t, i) => {
+              if (!(r.workspace + ' ' + r.name + ' ' + t.title).toLowerCase().includes(query)) return ''
+              const active = r === room && topic === i
+              return b(
+                'topic:' + r.id + ':' + i,
+                '<em>#</em><span class="truncate">' +
+                  esc(t.title) +
+                  '</span>' +
+                  (active ? dot : t.unread ? badge : ''),
+                'thread ' + (active ? 'picked' : ''),
+              )
+            })
+            .join('')
+          if (!items) return ''
+          const closed = folded.has('group' + r.id) && !query
+          return `<div class="room row">${b('fold:group' + r.id, icon(closed ? 'chevronRight' : 'chevronDown') + r.name + (closed && unread(r) ? badge : ''))}${ib('newTopic:' + r.id, 'plus', '在 ' + r.name + ' 新建话题', 'more')}</div>${closed ? '' : items}`
+        })
+        .join('')
+      return groups ? '<h3>' + w.name + '</h3>' + groups : ''
+    })
+    .join('')
+}
+function diffTree() {
+  const list = diffs.filter((f) => f.repo === repo)
+  return `<h3>仓库</h3><div class="filters">${repos.map((r) => b('repo:' + r, r, repo === r ? 'picked' : '')).join('')}</div>
+ <div class="diff-stats">${icon('branch')}${list.length} 个文件 ${totals(list)}</div>
+ <div class="filters">${['全部', '未审阅'].map((s, i) => b('unread:' + i, s, unreviewed === !!i ? 'picked' : '')).join('')}</div>
+ <div class="change-list">${
+   list
+     .filter((f) => !unreviewed || !f.reviewed)
+     .map((f) => {
+       const i = diffs.indexOf(f)
+       return `<div class="change-row row ${i === change ? 'current' : ''}">
+  ${b('change:' + i, `<i class="flag-${f.status}">${f.status}</i><span>${f.file.split('/').pop()}<small>${f.file.split('/').slice(0, -1).join('/')}/</small><small>${totals([f])}</small></span>`)}
+  ${ib('mark:' + i, f.reviewed ? 'checkRing' : 'unmarked', f.reviewed ? '标为未审阅' : '标为已审阅', 'round mark ' + (f.reviewed ? 'reviewed' : ''))}</div>`
+     })
+     .join('') || '<p class="muted">本仓库已全部审阅</p>'
+ }</div>`
+}
+function fileTree(query) {
+  const root = {}
+  files.forEach((entry, i) => {
+    if (!(entry.workspace + '/' + entry.path).toLowerCase().includes(query)) return
+    const parts = [entry.workspace, ...entry.path.split('/')]
+    const name = parts.pop()
+    let folder = root
+    for (const part of parts) folder = folder[part] ??= {}
+    folder[name] = i
+  })
+  function branch(nodes) {
+    return Object.entries(nodes)
+      .map(([name, value]) =>
+        typeof value === 'number'
+          ? b('file:' + value, icon('file') + name, 'leaf ' + (file === value ? 'picked' : ''))
+          : `<details open><summary>${icon('chevronDown')}${icon('folder')}${name}</summary>${branch(value)}</details>`,
+      )
+      .join('')
+  }
+  return branch(root)
 }
 function drawerList() {
-  const query = $('aside input').value.trim().toLowerCase()
-  const shown = activeSessions().filter((s) => (s.title + ' ' + s.workspace).toLowerCase().includes(query))
-  const live = shown.filter(isLive)
-  $('#sessions').innerHTML =
-    (live.length
-      ? `<h3>活跃中 <em>${live.length}</em></h3>${live.map((s) => sessionRow(s, true)).join('')}`
-      : '') +
-    '<h3>按工作区</h3>' +
-    workspaces
-      .map((w) => {
-        const list = shown.filter((s) => s.workspace === w.id)
-        if (query && !list.length && !w.name.toLowerCase().includes(query)) return ''
-        const closed = folded.has(w.id) && !query
-        return `<div class="workspace row">${b('fold:' + w.id, icon(closed ? 'chevronRight' : 'chevronDown') + icon('folder') + w.name + '<em>' + list.length + '</em>')}${ib('new:' + w.id, 'plus', '在 ' + w.name + ' 新建', 'more')}</div>
- ${closed ? '' : list.map((s) => sessionRow(s)).join('')}`
-      })
-      .join('') +
-    (!shown.length && query ? '<small>没有匹配的会话</small>' : '')
+  const query = $('aside input')?.value.trim().toLowerCase() || ''
+  const contents = {
+    chat: chatTree,
+    tasks: () => filterControls(taskOptions, taskFilters),
+    [group]: groupTree,
+    [diff]: diffTree,
+    [preview]: fileTree,
+    [usage]: () => filterControls(usageOptions, usageFilters),
+  }[page]
+  $('#sessions').innerHTML = contents(query) || '<p class="muted empty-result">没有匹配结果</p>'
 }
-function drawerFooter() {
+function prepareDrawer() {
+  const placeholder = searches[page]
+  drawer.dataset.view = page
+  drawer.setAttribute('aria-label', drawerNames[page])
+  $('#drawer-top').innerHTML = placeholder
+    ? `<label class="drawer-search">${icon('search')}<input type="search" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"></label>`
+    : `<h2>${drawerNames[page]}</h2>`
   $('aside footer').innerHTML =
-    b(
-      'go:hosts',
-      dot + host().shortName + ' · ' + host().latencyMs + ' ms' + icon('chevronRight'),
-      'host-chip',
-    ) + themeButton()
+    page === group
+      ? `<small>${dot}${room.name} · 在线成员</small><div class="mentions">${room.members.map((m, i) => b('mention:' + i, '@' + m.name)).join('')}</div>`
+      : page === 'tasks'
+        ? b('dismissDone', icon('checkRing') + '清除已完成通知', 'clear-done')
+        : ''
+  drawerList()
+  $('#sessions').scrollTop = 0
+}
+function revealRow(el, open) {
+  const actions = el.previousElementSibling
+  el.classList.remove('drag-row')
+  el.style.setProperty('--shift', open ? actions.offsetWidth + 'px' : '0px')
+  el.style.transition = ''
+  el.style.transform = open ? 'translateX(-' + actions.offsetWidth + 'px)' : ''
+  el.classList.toggle('revealed', open)
+  actions.inert = !open
 }
 function dragDrawer(ratio) {
   const r = Math.min(1, Math.max(0, ratio))
@@ -152,47 +257,51 @@ function dragDrawer(ratio) {
   $('#mask').style.opacity = 0.42 * r
 }
 function openDrawer(open) {
+  if (open && !drawerNames[page]) return
+  const starting = open && !drawerOpen
   drawerOpen = open
-  if (open) {
+  if (starting) {
     document.activeElement.blur()
-    drawerList()
-    drawerFooter()
-  } else $('aside input').value = ''
+    prepareDrawer()
+  }
+  if (!open && drawer.contains(document.activeElement)) document.activeElement.blur()
   drawer.inert = !open
   canvas.classList.toggle('away', open)
   for (const child of canvas.children) if (child.id !== 'mask') child.inert = open
   dragDrawer(open ? 1 : 0)
 }
 function header() {
-  const s = current(),
-    p = plugin(page)
-  const left = ib('drawer', 'sidebar', '会话抽屉', 'round drawer-button')
-  const right = ib('new', 'new', '新建会话', 'round shiny')
-  const center =
-    page === 'chat'
-      ? b(
-          'context',
-          `<b class="truncate">${esc(s.title)}</b><small>${dot}${s.workspace} · ${s.model}${icon('chevronDown')}</small>`,
-          'title',
-        )
-      : `<b class="truncate">${p?.name || names[page]}</b>`
-  $('header').innerHTML =
-    left +
-    center +
-    (p
-      ? ib(
-          'pin:' + page,
-          'pin',
-          p.pinned ? '取消钉选' : '钉到底栏',
-          'round shiny ' + (p.pinned ? 'pinned' : ''),
-        )
-      : right)
-  if (other()) $('.drawer-button').insertAdjacentHTML('beforeend', badge)
+  const s = current()
+  const left = drawerNames[page] ? ib('drawer', 'sidebar', drawerNames[page], 'round drawer-button') : ''
+  let center = names[page] || plugin(page)?.name
+  let right = ''
+  if (page === 'chat') {
+    center = b(
+      'context',
+      `<b class="truncate">${esc(s.title)}</b><small>${dot}${s.workspace} · ${s.model}${icon('chevronDown')}</small>`,
+      'title',
+    )
+    right = ib('new', 'new', '新建会话', 'round shiny')
+  } else if (page === group) {
+    center = esc(room.name + ' · ' + room.topics[topic].title)
+    right = `<span class="group-count" aria-label="${room.members.length} 位成员">${icon('users')}${room.members.length}</span>`
+  } else if (page === diff) {
+    const f = diffs[change]
+    center = `<span class="truncate">${f.file.split('/').pop()}</span>${totals([f])}`
+  } else if (page === preview) center = files[file].path.split('/').pop()
+  $('header').innerHTML = left + (page === 'chat' ? center : `<b class="page-title">${center}</b>`) + right
+  if ((page === 'chat' && other()) || (page === group && rooms.some(unread)))
+    $('.drawer-button').insertAdjacentHTML('beforeend', badge)
   const t = other()
+  const filters = Object.entries(taskFilters)
+    .filter(([, v]) => v)
+    .map(([k, v]) => taskOptions[k][1][v])
   $('#signal').innerHTML =
     page === 'chat' && t && hiddenSignal !== t.id
       ? `<div class="micro">${b('session:' + t.id, dot + t.workspace + ' · 待审批命令' + icon('chevronRight'))}${b('quick:' + t.id, '快批')}</div>`
-      : ''
+      : page === 'tasks' && filters.length
+        ? b('resetFilters', filters.join(' · ') + icon('x'), 'filter-tag', '清除待办筛选')
+        : ''
 }
 function movePill() {
   const target = $('#tabs .chosen'),
@@ -262,7 +371,7 @@ function message(m, s) {
   return `<article class="assistant"><div class="byline"><i>${icon('terminal')}</i>${runner(s).name}<small>${m.time}</small></div>
  ${trace(m)}<div class="md ${m.streaming ? 'stream' : ''}">${renderMarkdown(m.text)}</div>
  ${m.code ? `<div class="code"><div>${icon('file')}${m.code.filename}<small>${m.code.lang}</small></div><pre>${highlight(m.code.content)}</pre></div>` : ''}
- ${m.fileSummary ? b('go:' + diff, icon('diff') + m.fileSummary.length + ' 个文件变更 <ins>+' + m.fileSummary.reduce((n, f) => n + f.add, 0) + '</ins> <del>−' + m.fileSummary.reduce((n, f) => n + f.del, 0) + '</del>' + icon('chevronRight'), 'changes') : ''}</article>`
+ ${m.fileSummary ? b('sessionDiff', icon('diff') + m.fileSummary.length + ' 个文件变更 <ins>+' + m.fileSummary.reduce((n, f) => n + f.add, 0) + '</ins> <del>−' + m.fileSummary.reduce((n, f) => n + f.del, 0) + '</del>' + icon('chevronRight'), 'changes') : ''}</article>`
 }
 function approval(s, swipe = false) {
   const a = s.pendingApproval
@@ -294,7 +403,7 @@ function params() {
             workspace: s.workspace,
             model: runner(s).name + ' · ' + s.model,
             effort: '思考 · ' + s.effort,
-            permission: permissions.find((p) => p.id === s.permission).short,
+            permission: permissions.find((p) => p.id === s.permission).label,
           }[k] +
           icon('chevronDown'),
         'chip',
@@ -315,7 +424,7 @@ function writeBar() {
     groupMode = page === group,
     running = !groupMode && s.status === 'running'
   const placeholder = groupMode
-    ? '发送到「' + topics[topic].title + '」'
+    ? '发送到「' + room.topics[topic].title + '」'
     : running
       ? '插话，调整方向…'
       : s.messages.length
@@ -324,7 +433,7 @@ function writeBar() {
   composer.innerHTML = `${!groupMode && !s.messages.length ? '<div class="belt params">' + params() + '</div>' : ''}
  <form>${attached.has(key()) ? thumb(true) : ''}<div class="entry">
  ${groupMode ? '' : ib('add', 'plus', '附件与快捷操作', 'round add')}
- <textarea rows="1" placeholder="${placeholder}" aria-label="${placeholder}">${esc(drafts[key()])}</textarea>
+ <textarea rows="1" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}">${esc(drafts[key()])}</textarea>
  ${running ? ib('stop:' + s.id, 'stop', '停止执行', 'round stop') : ''}
  <button class="send primary" aria-label="${running ? '插话' : '发送'}">${running ? '插话' : icon('send')}</button></div></form>`
   resizeInput()
@@ -347,21 +456,40 @@ function chat() {
   )
 }
 function tasks() {
-  const list = activeSessions(),
-    running = list.filter((s) => s.status === 'running')
-  return `<h2>需要你处理</h2>${pending()
-    .map((s) => approval(s, true))
-    .join('')}
- ${list
-   .filter((s) => s.pendingQuestion)
-   .map((s) => question(s))
-   .join('')}
- ${!list.some((s) => s.pendingQuestion || s.pendingApproval) ? '<div class="feedback">' + icon('checkRing') + '已全部处理</div>' : ''}
- <h2>运行中 <em>${running.length}</em></h2>${running.map((s) => b('session:' + s.id, '<b class="truncate">' + esc(s.title) + '</b>' + status(s) + `<div class="track"><i style="width:${s.progress}%"></i></div>`, 'task')).join('')}
- <h2>最近完成</h2>${list
-   .filter((s) => s.status === 'done')
-   .map((s) => sessionRow(s))
-   .join('')}`
+  const { status: selected, scope, source } = taskFilters
+  const list = activeSessions().filter(
+    (s) =>
+      (!scope || workspaceOptions[scope] === s.workspace) &&
+      (!source || taskOptions.source[1][source] === originOf(s)) &&
+      (!selected || ['', 'approval', 'question', 'running', 'done'][selected] === s.status),
+  )
+  const waiting = list.filter((s) => s.pendingApproval || s.pendingQuestion)
+  const running = list.filter((s) => s.status === 'running')
+  const done = list.filter((s) => s.status === 'done' && s.notification)
+  let html = ''
+  if (waiting.length)
+    html += `<h2>需要你处理 <em>${waiting.length}</em></h2>${waiting.map((s) => (s.pendingApproval ? approval(s, true) : question(s))).join('')}`
+  if (running.length)
+    html += `<h2>运行中 <em>${running.length}</em></h2>${running.map((s) => b('session:' + s.id, '<b class="truncate">' + esc(s.title) + '</b>' + status(s) + `<div class="track"><i style="width:${s.progress}%"></i></div><small>${s.workspace} · ${originOf(s)}</small>`, 'task')).join('')}`
+  if (done.length)
+    html +=
+      '<h2>刚完成</h2>' +
+      done
+        .map((s) => {
+          const changes = s.messages.at(-1).fileSummary
+          const detail = changes
+            ? changes.length + ' 个文件变更 ' + totals(changes)
+            : esc(s.messages.at(-1).text).replaceAll('**', '')
+          return b(
+            'session:' + s.id,
+            icon('checkRing') +
+              `<span><b>${esc(s.title)}</b><small>${detail}</small><small>${s.workspace} · ${originOf(s)}</small></span>` +
+              icon('chevronRight'),
+            'finished',
+          )
+        })
+        .join('')
+  return html || '<div class="none">' + icon('checkRing') + '当前范围内没有待办</div>'
 }
 function pluginList() {
   return `<h2>远程插件</h2><p class="muted">底栏已钉选 ${pinned().length} / 2 · 长按底栏图标可取消钉选</p>
@@ -372,42 +500,14 @@ function groupMessage(m) {
   return `<article class="member ${mine ? 'mine' : ''}">${mine ? '' : `<i style="--tint:${m.color}">${icon(m.role === 'Lead' ? 'layers' : m.role === '自动验证' ? 'checkRing' : 'terminal')}</i>`}
  <div><small><b>${m.sender}</b>${m.time}</small><div class="bubble">${renderMarkdown(m.text)}</div></div></article>`
 }
-function belts() {
-  const belt = (html, cls = '') => `<div class="belt ${cls}">${html}</div>`
-  if (page === group)
-    return (
-      belt(
-        topics
-          .map((t, i) => b('topic:' + i, t.title + (t.unread ? badge : ''), topic === i ? 'sel' : ''))
-          .join(''),
-        'topics',
-      ) + b('members', dot + '3 位成员在线' + icon('chevronRight'), 'members')
-    )
-  if (page === diff || page === preview) {
-    const review = page === diff
-    return belt(
-      (review ? diffs : files)
-        .map((f, i) =>
-          b(
-            (review ? 'change:' : 'file:') + i,
-            (f.file || f.path).split('/').pop(),
-            (review ? change : file) === i ? 'sel' : '',
-          ),
-        )
-        .join(''),
-    )
-  }
-  return ''
-}
 function changes() {
   const f = diffs[change]
-  return `<div class="row diff-name">${icon('branch')}<b>${f.file}</b></div>
- <div class="summary"><ins>+${f.add} 新增</ins><del>−${f.del} 删除</del><small>工作区 · 共 ${diffs.length} 个文件</small></div>
+  return `<div class="row diff-name">${icon('branch')}<span>${f.repo} / ${f.file.split('/').slice(0, -1).join('/')}</span></div>
  <pre class="diff">${f.hunks.map((h) => `<span class="${h.type}">${highlight(h.text.replace(/^([+ -]) {4}/, '$1 '))}</span>`).join('')}</pre>`
 }
 function fileView() {
   const f = files[file]
-  return `<h3>${f.path}</h3><small>只读 · ${f.size} · ${f.updated}更新</small>
+  return `<small>${f.workspace} · 只读 · ${f.size} · ${f.updated}更新</small>
  ${f.lang === 'rust' ? `<pre class="code">${highlight(f.content)}</pre>` : `<article class="doc"><h2>${esc(f.content.split('\n')[0].slice(2))}</h2>${renderMarkdown(f.content.slice(f.content.indexOf('\n')))}</article>`}`
 }
 function quotas() {
@@ -419,8 +519,55 @@ function quotas() {
     .join('')}`
 }
 function usageView() {
-  const values = [134, 210, 156, 308, 189, 256, 164]
-  return `<h2>近 7 天调用</h2><div class="chart">${values.map((n, i) => `<div><b>${n}</b><i style="height:${n * 0.45}px"></i><small>周${'六日一二三四五'[i]}</small></div>`).join('')}</div>${quotas()}`
+  const { period, workspace, executor } = usageFilters
+  const days = [7, 14, 30][period]
+  const scope = workspaceOptions[workspace]
+  const runner = runners[executor - 1]
+  const rows = ledger.filter(
+    (r) =>
+      r.hostId === state.activeHostId &&
+      (!workspace || r.workspace === scope) &&
+      (!runner || r.runner === runner.id),
+  )
+  const totals = Array(days).fill(0)
+  const spaces = {}
+  const bySession = rows.map((r) => {
+    let tokens = 0
+    r.days.slice(-days).forEach((day, i) => {
+      totals[i] += day.calls
+      tokens += day.tokens
+    })
+    spaces[r.workspace] = (spaces[r.workspace] || 0) + tokens
+    return [r.title, tokens]
+  })
+  const sum = Object.values(spaces).reduce((a, b) => a + b, 0)
+  const calls = totals.reduce((a, b) => a + b, 0)
+  const heading = `<p class="muted">近 ${days} 天 · ${runner?.name || '全部执行器'} · ${workspace ? scope : '全部工作区'}</p>`
+  if (!rows.length) return heading + '<div class="none">' + icon('gauge') + '此范围内暂无调用记录</div>'
+  const max = Math.max(...totals)
+  const trend = totals
+    .map((n, i) => {
+      const date = new Date()
+      date.setDate(date.getDate() - days + i + 1)
+      const label = date.getMonth() + 1 + '/' + date.getDate()
+      const show = days === 7 || i === 0 || i === days - 1 || (i % [1, 4, 7][period] === 0 && i < days - 3)
+      return `<div title="${label} · ${n} 次">${days === 7 ? '<b>' + n + '</b>' : ''}<i style="height:${(n / max) * 115}px"></i><small>${show ? label : ''}</small></div>`
+    })
+    .join('')
+  const breakdown = (name, items) =>
+    `<h3>按${name}<small>Tokens</small></h3>${items
+      .sort((a, b) => b[1] - a[1])
+      .map(
+        ([label, n]) =>
+          `<div class="usage-row"><div class="row"><span>${esc(label)}</span><b>${n.toLocaleString('en-US')}</b></div><div class="track"><i style="width:${(100 * n) / sum}%"></i></div></div>`,
+      )
+      .join('')}`
+  return (
+    heading +
+    `<div class="analytics"><div class="row"><b>${calls.toLocaleString('en-US')} <small>次调用</small></b><span>${sum.toLocaleString('en-US')} Tokens</span></div><div class="chart range-${days}">${trend}</div></div>` +
+    breakdown('工作区', Object.entries(spaces)) +
+    breakdown('会话', bySession)
+  )
 }
 function hostsView() {
   return `<div class="row"><h2>我的设备</h2><div id="appearance">${themeButton()}</div></div>${hosts
@@ -433,23 +580,20 @@ function hostsView() {
     )
     .join('')}
  ${b('pair', icon('qr') + '扫码配对新主机', 'wide soft')}${quotas()}
- <h2>新会话默认权限</h2><div class="permissions">${permissions.map((p) => b('default:' + p.id, p.short, state.globalPermission === p.id ? 'primary' : '')).join('')}</div>`
+ <h2>新会话默认权限</h2><div class="permissions">${permissions.map((p) => b('default:' + p.id, p.label, state.globalPermission === p.id ? 'primary' : '')).join('')}</div>`
 }
 function draw(scroll = 'keep') {
   const pos = feed.scrollTop
   header()
-  $('#sub').innerHTML = belts()
-  const selected = $('.belt .sel')
-  if (selected)
-    selected.parentElement.scrollLeft =
-      selected.offsetLeft - selected.parentElement.clientWidth / 2 + selected.offsetWidth / 2
   feed.className = 'scroll ' + page
   feed.innerHTML = {
     chat,
     tasks,
     plugins: pluginList,
     hosts: hostsView,
-    [group]: () => topics[topic].list.map(groupMessage).join(''),
+    [group]: () =>
+      room.topics[topic].list.map(groupMessage).join('') ||
+      '<div class="none">' + icon('users') + '发一条消息，开始讨论</div>',
     [diff]: changes,
     [usage]: usageView,
     [preview]: fileView,
@@ -469,6 +613,13 @@ function go(next, id) {
     state.activeHostId = current().hostId
   }
   if (page !== next || id) hiddenSignal = ''
+  if (page !== next) {
+    drawer.removeAttribute('data-view')
+    drawer.removeAttribute('aria-label')
+    $('#sessions').replaceChildren()
+    $('#drawer-top').replaceChildren()
+    $('aside footer').replaceChildren()
+  }
   page = next
   document.activeElement.blur()
   canvas.classList.remove('focus', 'reading')
@@ -534,8 +685,6 @@ function sheetBody(type, arg) {
     }
     case 'quick':
       return '<h2>快速审批</h2>' + approval(session(arg))
-    case 'more':
-      return `<h2>${esc(session(arg).title)}</h2>${isLive(session(arg)) ? b('stop:' + arg, icon('stop') + '停止任务', 'wide soft') : ''}${b('confirm:' + arg, icon('trash') + '删除会话', 'wide danger')}`
     case 'confirm':
       return (
         '<h2>删除此会话？</h2><p>' +
@@ -544,16 +693,10 @@ function sheetBody(type, arg) {
         b('delete:' + arg, isLive(session(arg)) ? '停止并删除' : '确认删除', 'danger wide')
       )
     case 'add':
-      return `<h2>添加到对话</h2><div class="quick-grid">
- ${b('attach', icon('image') + '模拟截图')}${[diff, group, preview].map((id) => b('go:' + id, icon(plugin(id).icon) + plugin(id).shortName)).join('')}</div>
+      return `<h2>添加到对话</h2>${b('attach', icon('image') + '添加模拟截图', 'soft wide')}
  <h3>常用远程指令</h3>${quickPrompts.map((q, i) => b('template:' + i, icon('bolt') + q.label + icon('arrow'), 'suggestion')).join('')}`
-    case 'members':
-      return (
-        '<h2>群聊成员</h2>' +
-        agentGroup.members
-          .map((m) => `<div class="option row"><b>${m.name}</b>${m.role}<small>${dot}${m.state}</small></div>`)
-          .join('')
-      )
+    case 'newTopic':
+      return `<h2>新建话题</h2><p class="muted">${rooms[arg].workspace} · ${rooms[arg].name}</p><input maxlength="24" placeholder="输入话题名" id="topicName">${b('createTopic:' + arg, '创建并进入', 'wide primary')}`
     case 'pair':
       return (
         '<h2>扫码配对</h2><div class="scan">' +
@@ -593,6 +736,36 @@ function now() {
   return new Date().toTimeString().slice(0, 5)
 }
 $('.system strong').textContent = now()
+function refreshProgress(s) {
+  if (drawerOpen && page === 'chat') {
+    const tag = drawer.querySelector('[data-act="session:' + s.id + '"] .state')
+    if (tag) tag.outerHTML = status(s)
+  }
+  if (page === 'tasks') {
+    const task = $('.task[data-act="session:' + s.id + '"]')
+    if (task) {
+      task.querySelector('small').outerHTML = status(s)
+      task.querySelector('i:not(.dot)').style.width = s.progress + '%'
+    }
+    if (s.status === 'done' && !sheet && !$('#custom:focus')) draw()
+  }
+}
+// 模拟已在远端运行的任务。插话或停止时由同一会话的计时器接管。
+const benchmark = session('sess-relay-bench')
+benchmark.timer = setInterval(() => {
+  benchmark.progress++
+  if (benchmark.progress === 100) {
+    clearInterval(benchmark.timer)
+    benchmark.status = 'done'
+    benchmark.notification = true
+    const result = benchmark.messages.at(-1)
+    result.streaming = false
+    result.tools.forEach((t) => (t.status = 'done'))
+    result.text = '心跳压测已完成，8 MiB 超限帧拒收验证通过。'
+    if (page === 'chat' && current() === benchmark) draw()
+  }
+  refreshProgress(benchmark)
+}, 4500)
 function stream(s, text) {
   clearInterval(s.timer)
   s.messages.forEach((m) => {
@@ -624,16 +797,9 @@ function stream(s, text) {
       m.streaming = false
       m.tools[0].status = 'done'
       s.status = 'done'
+      s.notification = true
     }
-    if (drawerOpen && i % 6 === 0) drawerList()
-    if (page === 'tasks') {
-      const task = $('.task[data-act="session:' + s.id + '"]')
-      if (task) {
-        task.querySelector('small').outerHTML = status(s)
-        task.querySelector('i:not(.dot)').style.width = s.progress + '%'
-      }
-      if (!m.streaming && !sheet && !$('#custom:focus')) draw()
-    }
+    refreshProgress(s)
     if (page !== 'chat' || s !== current()) return
     const close = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 44
     const last = $('#feed article:last-child .md')
@@ -670,22 +836,27 @@ function submit() {
   delete drafts[k]
   attached.delete(k)
   if (page === group) {
-    const target = topics[topic]
+    const target = room.topics[topic]
+    const sender = room.members.find((member) => member.id === 'codex-1')
     target.list.push({ sender: '我', text, time: now() })
     setTimeout(() => {
       const reply = {
-        ...agentGroup.messages[1],
+        ...sender,
+        sender: sender.name,
         text: '收到，我会在「' + target.title + '」里跟进，完成后同步结果。',
         time: now(),
       }
       target.list.push(reply)
-      if (page === group && topics[topic] === target) {
+      if (page === group && room.topics[topic] === target) {
         const end = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60
         feed.insertAdjacentHTML('beforeend', groupMessage(reply))
         if (end) feed.scrollTop = feed.scrollHeight
       } else {
         target.unread = true
-        if (page === group) $('#sub').innerHTML = belts()
+        if (page === group) {
+          header()
+          if (drawerOpen) drawerList()
+        }
       }
     }, 1050)
   } else {
@@ -890,27 +1061,118 @@ function act(action, button) {
       writeBar()
       $('textarea').focus()
       break
+    case 'reveal': {
+      const line = button.closest('.session')
+      revealRow(line, !line.classList.contains('revealed'))
+      break
+    }
+    case 'filter': {
+      const filters = page === 'tasks' ? taskFilters : usageFilters
+      filters[arg] = +val
+      draw(0)
+      break
+    }
+    case 'resetFilters':
+      Object.assign(taskFilters, { status: 0, scope: 0, source: 0 })
+      draw(0)
+      break
+    case 'dismissDone':
+      for (const item of activeSessions()) if (item.status === 'done') item.notification = false
+      draw(0)
+      openDrawer(false)
+      toast('已清除完成通知，会话仍保留')
+      break
+    case 'newTopic':
+      show(action)
+      $('#topicName').focus()
+      break
+    case 'createTopic': {
+      const title = $('#topicName').value.trim()
+      if (!title) {
+        toast('请输入话题名')
+        break
+      }
+      const r = rooms[arg]
+      if (r.topics.some((t) => t.title === title)) {
+        toast('该群已有同名话题')
+        break
+      }
+      r.topics.push({ title, list: [] })
+      folded.delete('group' + arg)
+      act('topic:' + arg + ':' + (r.topics.length - 1))
+      break
+    }
     case 'topic':
       scrollPositions.set(key(), feed.scrollTop)
-      topic = +arg
-      topics[topic].unread = false
+      room = rooms[arg]
+      topic = +val
+      room.topics[topic].unread = false
+      closeSheet()
+      openDrawer(false)
       draw(scrollPositions.get(key()) ?? 'end')
+      break
+    case 'mention': {
+      const name = room.members[arg].name
+      openDrawer(false)
+      const input = $('textarea')
+      const pre = input.value.slice(0, input.selectionStart)
+      input.setRangeText(
+        (pre && !/\s$/.test(pre) ? ' ' : '') + '@' + name + ' ',
+        input.selectionStart,
+        input.selectionEnd,
+        'end',
+      )
+      drafts[key()] = input.value
+      resizeInput()
+      input.focus({ preventScroll: true })
+      break
+    }
+    case 'sessionDiff': {
+      const index = diffs.findIndex((d) => d.repo === s.workspace)
+      if (index < 0) {
+        toast('当前工作区没有可预览的变更')
+        break
+      }
+      repo = s.workspace
+      change = index
+      go(diff)
+      break
+    }
+    case 'repo':
+      repo = arg
+      if (diffs[change].repo !== repo) {
+        const first = diffs.findIndex((f) => f.repo === repo && (!unreviewed || !f.reviewed))
+        change = first >= 0 ? first : diffs.findIndex((f) => f.repo === repo)
+        draw(0)
+      }
+      break
+    case 'unread':
+      unreviewed = arg === '1'
+      drawerList()
+      break
+    case 'mark':
+      diffs[arg].reviewed = !diffs[arg].reviewed
+      drawerList()
       break
     case 'change':
       change = +arg
+      openDrawer(false)
       draw(0)
       break
     case 'file':
       file = +arg
+      openDrawer(false)
       draw(0)
       break
     case 'review': {
       const f = diffs[change]
-      if (s.pendingApproval || s.pendingQuestion) start(s.workspace)
-      else go('chat')
+      const available = (t) => t.workspace === f.repo && !t.pendingApproval && !t.pendingQuestion
+      const target = available(s) ? s : activeSessions().find((t) => available(t) && !isLive(t))
+      if (target) go('chat', target.id)
+      else start(f.repo)
       drafts[key()] =
         (drafts[key()] ? drafts[key()] + '\n' : '') +
-        `请审阅 ${f.file}（+${f.add} / −${f.del}），指出潜在回归与遗漏的测试。`
+        `请审阅 ${f.repo} 仓库的 ${f.file}（${f.status} · +${f.add} / −${f.del}），指出潜在回归与遗漏的测试。`
       writeBar()
       $('textarea').focus()
       break
@@ -953,13 +1215,15 @@ let gesture,
 function clearDrag(el) {
   el.style.transition = ''
   el.style.transform = ''
-  if (el.matches('.session')) el.classList.remove('reveal')
+  if (el.matches('.session')) revealRow(el, false)
 }
 phone.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return
   blockClick = 0
   const el = e.target.closest('.pin-item,.micro,.swipe .gate,.session,.belt,.grip,.entry')
   if (e.target.closest('input,textarea') || (sheet && !el?.matches('.grip'))) return
+  const revealed = $('.session.revealed')
+  if (revealed && !revealed.parentElement.contains(e.target)) revealRow(revealed, false)
   let kind = 'canvas'
   if (drawerOpen) kind = el?.matches('.session') ? 'row' : 'drawer'
   else if (el) {
@@ -980,8 +1244,13 @@ phone.addEventListener('pointerdown', (e) => {
     if (el.matches('.grip')) kind = 'sheet'
     if (el.matches('.entry')) kind = 'entry'
   }
+  if (kind === 'canvas' && !drawerNames[page]) return
+  // A swipe starting on the screen edge opens the drawer, even beside an approval.
+  if (!drawerOpen && !sheet && drawerNames[page] && e.clientX < 27) kind = 'canvas'
   gesture = {
     kind,
+    startOffset:
+      kind === 'row' && el.classList.contains('revealed') ? -el.previousElementSibling.offsetWidth : 0,
     el,
     x: e.clientX,
     y: e.clientY,
@@ -1001,14 +1270,13 @@ phone.addEventListener('pointermove', (e) => {
     g.axis = Math.abs(x) > Math.abs(y) * 1.1 ? 'x' : 'y'
     if (g.axis === 'y' && !['sheet', 'entry'].includes(g.kind)) return
     if (g.kind === 'canvas' && x > 0) {
-      drawerList()
-      drawerFooter()
+      prepareDrawer()
       phone.classList.add('dragging')
     }
     if (g.kind === 'drawer') phone.classList.add('dragging')
     g.owner.setPointerCapture(e.pointerId)
   }
-  if (g.axis === 'x' && g.kind === 'row' && x < -96) {
+  if (g.axis === 'x' && g.kind === 'row' && x < -135) {
     clearDrag(g.el)
     g.kind = 'drawer'
     phone.classList.add('dragging')
@@ -1026,9 +1294,11 @@ phone.addEventListener('pointermove', (e) => {
       if (x > 0) dragDrawer(x / drawer.offsetWidth)
       break
     case 'row':
+      el.classList.add('drag-row')
       el.style.transition = 'none'
-      el.style.transform = `translateX(${Math.max(-75, Math.min(0, x * 0.68))}px)`
-      if (x < -25) el.classList.add('reveal')
+      const offset = Math.max(-el.previousElementSibling.offsetWidth, Math.min(0, g.startOffset + x))
+      el.style.transform = `translateX(${offset}px)`
+      el.style.setProperty('--shift', -offset + 'px')
       break
     case 'micro':
       el.style.transition = 'none'
@@ -1070,8 +1340,11 @@ function release(e) {
     return
   }
   if (kind === 'belt' || kind === 'pin' || kind === 'entry') return
+  if (kind === 'row') {
+    revealRow(el, ok ? x < -38 || (!!g.startOffset && x < 28) : !!g.startOffset)
+    return
+  }
   if (el) clearDrag(el)
-  if (kind === 'row' && ok && x < -48) show(el.querySelector('.more').dataset.act)
   if (kind === 'micro') {
     el.style.opacity = ''
     if (ok && Math.abs(x) > 58) {
@@ -1148,6 +1421,11 @@ composer.addEventListener('mousedown', (e) => {
 })
 document.addEventListener('keydown', (e) => {
   if (e.isComposing) return
+  if (e.key === 'Enter' && e.target.id === 'topicName') {
+    e.preventDefault()
+    act('createTopic:' + sheet.split(':')[1])
+    return
+  }
   if (e.key === 'Enter' && !e.shiftKey && e.target.matches('textarea')) {
     e.preventDefault()
     submit()
@@ -1192,45 +1470,14 @@ window.addEventListener('resize', () => {
 })
 window.addEventListener('message', (e) => {
   if (e.source !== parent || !e.data) return
-  if (typeof e.data.theme === 'boolean') theme(e.data.theme)
   const scene = e.data.scene
-  if (!scene) return
-  closeSheet()
-  if (drawerOpen) openDrawer(false)
-  if (['approve', 'question', 'steer', 'quick', 'tasks'].includes(scene)) {
-    const seed = seeds[scene === 'quick' || scene === 'tasks' ? 'approve' : scene]
-    const old = session(seed.id)
-    if (!old || !isLive(old) || old.status !== seed.status) {
-      if (old) {
-        clearInterval(old.timer)
-        sessions.splice(sessions.indexOf(old), 1)
-      }
-      sessions.push(structuredClone(seed))
-    }
-    if (seed === seeds.question) {
-      step = 0
-      answers = []
-      custom = []
-    }
-  }
-  if (!session(seeds.home.id)) sessions.push(structuredClone(seeds.home))
-  const id = seeds[scene]?.id || seeds.home.id
-  go('chat', id)
-  if (scene === 'drawer') openDrawer(true)
-  else if (scene === 'new') start()
-  else if (scene === 'context') show('context')
-  else if (scene === 'quick') show('quick:' + seeds.approve.id)
-  else if (scene === 'steer') {
-    drafts[key()] = '优先记录 P99 延迟'
-    writeBar()
-  } else if (scene === 'tasks' || scene === 'plugins' || scene === 'hosts' || plugin(scene)) go(scene)
-  if (['approve', 'question', 'steer'].includes(scene)) feed.scrollTop = feed.scrollHeight
+  if (!drawerNames[scene] && !['plugins', 'hosts'].includes(scene)) return
+  go(scene)
+  if (drawerNames[scene]) openDrawer(true)
 })
 $('.system span').innerHTML =
   '<svg viewBox="0 0 16 13" width="16" height="13" fill="currentColor"><path d="M1 12h3V9H1zm4 0h3V6H5zm4 0h3V4H9zm4 0h3V1h-3z"/></svg>' +
   icon('wifi') +
   icon('battery')
-$('.drawer-search label span').innerHTML = icon('search')
-$('.drawer-search').insertAdjacentHTML('beforeend', ib('new', 'new', '新建会话', 'round shiny'))
 theme(location.hash === '#dark')
 draw('end')
