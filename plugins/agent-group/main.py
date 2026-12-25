@@ -600,7 +600,6 @@ class AgentGroupPlugin:
                 group, members, [self.display_message(message) for message in messages],
                 member_states=member_states,
                 controls=controls, active_control_index=self.control_index,
-                decisions=self.store.list_pending_decisions(self.group_id, topic_id),
                 composer_revision=self.composer_revision, composer_initial_value=self.composer_initial_value,
                 reply_to=reply_to,
                 recipient_name=execution_name(recipient, recipient_slot) if recipient else None,

@@ -10,6 +10,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
@@ -106,6 +107,21 @@ internal val JsonObject.isPluginCard: Boolean
 private fun JsonObject.containerShape(): RoundedCornerShape {
     val radius = str("radius", if (isPluginCard || str("surface") == "lane") "xl" else "md")
     return if (radius == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(radius))
+}
+
+internal val LocalPluginBottomOverlayInset = compositionLocalOf { 0.dp }
+
+internal fun pluginSlotDockInset(slotName: String, dockInset: Dp): Dp =
+    if (slotName == "main_header") 0.dp else dockInset
+
+internal fun JsonObject.hasFloatingChatLayout(): Boolean {
+    if (!flag("visible", true)) return false
+    val kind = str("kind")
+    if (kind != "column" && kind != "box") return false
+    if (str("direction") in listOf("row", "horizontal")) return false
+    val children = nodes("children").filter { it.flag("visible", true) && it.str("kind") != "context_actions" }
+    return children.any { it.str("kind") == "chat_timeline" } &&
+        children.any { it.str("kind") == "chat_composer" }
 }
 
 internal val JsonObject.pluginBorder: Boolean
@@ -416,6 +432,45 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     }
     val gap = Arrangement.spacedBy(spacing)
     if (!row) {
+        if (n.hasFloatingChatLayout()) {
+            val dockInset = pluginSlotDockInset(slot.slot, LocalFloatingDockInset.current)
+            val density = LocalDensity.current
+            var composerHeightPx by remember(slot, n.str("key")) { mutableIntStateOf(0) }
+            val composerHeight = with(density) { composerHeightPx.toDp() }
+            val composers = children.filter { it.str("kind") == "chat_composer" }
+            val backgroundChildren = children.filter { it.str("kind") != "chat_composer" }
+            Box(frame.fillMaxSize()) {
+                CompositionLocalProvider(LocalPluginBottomOverlayInset provides (composerHeight + dockInset)) {
+                    Column(
+                        Modifier.fillMaxSize(),
+                        verticalArrangement = gap,
+                        horizontalAlignment = if (n.str("align") == "center") Alignment.CenterHorizontally else Alignment.Start,
+                    ) {
+                        backgroundChildren.forEachIndexed { i, c ->
+                            key(c.str("key", i.toString())) {
+                                val grow = c.str("kind") == "chat_timeline" ||
+                                    c.flag("grow", c.str("kind") == "diff_editor") ||
+                                    c.str("size") == "flex"
+                                Node(c, if (grow) Modifier.weight(1f) else Modifier)
+                            }
+                        }
+                    }
+                }
+                Column(
+                    Modifier.align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(bottom = dockInset)
+                        .onSizeChanged { composerHeightPx = it.height },
+                ) {
+                    composers.forEachIndexed { i, c ->
+                        key(c.str("key", "composer-$i")) {
+                            Node(c)
+                        }
+                    }
+                }
+            }
+            return
+        }
         val collapsible = kind == "collapsible"
         var open by remember(n.str("key")) { mutableStateOf(n.flag("default_open")) }
         Column(frame, verticalArrangement = gap,

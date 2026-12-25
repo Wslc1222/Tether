@@ -2985,7 +2985,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(self.frames()[0]["event"], "app.toast")
             self.assertEqual([t["id"] for t in store.list_topics(gid, status="active")], ids)
 
-    def test_pending_decision_card_only_on_its_topic(self):
+    def test_pending_decision_does_not_force_render_in_timeline(self):
         group = self.plugin.store.create_group("设计", "ws")
         gid, tid = group["id"], group["topic_id"]
         other = self.plugin.store.create_topic(gid)["id"]
@@ -2997,17 +2997,29 @@ class ProtocolTests(unittest.TestCase):
                           "options": [{"id": "first", "label": "灰度", "recommended": True}]},
         })["structured_content"]
         key = "decision-" + decision["decision_id"]
-        card = find_ui(self.render()["main_view"], key=key)
-        self.assertEqual(card["node_style"]["elevation"], "raised")
-        self.assertEqual(find_ui(card, value="推荐 · 灰度")["style"], "caption")
+        # 不在时间线强制渲染待拍板卡片。
+        nodes = list(walk_ui(self.render()["main_view"]))
+        self.assertFalse(any(n.get("key") == key for n in nodes))
+        self.assertFalse(any(n.get("value") in ("待拍板", "请在外部助手中确认选择") for n in nodes))
+        # 切换话题后同样不渲染。
         self.plugin.select_group(gid, other)
         self.assertFalse(any(n.get("key") == key for n in walk_ui(self.render()["main_view"])))
-        self.plugin.select_group(gid, tid)
-        self.render()
+        # list_pending_decisions / resolve_user_decision 仍正常生效。
+        pending = mcp.call_tool(self.plugin, {
+            "tool_name": "list_pending_decisions", "caller": "bot", "caller_target": "bots",
+            "arguments": {"group_id": gid, "topic_id": tid},
+        })["structured_content"]["decisions"]
+        self.assertEqual([item["decision_id"] for item in pending], [decision["decision_id"]])
         mcp.call_tool(self.plugin, {
             "tool_name": "resolve_user_decision", "caller": "bot", "caller_target": "bots",
             "arguments": {"group_id": gid, "decision_id": decision["decision_id"], "selected_option_id": "first"},
         })
+        remaining = mcp.call_tool(self.plugin, {
+            "tool_name": "list_pending_decisions", "caller": "bot", "caller_target": "bots",
+            "arguments": {"group_id": gid, "topic_id": tid},
+        })["structured_content"]["decisions"]
+        self.assertEqual(remaining, [])
+        self.plugin.select_group(gid, tid)
         self.assertFalse(any(n.get("key") == key for n in walk_ui(self.render()["main_view"])))
 
     def test_view_button_tracks_host_popover_visibility(self):

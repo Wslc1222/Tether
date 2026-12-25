@@ -753,7 +753,7 @@ def build_header_tools(group, members, *, active, view_active, members_active, v
 
 def build_main_view(
     group, members=(), messages=(), *, member_states=None,
-    controls=(), decisions=(), composer_revision=0, composer_initial_value="", reply_to=None,
+    controls=(), composer_revision=0, composer_initial_value="", reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
     executions=None, earlier_message=None, reading_revision=0,
     member_filter=None, hidden_replies=0, pinned_streaming=(), queue_items=(),
@@ -783,24 +783,6 @@ def build_main_view(
     today = datetime.now().date()
     timeline_header = []
     timeline_footer = []
-    # 决策通过外部助手提交，桌面只展示当前话题尚未解决的请求。
-    for decision in decisions:
-        details = [_row([_text("待拍板", "label", "accent"),
-                         _text(decision["requester_name"], "caption", "muted", truncate=True)], wrap=False),
-                   _text(decision["title"], "heading")]
-        if decision["summary"]:
-            details.append(_text(decision["summary"], max_lines=3))
-        for option in decision["options"]:
-            details.append({
-                "kind": "box", "tooltip": option.get("description", ""),
-                "children": [_text(("推荐 · " if option.get("recommended") else "· ") + option["label"],
-                                   "caption", "accent" if option.get("recommended") else "muted")],
-            })
-        details.append(_text("请在外部助手中确认选择", "caption", "muted"))
-        timeline_footer.append({
-            "kind": "box", "key": f"decision-{decision['decision_id']}", "gap": "xs",
-            "node_style": {**CARD_STYLE, "padding": 12, "elevation": "raised"}, "children": details,
-        })
     if earlier_count > 0:
         timeline_header.append(_row([
             _button(

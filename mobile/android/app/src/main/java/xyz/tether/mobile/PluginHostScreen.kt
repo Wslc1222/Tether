@@ -412,7 +412,7 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
     val slot = ui.slot
     val name = slot.slot
     val connected = c.phase == ConnectionPhase.CONNECTED
-    val dockInset = if (name == "main_header") 0.dp else LocalFloatingDockInset.current
+    val dockInset = pluginSlotDockInset(name, LocalFloatingDockInset.current)
     val web = p.usesWebView(name)
     val root = c.sessionState.pluginViews[slot]
     val attempt = ui.attempt
@@ -450,23 +450,35 @@ private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: Plu
         CircularProgressIndicator(Modifier.size(24.dp))
         return
     }
+    val floatingChat = root.hasFloatingChatLayout()
     val composer = root.nodes("children").any { it.str("kind") == "chat_composer" }
-    val scroll = !composer && when (name) {
+    val scroll = !floatingChat && !composer && when (name) {
         "main_view" -> p.rail?.str("main_layout") != "fixed"
         "main_header","command_tab" -> false
         else -> !root.flag("grow")
     }
     key(ui) {
-        Column {
+        Column(if (floatingChat) Modifier.fillMaxSize() else Modifier) {
             if (ui.drag != null) Row(Modifier.fillMaxWidth().background(TetherPalette.insetBg)) {
                 Text("移动到高亮区域",Modifier.weight(1f).padding(12.dp))
                 TextButton({ ui.drag = null }) { Text("取消") }
             }
-            // 滚动视图只在内容末尾留白。固定视图在测量时为底部输入栏让出空间。
-            val viewport = if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier
-            Column(viewport.padding(bottom = dockInset)) {
-                val inset = name == "main_view" && p.rail?.flag("hide_host_header") != true && !composer
-                ui.Node(root, if (inset) Modifier.padding(10.dp) else Modifier)
+            // 浮空聊天布局让时间线铺满到底部边缘，由时间线内部避让浮空输入卡和底栏。
+            val viewport = when {
+                floatingChat -> Modifier.weight(1f).fillMaxWidth()
+                scroll -> Modifier.verticalScroll(rememberScrollState()).padding(bottom = dockInset)
+                else -> Modifier.padding(bottom = dockInset)
+            }
+            Column(viewport) {
+                val inset = name == "main_view" && p.rail?.flag("hide_host_header") != true && !composer && !floatingChat
+                ui.Node(
+                    root,
+                    when {
+                        floatingChat -> Modifier.fillMaxSize()
+                        inset -> Modifier.padding(10.dp)
+                        else -> Modifier
+                    },
+                )
             }
         }
     }

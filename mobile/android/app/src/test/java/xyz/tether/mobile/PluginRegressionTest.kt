@@ -371,4 +371,65 @@ class PluginRegressionTest {
         detachCurrent()
         assertNull(directory.current)
     }
+
+    @Test fun floatingChatLayoutMatchesOnlyVisibleVerticalChatContainers() {
+        val timeline = """{"kind":"chat_timeline","key":"t"}"""
+        val composer = """{"kind":"chat_composer","key":"c"}"""
+        assertTrue(obj("""{"kind":"column","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertTrue(obj("""{"kind":"box","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertTrue(obj("""{"kind":"box","direction":"column","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertTrue(obj("""{"kind":"box","direction":"vertical","children":[{"kind":"text","value":"banner"},$timeline,$composer]}""").hasFloatingChatLayout())
+
+        // 缺少时间线或输入框时不启用叠层布局。
+        assertFalse(obj("""{"kind":"column","children":[$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"column","children":[$timeline]}""").hasFloatingChatLayout())
+
+        // 横向容器或非垂直聊天根容器保持原有布局。
+        assertFalse(obj("""{"kind":"row","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"column","direction":"row","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"box","direction":"horizontal","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"box","direction":"row","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"card","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"scroll","children":[$timeline,$composer]}""").hasFloatingChatLayout())
+
+        // 隐藏节点或嵌套非直接子节点不触发叠层布局。
+        assertFalse(obj("""{"kind":"column","visible":false,"children":[$timeline,$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"column","children":[{"kind":"chat_timeline","visible":false},$composer]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"column","children":[$timeline,{"kind":"chat_composer","visible":false}]}""").hasFloatingChatLayout())
+        assertFalse(obj("""{"kind":"column","children":[{"kind":"box","children":[$timeline]},$composer]}""").hasFloatingChatLayout())
+    }
+
+    @Test fun floatingComposerBottomPaddingTracksDockVisibility() {
+        assertEquals(2.dp, pluginComposerBottomPadding(FloatingDockHeight))
+        assertEquals(2.dp, pluginComposerBottomPadding(DockHandleHeight))
+        assertEquals(8.dp, pluginComposerBottomPadding(0.dp))
+    }
+
+    @Test fun pluginSlotDockInsetAppliesToNonHeaderSlots() {
+        assertEquals(0.dp, pluginSlotDockInset("main_header", FloatingDockHeight))
+        assertEquals(FloatingDockHeight, pluginSlotDockInset("main_view", FloatingDockHeight))
+        assertEquals(FloatingDockHeight, pluginSlotDockInset("command_tab", FloatingDockHeight))
+        assertEquals(FloatingDockHeight, pluginSlotDockInset("right_panel", FloatingDockHeight))
+        assertEquals(DockHandleHeight, pluginSlotDockInset("command_tab", DockHandleHeight))
+        assertEquals(0.dp, pluginSlotDockInset("main_view", 0.dp))
+    }
+
+    @Test fun pluginComposerHeightBudgetProtectsMainCardAcrossViewportHeights() {
+        // 正常竖屏：取屏幕 60% 上限，辅助区按 55% 封顶且为主输入卡保留充足空间。
+        val portrait = pluginComposerHeightBudget(availableHeight = 760.dp, screenHeight = 840.dp)
+        assertEquals(504f, portrait.maxHeight.value, 0.01f)
+        assertEquals(portrait.maxHeight.value * .55f, portrait.auxMaxHeight.value, 0.01f)
+        assertTrue(portrait.maxHeight - portrait.auxMaxHeight >= 112.dp)
+
+        // 320dp 矮横屏（键盘弹起后可用高度 180dp）：为主输入卡保底 112dp。
+        val landscape = pluginComposerHeightBudget(availableHeight = 180.dp, screenHeight = 320.dp)
+        assertEquals(180f, landscape.maxHeight.value, 0.01f)
+        assertEquals(68f, landscape.auxMaxHeight.value, 0.01f)
+        assertEquals(112f, (landscape.maxHeight - landscape.auxMaxHeight).value, 0.01f)
+
+        // 极小可用高度：辅助区归零，全部预算留给主输入卡。
+        val tiny = pluginComposerHeightBudget(availableHeight = 96.dp, screenHeight = 320.dp)
+        assertEquals(96f, tiny.maxHeight.value, 0.01f)
+        assertEquals(0f, tiny.auxMaxHeight.value, 0.01f)
+    }
 }
