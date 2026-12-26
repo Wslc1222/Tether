@@ -2,7 +2,9 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
 };
-use tether_plugins::{PluginAppearance, PluginMotionMode, PluginTheme, ThemePreference};
+use tether_plugins::{
+    PluginAppearance, PluginMotionMode, PluginTheme, ReadingWidth, ThemePreference,
+};
 
 use gpui_kit::{
     black,
@@ -33,6 +35,7 @@ pub(super) fn tabular_numbers() -> FontFeatures {
 pub(crate) struct Palette {
     pub(super) raw_accent: u32,
     pub(super) preference: ThemePreference,
+    pub(super) reading_width: ReadingWidth,
     pub(super) island_bg: Hsla,
     pub(super) island_border: Hsla,
     pub(super) highlight_border: Hsla,
@@ -147,6 +150,7 @@ pub(crate) struct AppearanceKey {
     accent: u32,
     reduced: bool,
     preference: ThemePreference,
+    reading_width: ReadingWidth,
 }
 
 #[cfg(target_os = "macos")]
@@ -211,6 +215,23 @@ pub(crate) fn sync(window: &mut Window, cx: &mut App) {
     change_theme(mode, accent, window, cx);
 }
 
+pub(super) fn set_reading_width(mode: ReadingWidth, cx: &mut App) {
+    let mut palette = Palette::current(cx);
+    if palette.reading_width != mode {
+        palette.reading_width = mode;
+        save_pref(
+            "ReadingWidth",
+            match mode {
+                ReadingWidth::Standard => "standard",
+                ReadingWidth::Wide => "wide",
+            },
+            cx,
+        );
+        cx.set_global(palette);
+        cx.refresh_windows();
+    }
+}
+
 pub(super) fn set_theme(mode: ThemePreference, window: &mut Window, cx: &mut App) {
     let value = match mode {
         ThemePreference::System => "system",
@@ -229,6 +250,13 @@ fn change_theme(mode: ThemePreference, accent: u32, window: &mut Window, cx: &mu
     }
     let mut palette = Palette::with_accent(cx.theme().is_dark(), accent);
     palette.preference = mode;
+    palette.reading_width = cx.try_global::<Palette>().map_or_else(
+        || match read_pref("ReadingWidth", cx).as_deref() {
+            Some("wide") => ReadingWidth::Wide,
+            _ => ReadingWidth::Standard,
+        },
+        |current| current.reading_width,
+    );
     palette.apply(cx);
 }
 
@@ -327,6 +355,7 @@ impl Palette {
         Self {
             raw_accent,
             preference: ThemePreference::System,
+            reading_width: ReadingWidth::Standard,
             rail_bg,
             sidebar_bg,
             canvas_bg,
@@ -382,6 +411,7 @@ impl Palette {
         if palette.is_dark != dark {
             palette = Self {
                 preference: palette.preference,
+                reading_width: palette.reading_width,
                 ..Self::with_accent(dark, palette.raw_accent)
             };
         }
@@ -395,6 +425,7 @@ impl Palette {
             accent: self.raw_accent,
             reduced: self.reduce_motion,
             preference: self.preference,
+            reading_width: self.reading_width,
         }
     }
 
@@ -475,6 +506,7 @@ impl Palette {
         web_motion_tokens(self.reduce_motion, &mut tokens);
         PluginAppearance {
             theme_preference: self.preference,
+            reading_width: self.reading_width,
             theme: if self.is_dark {
                 PluginTheme::Dark
             } else {

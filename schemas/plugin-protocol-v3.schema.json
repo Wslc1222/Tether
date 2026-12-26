@@ -801,6 +801,16 @@
       "then": {"required": ["params"], "properties": {"params": {"type": "object", "maxProperties": 0}}}
     },
     {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.set_reading_width"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {
+          "type": "object", "required": ["mode"], "additionalProperties": false,
+          "properties": {"mode": {"$ref": "#/$defs/ReadingWidth"}}
+        }}
+      }
+    },
+    {
       "if": {"required": ["method"], "properties": {"method": {"const": "app.set_theme"}}},
       "then": {
         "required": ["params"],
@@ -3828,12 +3838,14 @@
       "additionalProperties": false,
       "required": ["theme"]
     },
+    "ReadingWidth": {"enum": ["standard", "wide"]},
     "ThemePreference": {"enum": ["system", "light", "dark"]},
     "AccentHex": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$", "maxLength": 7},
     "AppearanceState": {
       "$ref": "#/$defs/MotionPreferencePair",
       "type": "object",
       "properties": {
+        "reading_width": {"$ref": "#/$defs/ReadingWidth"},
         "theme_preference": {"$ref": "#/$defs/ThemePreference"},
         "theme": {"enum": ["light", "dark"]},
         "accent_hex": {"$ref": "#/$defs/AccentHex"},
@@ -3841,7 +3853,7 @@
         "reduce_motion": {"type": "boolean"},
         "tokens": {"type": "object", "additionalProperties": {"type": "string"}}
       },
-      "required": ["theme_preference", "theme", "accent_hex", "motion_mode", "reduce_motion", "tokens"],
+      "required": ["reading_width", "theme_preference", "theme", "accent_hex", "motion_mode", "reduce_motion", "tokens"],
       "additionalProperties": false
     },
     "MotionPreferencePair": {

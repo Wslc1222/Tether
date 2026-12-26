@@ -10,7 +10,82 @@ use gpui_kit::{
     *,
 };
 
-use super::super::{reading_position::ReadingAnchor, TetherWindow, READING_WIDTH};
+use super::super::{reading_position::ReadingAnchor, Palette, TetherWindow};
+
+// 仅在主窗口构建当前帧子树期间可用。嵌套插件仍须测量自己的可用宽度。
+pub(in crate::ui) struct SidesClosed(pub bool);
+impl Global for SidesClosed {}
+
+pub(in crate::ui) struct ReadingColumn {
+    pub left: Pixels,
+    pub right: Pixels,
+    pub limit: Pixels,
+    pub outside_avatar: bool,
+    pub rail_inset: Pixels,
+    pub measure: AnyElement,
+}
+
+impl ReadingColumn {
+    pub fn new(id: ElementId, window: &mut Window, cx: &mut App) -> Self {
+        let measured = window.use_keyed_state((id.clone(), "chat-width"), cx, |_, _| px(0.));
+        let width = *measured.read(cx);
+        let immersive = width >= px(1150.) && cx.try_global::<SidesClosed>().is_some_and(|s| s.0);
+        let wide = Palette::current(cx).reading_width == tether_plugins::ReadingWidth::Wide;
+        let outside_avatar = (width - px(740.)) / 2. >= px(56.);
+        let (left, right) = if outside_avatar {
+            (px(56.), px(56.))
+        } else {
+            (px(16.), super::minimap::hot_width() + px(4.))
+        };
+        let limit = gpui_kit::base::motion::transition(
+            (id, "reading-limit"),
+            if wide {
+                px(1180.)
+            } else if immersive {
+                px(900.)
+            } else {
+                px(740.)
+            },
+            gpui_kit::base::motion::Transition::new(cx.theme().motion_tokens().duration_normal)
+                .easing(cx.theme().motion_tokens().easing_move.clone()),
+            window,
+            cx,
+        );
+        // 上下排版时不保留头像列，直接使用两侧安全边距之间的全部宽度。
+        let limit = if outside_avatar {
+            limit
+        } else {
+            width.max(px(740.))
+        };
+        let rail_inset = if immersive {
+            ((width - limit) / 2. - px(24.) - super::minimap::hot_width()).max(px(0.))
+        } else {
+            px(0.)
+        };
+        let measure = canvas(
+            move |bounds, _, cx| {
+                if width != bounds.size.width {
+                    measured.update(cx, |value, cx| {
+                        *value = bounds.size.width;
+                        cx.notify();
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element();
+        Self {
+            left,
+            right,
+            limit,
+            outside_avatar,
+            rail_inset,
+            measure,
+        }
+    }
+}
 
 pub(in crate::ui) fn active_turn_index(
     turn_offsets: &[(usize, Pixels)],
@@ -427,7 +502,6 @@ pub(in crate::ui) fn timeline_content(
 ) -> Div {
     v_flex()
         .w_full()
-        .max_w(px(READING_WIDTH))
         .mx_auto()
         .gap(gap)
         .when(empty.is_some(), |content| content.min_h_full())
@@ -450,6 +524,7 @@ pub(in crate::ui) struct Timeline {
     pub viewport: ChatViewport,
     pub focus: FocusHandle,
     pub content: Div,
+    pub column: ReadingColumn,
     pub rail: Option<super::minimap::Minimap>,
     pub sync_embeds: bool,
 }
@@ -501,6 +576,7 @@ impl Timeline {
         #[cfg(not(target_os = "macos"))]
         let _ = self.sync_embeds;
         timeline
+            .child(self.column.measure)
             .child(
                 div()
                     .id(self.id)
@@ -508,14 +584,12 @@ impl Timeline {
                     .debug_selector(move || self.selector.into())
                     .flex_1()
                     .min_h_0()
-                    .px_6()
-                    .when(self.rail.is_some(), |timeline| {
-                        timeline.pr(super::minimap::hot_width() + px(4.))
-                    })
+                    .pl(self.column.left)
+                    .pr(self.column.right)
                     .pt_5()
                     .overflow_y_scroll()
                     .track_scroll(&self.viewport.timeline_scroll)
-                    .child(self.content),
+                    .child(self.content.max_w(self.column.limit)),
             )
             .when_some(self.rail, |timeline, rail| {
                 timeline

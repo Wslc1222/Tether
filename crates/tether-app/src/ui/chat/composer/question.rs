@@ -299,7 +299,7 @@ pub(in crate::ui) fn question_card(
                                         }
                                     } else {
                                         field.selection.select_custom(multi_select);
-                                        // 标题占第一个子项，每题随后占选项和文本框两个位置。
+                                        // 说明占第一个子项，每题随后占选项和文本框两个位置。
                                         draft.scroll.scroll_to_item(index * 2 + 2);
                                         field
                                             .custom_input
@@ -356,6 +356,30 @@ pub(in crate::ui) fn question_card(
         .map(|card| crate::ui::raised(card, palette, 14., crate::ui::palette::Elevation::Card))
         .bg(palette.surface_bg)
         .overflow_hidden()
+        // 固定成员和标题，只滚动问题内容，定位补充输入时不会把成员名卷出半行。
+        .children(card.title.map(|title| {
+            h_flex()
+                .flex_shrink_0()
+                .min_w_0()
+                .px_3()
+                .pt_2()
+                .gap_2()
+                .children(card.actor.map(|actor| {
+                    Label::new(actor.to_owned())
+                        .max_w(relative(0.35))
+                        .truncate()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                }))
+                .child(
+                    Label::new(title.to_owned())
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM),
+                )
+        }))
         .child(
             v_flex()
                 .id("question-scroll")
@@ -365,26 +389,11 @@ pub(in crate::ui) fn question_card(
                 .overflow_y_scroll()
                 .track_scroll(&scroll)
                 .px_3()
-                .pt_2()
-                .pb_2()
+                .when_else(card.title.is_some(), |body| body.py_1(), |body| body.py_2())
                 .child(
                     v_flex()
                         .gap_2()
                         .flex_shrink_0()
-                        .children(card.title.map(|title| {
-                            h_flex()
-                                .gap_2()
-                                .children(card.actor.map(|actor| {
-                                    Label::new(actor.to_owned())
-                                        .text_xs()
-                                        .text_color(palette.text_secondary)
-                                }))
-                                .child(
-                                    Label::new(title.to_owned())
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM),
-                                )
-                        }))
                         .children(
                             card.message
                                 .filter(|text| !text.trim().is_empty())
@@ -394,9 +403,7 @@ pub(in crate::ui) fn question_card(
                                         .text_color(palette.text_secondary)
                                 }),
                         )
-                        .when(card.title.is_some() || card.message.is_some(), |title| {
-                            title.mb_2()
-                        }),
+                        .when(card.message.is_some(), |row| row.mb_2()),
                 )
                 .children(questions),
         )
@@ -406,7 +413,7 @@ pub(in crate::ui) fn question_card(
                 .justify_between()
                 .gap_2()
                 .px_3()
-                .py_2()
+                .when_else(card.title.is_some(), |bar| bar.py_1(), |bar| bar.py_2())
                 .border_t_1()
                 .border_color(palette.hairline)
                 .child(

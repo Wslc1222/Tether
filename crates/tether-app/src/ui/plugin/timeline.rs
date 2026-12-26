@@ -9,12 +9,16 @@ use gpui_kit::{
     },
     *,
 };
-use tether_plugins::ui::{ChatTimeline, ChatTimelinePresentation, UiNode};
+use tether_plugins::ui::{
+    ChatMessageAppearance, ChatMessageRole, ChatTimeline, ChatTimelinePresentation, Tone, UiNode,
+};
 
 use crate::ui::{
     chat::{
         minimap::{ChatMinimapEntry, Jump},
-        timeline::{timeline_content, ChatViewport, Timeline, TimelineItem, TimelineMeasure},
+        timeline::{
+            timeline_content, ChatViewport, ReadingColumn, Timeline, TimelineItem, TimelineMeasure,
+        },
     },
     markdown::RenderCache,
     reading_position::ReadingAnchor,
@@ -96,6 +100,7 @@ impl PluginRenderer<'_, '_> {
                     .into_any_element(),
             );
         }
+        let column = ReadingColumn::new(scope.clone().into(), self.window, self.cx);
         let mut render_nodes = |slot: &str, nodes: &[UiNode]| {
             nodes
                 .iter()
@@ -106,8 +111,54 @@ impl PluginRenderer<'_, '_> {
                 .collect::<Vec<_>>()
         };
         header.extend(render_nodes("header", &node.header));
-        let items = render_nodes("items", &node.items);
         let footer = render_nodes("footer", &node.footer);
+        let mut items = Vec::with_capacity(node.items.len());
+        let mut previous = None;
+        for (index, child) in node.items.iter().enumerate() {
+            let fallback = || SharedString::from(format!("{path}/items/{index}"));
+            let UiNode::ChatMessage(message) = child else {
+                previous = None;
+                items.extend(self.node(child, fallback(), false));
+                continue;
+            };
+            let sender = message
+                .sender
+                .as_ref()
+                .filter(|_| message.role == ChatMessageRole::Assistant)
+                .map(|sender| sender.name.as_str());
+            let continuation = sender.is_some()
+                && sender == previous
+                && message.reply_to.is_none()
+                && !matches!(
+                    message.appearance,
+                    Some(ChatMessageAppearance::Danger | ChatMessageAppearance::Warning)
+                )
+                && !matches!(message.status_tone, Some(Tone::Danger | Tone::Warning))
+                && !matches!(message.card_tone, Some(Tone::Danger | Tone::Warning));
+            // 与单独的 chat_message 同用 key，分页及合并不能重置过程展开状态。
+            let key = message
+                .key
+                .as_ref()
+                .map_or_else(fallback, |key| format!("key/{key}").into());
+            self.widgets.rendered_widgets.insert(key.clone());
+            let row = self.chat_message_row(message, key, column.outside_avatar, continuation);
+            // 时间线的非消息节点沿用 12px 基础间距，发言按实际相邻关系调节。
+            let gap = if continuation {
+                -6.
+            } else if index > 0 && (previous.is_some() || sender.is_some()) {
+                6.
+            } else {
+                0.
+            };
+            items.push(
+                div()
+                    .debug_selector(|| format!("chat-row:{index}"))
+                    .mt(px(gap))
+                    .child(row)
+                    .into_any_element(),
+            );
+            previous = sender;
+        }
         let empty = node
             .empty_state
             .as_deref()
@@ -240,12 +291,20 @@ impl PluginRenderer<'_, '_> {
                     cx.notify();
                 });
             });
-            viewport.rail(&scope, entries, jump, self.window, self.cx)
+            viewport.rail(
+                &scope,
+                entries,
+                jump,
+                column.rail_inset,
+                self.window,
+                self.cx,
+            )
         });
 
         Timeline {
             id: scope,
             selector: "plugin-node:chat-timeline",
+            column,
             viewport: view.viewport,
             focus: view.focus,
             content,

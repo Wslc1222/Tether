@@ -17,7 +17,7 @@ use crate::icons::AppIcon;
 use super::super::{
     icon_button, motion,
     palette::{tabular_numbers, Elevation, RADIUS_CARD, RADIUS_CONTROL},
-    Palette, CHROME_TOP, READING_WIDTH,
+    Palette, CHROME_TOP,
 };
 
 mod question;
@@ -40,6 +40,7 @@ impl Dock {
         cx: &mut App,
     ) -> Stateful<Div> {
         let id = id.into();
+        let column = super::timeline::ReadingColumn::new(id.clone(), window, cx);
         let viewport_height = window.viewport_size().height;
         let controls_height = viewport_height * 0.36;
         let question_height = controls_height - px(if self.switcher.is_some() { 48. } else { 8. });
@@ -67,23 +68,32 @@ impl Dock {
             // 固定输入区只使用视口的一部分，超额内容在控制卡区域滚动。
             .max_h((viewport_height - px(crate::ui::ISLAND_TOP + CHROME_TOP)) * 0.75)
             .flex_shrink_0()
-            .px(relative(0.03))
+            .pl(column.left)
+            .pr(column.right)
+            .child(column.measure)
             .pb(px(28.))
-            .when(!controls.is_empty(), |dock| {
-                dock.child(
-                    v_flex()
-                        .id("composer-controls")
-                        .debug_selector(|| "composer-controls".into())
-                        .max_h(controls_height)
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .children(controls),
-                )
-            })
-            .child(self.frame.flex_shrink_0())
-            .children(
-                self.footer
-                    .map(|footer| div().flex_shrink_0().child(footer)),
+            .child(
+                v_flex()
+                    .min_h_0()
+                    .w_full()
+                    .max_w(column.limit)
+                    .mx_auto()
+                    .when(!controls.is_empty(), |dock| {
+                        dock.child(
+                            v_flex()
+                                .id("composer-controls")
+                                .debug_selector(|| "composer-controls".into())
+                                .max_h(controls_height)
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .children(controls),
+                        )
+                    })
+                    .child(self.frame.flex_shrink_0())
+                    .children(
+                        self.footer
+                            .map(|footer| div().flex_shrink_0().child(footer)),
+                    ),
             )
     }
 }
@@ -150,7 +160,6 @@ pub(in crate::ui) fn frame(
     v_flex()
         .debug_selector(|| "composer".into())
         .w_full()
-        .max_w(px(READING_WIDTH))
         .min_h(px(48.))
         .mx_auto()
         .pb(px(5.))
@@ -184,15 +193,11 @@ pub(in crate::ui) fn toolbar(leading: impl IntoElement, trailing: impl IntoEleme
 }
 
 pub(in crate::ui) fn footer() -> Div {
-    h_flex()
-        .mt(px(5.))
-        .mx_auto()
-        .w_full()
-        .max_w(px(READING_WIDTH))
+    h_flex().mt(px(5.)).mx_auto().w_full()
 }
 
 fn lane() -> Div {
-    v_flex().w_full().max_w(px(READING_WIDTH)).mx_auto().mb_2()
+    v_flex().w_full().mx_auto().mb_2()
 }
 
 pub(in crate::ui) fn reply_bar(label: &str, cancel: Button, palette: Palette) -> Div {
@@ -363,19 +368,35 @@ pub(in crate::ui) fn approval_card(
         .bg(palette.surface_bg)
         .child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .min_w_0()
                 .child(
-                    Icon::new(AppIcon::LockKeyhole)
-                        .size(px(14.))
-                        .text_color(palette.syntax_constant),
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            Icon::new(AppIcon::LockKeyhole)
+                                .size(px(14.))
+                                .text_color(palette.syntax_constant),
+                        )
+                        .children(actor.map(|actor| {
+                            Label::new(actor.to_owned())
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                        })),
                 )
-                .children(actor.map(|actor| {
-                    Label::new(actor.to_owned())
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                }))
-                .child(Label::new(title.to_owned()).font_semibold().text_sm()),
+                .child(
+                    Label::new(title.to_owned())
+                        .flex_1()
+                        .when(actor.is_some(), |label| label.flex_basis(px(460.)))
+                        .min_w_0()
+                        .whitespace_normal()
+                        .font_semibold()
+                        .text_sm(),
+                ),
         )
         .children(detail.map(|detail| {
             div()

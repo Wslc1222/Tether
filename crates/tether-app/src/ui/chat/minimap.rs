@@ -48,6 +48,7 @@ impl ChatViewport {
         scope: &str,
         entries: impl Iterator<Item = ChatMinimapEntry<'a>>,
         jump: Jump,
+        inset: Pixels,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
     ) -> Minimap {
@@ -72,7 +73,7 @@ impl ChatViewport {
             .track_focus(&group)
             .tab_group()
             .absolute()
-            .right_0()
+            .right(inset)
             .top_0()
             .bottom_0()
             .w(hot_width())
@@ -97,7 +98,7 @@ impl ChatViewport {
             let bounds = self.timeline_scroll.bounds();
             let offset = self.rail_scroll.offset().y;
             let row_at = move |pos: Point<Pixels>| {
-                let x = bounds.right() - pos.x;
+                let x = bounds.right() - inset - pos.x;
                 let y = pos.y - bounds.top();
                 (x >= hot_width() - RAIL_WIDTH
                     && x <= hot_width()
@@ -187,8 +188,8 @@ impl ChatViewport {
                     })
                     .when_else(
                         item.substantial,
-                        |m| m.w(px(4.5)).h(px(15.)),
-                        |m| m.size(px(6.)),
+                        |m| m.w(px(16.)).h(px(3.)),
+                        |m| m.w(px(9.)).h(px(3.)),
                     );
                 let Some(item_focus) = item_focus else {
                     rail = rail.child(
@@ -216,11 +217,12 @@ impl ChatViewport {
                     |source| format!("第 {} 轮 · {source}：{}{hint}", index + 1, item.preview),
                 );
                 if highlight {
-                    let width = (bounds.size.width - hot_width() - px(16.)).clamp(px(0.), px(300.));
+                    let width =
+                        (bounds.size.width - inset - hot_width() - px(16.)).clamp(px(0.), px(300.));
                     let height = px(32.);
                     let y = (TOP + ROW * (index as f32 + 0.5) + offset - height / 2.)
                         .clamp(px(0.), (bounds.size.height - height).max(px(0.)));
-                    let right = hot_width() + px(8.);
+                    let right = inset + hot_width() + px(8.);
                     #[cfg(target_os = "macos")]
                     {
                         preview_bounds = Some(Bounds::new(

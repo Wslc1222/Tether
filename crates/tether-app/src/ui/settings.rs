@@ -318,6 +318,7 @@ impl TetherWindow {
             palette::save_pref("AccentHex", &value, cx);
             let mut palette = Palette::with_accent(current.is_dark, hex);
             palette.preference = current.preference;
+            palette.reading_width = current.reading_width;
             palette.apply(cx);
         }
         cx.notify();
@@ -615,6 +616,8 @@ impl TetherWindow {
             .child(self.notification_settings(cx))
             .child(divider())
             .child(self.title_generation_settings(window, cx))
+            .child(divider())
+            .child(self.reading_settings(window, cx))
             .child(divider())
             .child(self.attachment_settings(cx));
         let runners = settings_card(palette)
@@ -1054,6 +1057,47 @@ impl TetherWindow {
         self.clear_closing_toast_if_reduced(cx);
         super::palette::save_pref(super::MOTION_MODE_KEY, mode.as_str(), cx);
         cx.notify();
+    }
+
+    fn reading_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use tether_plugins::ReadingWidth::{Standard, Wide};
+
+        let palette = Palette::current(cx);
+        let slider = super::motion::SegmentSlider::new("reading-width", true, window, cx);
+        let segments = [
+            (Standard, "标准", "reading-standard"),
+            (Wide, "宽屏", "reading-wide"),
+        ]
+        .map(|(mode, label, id)| {
+            segment_button(
+                Button::new(id)
+                    .label(label)
+                    .accessibility_label(format!("阅读宽度：{label}"))
+                    .on_click(cx.listener(move |_, _, _, cx| palette::set_reading_width(mode, cx))),
+                id,
+                palette.reading_width == mode,
+                &slider,
+                palette,
+                window,
+                cx,
+            )
+            .debug_selector(move || id.into())
+        });
+        h_flex()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new("阅读宽度").text_sm().font_semibold())
+                    .child(
+                        Label::new("标准（弹性居中） · 宽屏（铺满主岛，最宽 1180px）")
+                            .text_xs()
+                            .text_color(palette.text_secondary),
+                    ),
+            )
+            .child(segmented_control(palette, &slider, segments).flex_shrink_0())
     }
 
     fn motion_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

@@ -666,6 +666,9 @@ fn desktop_appearance_rpc_reads_and_changes_the_actual_preference(cx: &mut TestA
     };
     for (method, params) in [
         ("app.get_appearance", json!({"x":0})),
+        ("app.set_reading_width", json!({"mode":"auto"})),
+        ("app.set_reading_width", json!({"other":"wide"})),
+        ("app.set_reading_width", json!({"mode":"wide","extra":0})),
         ("app.set_theme", json!({"mode":"auto"})),
         ("app.set_theme", json!(["dark"])),
         ("app.set_accent", json!({})),
@@ -679,6 +682,11 @@ fn desktop_appearance_rpc_reads_and_changes_the_actual_preference(cx: &mut TestA
             "invalid_params"
         );
     }
+    assert_eq!(
+        call(&mut visual, "app.get_appearance", json!({})).unwrap()["reading_width"],
+        "standard"
+    );
+    call(&mut visual, "app.set_reading_width", json!({"mode":"wide"})).unwrap();
     for mode in ["dark", "light", "system"] {
         call(&mut visual, "app.set_theme", json!({"mode":mode})).unwrap();
         visual.update(crate::ui::palette::sync);
@@ -692,6 +700,7 @@ fn desktop_appearance_rpc_reads_and_changes_the_actual_preference(cx: &mut TestA
     assert_eq!(before["accent_hex"], "#111111");
     call(&mut visual, "app.set_accent", json!({"hex":"#ff00bb"})).unwrap();
     let after = call(&mut visual, "app.get_appearance", json!({})).unwrap();
+    assert_eq!(after["reading_width"], "wide");
     assert_eq!(after["accent_hex"], "#FF00BB");
     assert_eq!(before["theme"], after["theme"]);
     assert_ne!(
@@ -6121,15 +6130,27 @@ hide_host_header = true
         .collect();
     cx.update(gpui_kit::init);
     for (width, height, mode, queued) in [
+        (820., 540., ThemeMode::Dark, 0),
         (1040., 670., ThemeMode::Light, 1),
         (1120., 720., ThemeMode::Dark, 3),
     ] {
         let rows: Vec<_> = (1..=queued)
             .map(|i| json!({"id":format!("queued-{i}"),"preview":"排队内容","remove_action_id":"remove"}))
             .collect();
-        snapshot.views.insert(
-            PluginSlot::MainView,
-            serde_json::from_value(json!({
+        let root = if queued == 0 {
+            json!({
+                "kind":"column","grow":true,"gap":"none","children":[
+                    {"kind":"scroll","grow":true,"children":[{"kind":"text","value":"消息"}]},
+                    {"kind":"chat_composer","key":"composer","input_key":"draft","action_id":"send","value":"",
+                     "controls":[{"kind":"question","id":"question","actor":"执行者-1","title":"确认执行方式",
+                       "questions":[{"id":"choice","prompt":"选择执行方案","allow_custom":true,
+                         "options":[{"value":"a","label":"方案一"},{"value":"b","label":"方案二"}]}],
+                       "submit_action_id":"answer","skip_action_id":"skip"}],
+                     "trailing_actions":[{"kind":"button","label":"发送","action_id":"send"}]}
+                ]
+            })
+        } else {
+            json!({
                 "kind":"column","key":"root","grow":true,"gap":"none","children":[
                     {"kind":"box","min_height":40,"children":[{"kind":"text","value":"群聊"}]},
                     {"kind":"scroll","key":"chat_scroll","grow":true,"children":[
@@ -6157,8 +6178,11 @@ hide_host_header = true
                      "footer":{"kind":"text","value":"底栏状态"}
                     }
                 ]
-            }))
-            .unwrap(),
+            })
+        };
+        snapshot.views.insert(
+            PluginSlot::MainView,
+            serde_json::from_value(root).unwrap(),
         );
         let catalog = PluginCatalog {
             scan: 1,
@@ -6176,6 +6200,42 @@ hide_host_header = true
         });
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         draw(&mut visual);
+        if queued == 0 {
+            let body = visual.debug_bounds("question-scroll").unwrap();
+            let option = visual.debug_bounds("question-option:0:2").unwrap();
+            visual.simulate_event(ScrollEvent {
+                position: body.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), body.center().y - option.center().y)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+                source: Default::default(),
+            });
+            click(&mut visual, "question-option:0:2");
+            draw(&mut visual);
+            let input = visual.debug_bounds("question-input:0").unwrap();
+            let submit = visual.debug_bounds("question-submit").unwrap();
+            let body = visual.debug_bounds("question-scroll").unwrap();
+            let controls = visual.debug_bounds("composer-controls").unwrap();
+            let actor = visual.update(|window, _| {
+                texts(window)
+                    .into_iter()
+                    .rev()
+                    .find(|t| t.text() == "执行者-1")
+                    .unwrap()
+                    .bounds()
+            });
+            assert!(
+                actor.top() >= controls.top() && actor.bottom() <= body.top(),
+                "{actor:?} {controls:?} {body:?}"
+            );
+            assert!(
+                input.top() >= body.top() && input.bottom() + px(3.) <= body.bottom(),
+                "{input:?} {body:?}"
+            );
+            assert_eq!(submit.intersect(&controls), submit);
+            assert!(submit.top() >= body.bottom());
+            continue;
+        }
         let timeline = visual.debug_bounds("plugin-node:scroll").unwrap();
         let editor = visual.debug_bounds("plugin-node:textarea").unwrap();
         let frame = visual.debug_bounds("composer").unwrap();
@@ -6467,7 +6527,7 @@ main_layout = "fixed"
                 .map(|label| painted.iter().any(|t| t.visible() && t.text() == label))
         })
     };
-    assert_eq!(actions(&mut visual), [false, false]);
+    assert_eq!(actions(&mut visual), [true, false]);
     visual.simulate_mouse_move(message.center(), None, Default::default());
     draw(&mut visual);
     assert_eq!(actions(&mut visual), [true, true]);
@@ -6642,6 +6702,111 @@ main_layout = "fixed"
                 .is_empty());
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_reading_column_aligns_list_markers_avatars_and_composer(cx: &mut TestAppContext) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("reading");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "reading"
+name = "阅读排版测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+target = "main_view"
+label = "阅读"
+icon = "file"
+main_layout = "fixed"
+hide_host_header = true
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"), r#"
+import json, sys
+sender = {"name":"执行者", "model":"模型 A"}
+items = [
+    {"kind":"chat_message","key":"a","role":"assistant","sender":sender,"content":"首条"},
+    {"kind":"chat_message","key":"b","role":"assistant","sender":sender,"content":"跟进"},
+    {"kind":"chat_message","key":"c","role":"assistant","sender":sender,"reply_to":{"label":"引用"},
+     "content":"1. `一`\n2. `二`\n3. `三`\n4. `四`\n\n- `无序`"},
+]
+root = {"kind":"column","grow":True,"gap":"none","children":[
+    {"kind":"chat_timeline","items":items,"minimap":[{"id":"a","preview":"首条"},{"id":"c","preview":"末条"}]},
+    {"kind":"chat_composer","input_key":"draft","value":"","action_id":"send"}]}
+for line in sys.stdin:
+    if json.loads(line).get("event") == "host.init":
+        print(json.dumps({"event":"ui.render","params":{"slot":"main_view","root":root}}),flush=True)
+"#).unwrap();
+    let handle = start_panel_fixture(cx, dir.path(), View::Plugin("reading".into()), px(820.));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_element(&mut visual, "chat-avatar");
+    for (width, theme, limit) in [
+        (820., ThemeMode::Light, None),
+        (1080., ThemeMode::Dark, Some(740.)),
+        (1450., ThemeMode::Dark, Some(900.)),
+        (1450., ThemeMode::Light, Some(1180.)),
+    ] {
+        visual.simulate_resize(size(px(width), px(760.)));
+        visual.update(|window, cx| {
+            Theme::change(theme, Some(window), cx);
+            if limit == Some(1180.) {
+                crate::ui::palette::set_reading_width(tether_plugins::ReadingWidth::Wide, cx);
+            }
+        });
+        draw(&mut visual);
+        draw(&mut visual);
+        let card = visual.debug_bounds("chat-message-body").unwrap();
+        let avatar = visual.debug_bounds("chat-avatar").unwrap();
+        let composer = visual.debug_bounds("composer").unwrap();
+        assert_eq!(card.left(), composer.left());
+        assert_eq!(card.right(), composer.right());
+        if let Some(limit) = limit {
+            assert_eq!(card.size.width, px(limit));
+            assert_eq!(avatar.size.width, px(34.));
+            assert_eq!(avatar.left(), card.left() - px(46.));
+        } else {
+            assert_eq!(avatar.size.width, px(22.));
+            assert_eq!(avatar.left(), card.left());
+        }
+        if width >= 1450. {
+            let rail = visual.debug_bounds("turn-minimap-trigger").unwrap();
+            assert!((rail.left() - card.right() - px(24.)).abs() <= px(1.));
+        }
+        let first = visual.debug_bounds("chat-row:0").unwrap();
+        let follow = visual.debug_bounds("chat-row:1").unwrap();
+        let quote = visual.debug_bounds("chat-row:2").unwrap();
+        assert_eq!(follow.top() - first.bottom(), px(6.));
+        assert_eq!(quote.top() - follow.bottom(), px(18.));
+        assert!(first.size.height - follow.size.height >= px(22.));
+        visual.update(|window, cx| {
+            // 行首内联代码的绘制起点反映真实标记列宽，覆盖有序与无序列表。
+            let scale = window.scale_factor();
+            let code = super::Palette::current(cx).md_code_bg;
+            let card = card.scale(scale);
+            let starts: std::collections::BTreeMap<_, _> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| q.background == code.into() && card.contains(&q.bounds.center()))
+                .map(|q| {
+                    (
+                        q.bounds.top().0 as i32,
+                        (q.bounds.left() - card.left()).0 / scale,
+                    )
+                })
+                .collect();
+            assert_eq!(starts.len(), 5, "{starts:?}");
+            assert!(starts.values().all(|x| *x >= 44.), "{starts:?}");
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -6934,7 +7099,7 @@ for i in range(1, 34):
         .is_none());
     assert!(visual.update(|window, _| snapshots(window)
         .iter()
-        .filter(|s| s.visible() && s.label() == Some("群聊视图"))
+        .filter(|s| s.visible() && s.label() == Some("协作画布"))
         .count()
         == 1));
     for wanted in ["A-23", "A-13"] {
@@ -6957,7 +7122,8 @@ for i in range(1, 34):
         })
     };
     let before_switch = anchor_top(&mut visual);
-    assert!(before_switch.abs() <= px(28.));
+    // 锚点对齐整条消息，正文前还有外置时间、6px 间隔和气泡内边距。
+    assert!(before_switch.abs() <= px(42.), "{before_switch:?}");
     let select = |visual: &mut VisualTestContext, group: &str| {
         let position = visual.update(|window, _| {
             texts(window)
@@ -9336,6 +9502,66 @@ fn gemini_web_plugin_bot_is_selectable_alongside_builtin_gemini(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn nested_clickable_boxes_dispatch_only_the_innermost_action(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("nested");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="nested"
+name="嵌套点击"
+version="1"
+entry="python3 main.py"
+slots=["main_view"]
+[entries.rail]
+target="main_view"
+icon="users"
+label="画布"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"),r#"
+import json, sys
+actions = []
+for line in sys.stdin:
+    event = json.loads(line)
+    if event.get("event") == "host.init":
+        root = {"kind":"column","children":[
+            {"kind":"box","action_id":"reset","children":[
+                {"kind":"text","value":"空白复位"},
+                {"kind":"box","action_id":"select","children":[{"kind":"text","value":"选择成员"}]}]},
+            {"kind":"button","label":"读取动作","action_id":"read"}]}
+    elif event.get("event") == "ui.action":
+        action = event["params"]["action_id"]
+        if action != "read":
+            actions.append(action)
+            continue
+        root = {"kind":"text","value":",".join(actions)}
+    else:
+        continue
+    print(json.dumps({"event":"ui.render","params":{"slot":"main_view","root":root}}),flush=True)
+"#).unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Plugin("nested".into()), px(1000.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "选择成员");
+    for label in ["选择成员", "空白复位", "读取动作"] {
+        let position = visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|t| t.visible() && t.text() == label)
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(position, Default::default());
+    }
+    // 第三次点击作为队列屏障，若内层点击冒泡则会多出一次 reset。
+    wait_for_plugin_text(&mut visual, "select,reset");
+}
+
+#[gpui_kit::test]
 fn scoped_entries_tools_and_system_cards_are_independent(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     for (id, manifest) in [
@@ -9357,6 +9583,13 @@ label="成员"
 scope="view_local"
 views=["command","plugin:room"]
 surfaces=["card","panel","tab"]
+[[entries.header_actions]]
+id="other"
+mode="action"
+icon="file"
+label="另一个面板"
+scope="view_local"
+surfaces=["panel"]
 "#,
         ),
         (
@@ -9443,7 +9676,10 @@ icon="search"
         assert!(state(&mut visual)["right_surface"].is_null());
         for (method, params) in [
             ("ui.set_surface", json!({"open":true,"mode":"card"})),
-            ("ui.set_right_panel", json!({"open":true})),
+            (
+                "ui.set_surface",
+                json!({"open":true,"mode":"panel","entry_id":"people"}),
+            ),
             ("ui.set_command_tab", json!({"open":true})),
         ] {
             assert_eq!(
@@ -9451,6 +9687,18 @@ icon="search"
                 "unavailable"
             );
         }
+        // 没有活动标签时，旧接口仍不能猜测应打开哪个入口。
+        assert_eq!(
+            rpc(
+                &mut visual,
+                "room",
+                "ui.set_right_panel",
+                json!({"open":true})
+            )
+            .unwrap_err()
+            .code,
+            "invalid_params"
+        );
         change(&mut visual, View::Plugin("room".into()));
         assert!(visual.debug_bounds(entry).is_some());
         assert!(visual.debug_bounds(search).is_some());
@@ -9555,6 +9803,41 @@ icon="search"
             visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
             draw(&mut visual);
             assert_eq!(state(&mut visual)["right_surface"]["mode"], expected);
+        }
+        // 从插件主视图升格，往返顶部会话标签后，两个收回接口和关闭都应返回来源。
+        for action in ["ui.set_surface", "ui.set_right_panel", "close"] {
+            if action != "ui.set_surface" {
+                rpc(
+                    &mut visual,
+                    "room",
+                    "ui.set_surface",
+                    json!({"entry_id":"people","open":true,"mode":"tab"}),
+                )
+                .unwrap();
+                draw(&mut visual);
+            }
+            assert_eq!(state(&mut visual)["active_view"], "command");
+            click(&mut visual, "plugin-tab:session:empty");
+            click(&mut visual, "plugin-tab:room");
+            assert_eq!(state(&mut visual)["right_surface"]["mode"], "tab");
+            if action == "close" {
+                click(&mut visual, "plugin-tab-close:room");
+            } else {
+                let params = if action == "ui.set_surface" {
+                    json!({"open":true,"mode":"panel"})
+                } else {
+                    json!({"open":true})
+                };
+                rpc(&mut visual, "room", action, params).unwrap();
+                draw(&mut visual);
+                let current = state(&mut visual);
+                assert_eq!(current["right_surface"]["mode"], "panel");
+                assert_eq!(current["right_surface"]["entry_id"], "people");
+                assert!(visual.debug_bounds("plugin-right-panel").is_some());
+            }
+            let returned = state(&mut visual);
+            assert_eq!(returned["active_view"], "plugin:room");
+            assert_eq!(returned["command_tabs"], json!([]));
         }
         for mode in ["panel", "panel", "tab", "tab", "card"] {
             rpc(

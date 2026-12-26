@@ -243,6 +243,16 @@ impl TetherWindow {
                     }
                     return Ok(json!(Palette::current(cx).appearance()));
                 }
+                "app.set_reading_width" => {
+                    let mode = params
+                        .as_object()
+                        .filter(|map| map.len() == 1)
+                        .and_then(|map| map.get("mode"))
+                        .ok_or_else(|| RpcError::invalid_params("需要 mode 字段"))?;
+                    let mode = tether_plugins::ReadingWidth::deserialize(mode)
+                        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                    crate::ui::palette::set_reading_width(mode, cx);
+                }
                 "app.set_theme" => {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]
@@ -563,6 +573,15 @@ impl TetherWindow {
             .ok_or_else(|| RpcError::unavailable("插件不可用"))?;
         let manifest = &card.snapshot.manifest;
         let progressive = matches!(command, SurfaceCommand::Set(_));
+        let active_tab = self.view == View::Command
+            && self.plugins.active_command_tab.as_deref() == Some(plugin);
+        let return_view = self
+            .plugins
+            .command_tabs
+            .iter()
+            .find(|tab| tab.plugin_id == plugin)
+            .filter(|_| active_tab)
+            .and_then(|t| t.return_view.as_ref());
         let mut role = None;
         let mut tab = None;
         let mut request = match command {
@@ -590,6 +609,15 @@ impl TetherWindow {
                 entry_id: p.action_id,
             },
         };
+        // 从来源视图升格的前台标签已绑定入口。两个收回接口都可以沿用它，
+        // 即使同一插件还有其他支持 Panel 的入口，也不会选到其他面板。
+        if request.open
+            && request.mode == Some(Panel)
+            && request.entry_id.is_none()
+            && return_view.is_some()
+        {
+            request.entry_id = self.plugins.right.tab_entries.get(plugin).cloned();
+        }
         let entry = if progressive
             || request.entry_id.is_some()
             || (request.open && manifest.entries.header_actions.iter().any(|a| a.explicit()))
@@ -657,16 +685,6 @@ impl TetherWindow {
         if progressive && (!request.open && !same) {
             return Ok(());
         }
-        let return_view = self
-            .plugins
-            .command_tabs
-            .iter()
-            .find(|tab| tab.plugin_id == plugin)
-            .filter(|_| {
-                self.view == View::Command
-                    && self.plugins.active_command_tab.as_deref() == Some(plugin)
-            })
-            .and_then(|t| t.return_view.as_ref());
         if request.open {
             let origin = if system {
                 &self.view
@@ -692,6 +710,12 @@ impl TetherWindow {
         if request.open && mode != Tab && !system && (mode == Panel || migrate) {
             if let Some(destination) = self.take_tab_return_view(plugin) {
                 self.plugins.active_command_tab = None;
+                if migrate {
+                    self.plugins.right.tab_entries.remove(plugin);
+                    self.plugins
+                        .command_tabs
+                        .retain(|tab| tab.plugin_id != plugin);
+                }
                 self.change_view(destination, window, cx);
             }
             if migrate && self.plugins.active_command_tab.as_deref() == Some(plugin) {
@@ -765,7 +789,7 @@ impl TetherWindow {
                     .find(|item| item.plugin_id == plugin)
                 {
                     if !progressive {
-                        if !focus {
+                        if !focus || self.plugins.right.tab_entries.contains_key(plugin) {
                             next.return_view = old.return_view.take();
                         }
                         *old = next;

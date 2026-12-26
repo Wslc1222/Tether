@@ -2112,6 +2112,9 @@ impl Render for TetherWindow {
         if !show_panel && !overlay_panel && docked_width <= px(0.1) {
             self.plugins.exiting_panel = None;
         }
+        cx.set_global(chat::timeline::SidesClosed(
+            self.sidebar_extent() == 0. && !show_panel && self.plugins.right.popover.is_none(),
+        ));
         self.sync_plugin_visibility(show_panel);
         // 右栏退场动画可能和标签页同帧显示，此时优先把共享编辑器交给标签页。
         let command_tab = self
@@ -2396,6 +2399,7 @@ impl Render for TetherWindow {
                     .into_any_element()
             }
         };
+        cx.remove_global::<chat::timeline::SidesClosed>();
         let view_key = match &self.view {
             View::Plugin(id) => SharedString::from(format!("view/plugin/{id}")),
             view => SharedString::from(format!("view/{}", view.key())),

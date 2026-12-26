@@ -1420,6 +1420,29 @@ class Store:
             predicate += f" AND ({extra})"
         return self.list_messages(group_id, after_id=after_id, message_filter=(predicate, values), topic_id=topic_id)
 
+    def collaboration_events(self, topic_id):
+        # 图谱跨消息分页，只读接力关系和短预览，不加载整段历史正文或附件。
+        return self._many(
+            """SELECT m.id, m.relay_run_id, m.sender_type, m.sender_id, m.sender_name, m.instance_slot,
+                      m.created_at_ms, m.mentions_json, m.status, m.session_id, substr(m.content, 1, 96) AS preview,
+                      r.sender_id AS reply_member, r.instance_slot AS reply_slot
+               FROM group_messages m
+               LEFT JOIN group_messages r ON r.id = m.reply_to_msg_id AND r.sender_type = 'member'
+               WHERE m.topic_id = ? AND m.sender_type != 'system' ORDER BY m.id""",
+            (topic_id,),
+        )
+
+    def archived_topics(self, group_id, query, limit):
+        return self._many(
+            """SELECT t.id, t.title FROM group_topics t
+               WHERE t.group_id = ? AND t.status = 'archived'
+                 AND (? = '' OR instr(lower(t.title), lower(?)) OR instr(lower(t.summary), lower(?))
+                      OR EXISTS (SELECT 1 FROM group_messages m WHERE m.topic_id = t.id
+                                 AND instr(lower(m.content), lower(?))))
+               ORDER BY t.rowid DESC LIMIT ?""",
+            (group_id, query, query, query, query, limit),
+        )
+
     def latest_track_messages(
         self, group_id: str, *, after_id: int = 0, topic_id: str | None = None,
     ) -> dict[str, dict[str, Any]]:

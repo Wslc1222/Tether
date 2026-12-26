@@ -45,10 +45,12 @@ use crate::{
 use super::{
     chat::{
         composer,
-        message::attachment_thumbnail,
+        message::{attachment_thumbnail, badge, sender_header, Message},
         minimap::{ChatMinimapEntry, Jump},
         process::{self, process_run},
-        timeline::{timeline_content, ChatViewport, Timeline, TimelineItem, TimelineMeasure},
+        timeline::{
+            timeline_content, ChatViewport, ReadingColumn, Timeline, TimelineItem, TimelineMeasure,
+        },
     },
     icon_button,
     motion::{quiet_button, running_dot, HOVER},
@@ -1303,13 +1305,15 @@ impl TetherWindow {
     ) {
         let changed = self.plugins.active_command_tab.as_deref() != id;
         if let Some(id) = id {
-            if let Some(tab) = self
-                .plugins
-                .command_tabs
-                .iter_mut()
-                .find(|tab| tab.plugin_id == id)
-            {
-                tab.return_view = matches!(self.view, View::Plugin(_)).then(|| self.view.clone());
+            if matches!(self.view, View::Plugin(_)) {
+                if let Some(tab) = self
+                    .plugins
+                    .command_tabs
+                    .iter_mut()
+                    .find(|tab| tab.plugin_id == id)
+                {
+                    tab.return_view = Some(self.view.clone());
+                }
             }
             self.plugins.active_command_tab = Some(id.into());
             self.select_webview_slot(id, tether_plugins::PluginSlot::CommandTab, cx);
@@ -1648,6 +1652,27 @@ impl TetherWindow {
                 let _ = view.update(cx, |view, cx| view.toggle_event(key, cx));
             }),
         };
+        let column = ReadingColumn::new(
+            SharedString::from(format!("timeline:{id}")).into(),
+            window,
+            cx,
+        );
+        let model = model
+            .or_else(|| runner.and_then(|r| r.default_model.as_deref()))
+            .map(|model| runner.map_or(model, |r| r.model_display_name(model)));
+        let effort =
+            thinking_level.or_else(|| runner.and_then(|r| r.default_thinking_level.as_deref()));
+        let details = model
+            .into_iter()
+            .chain(effort)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut bot_source = session.and_then(|session| match &session.origin {
+            SessionOrigin::Bot { bot_id } => {
+                Some(self.bridge.display_name(bot_id).unwrap_or(bot_id))
+            }
+            _ => None,
+        });
         let mut remaining = events;
         while let Some((event, rest)) = remaining.split_first() {
             let index = events.len() - remaining.len();
@@ -1670,14 +1695,76 @@ impl TetherWindow {
             {
                 has_reply = true;
             }
+            if let SessionEventKind::Prompt { sender, .. } = &event.kind {
+                bot_source = self.bridge.display_name(sender);
+            }
             let live = running && event.request_id.as_deref() == latest_request;
-            let item = if let Some(run) = process_run(remaining) {
+            let continuation = index > 0
+                && events[index - 1].request_id == event.request_id
+                && !matches!(
+                    events[index - 1].kind,
+                    SessionEventKind::Prompt { .. }
+                        | SessionEventKind::Failed { .. }
+                        | SessionEventKind::Cancelled
+                )
+                && !matches!(
+                    event.kind,
+                    SessionEventKind::Prompt { .. }
+                        | SessionEventKind::Failed { .. }
+                        | SessionEventKind::Cancelled
+                );
+            let mut message =
+                Message::new(&event.id, tether_plugins::ui::ChatMessageRole::Assistant);
+            message.workspace = workspace;
+            message.outside_avatar = column.outside_avatar;
+            if let Some(run) = process_run(remaining) {
                 remaining = &remaining[run.events.len()..];
-                let at_tail = remaining.is_empty();
-                process::render_events(run, live, at_tail, &disclosures, window, cx)
+                message.processes.push(
+                    process::render_events(
+                        run,
+                        live,
+                        remaining.is_empty(),
+                        &disclosures,
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             } else {
                 remaining = rest;
-                self.chat_event(event, index == 0, has_reply, workspace, cx)
+            }
+            let empty_completion = matches!(&event.kind, SessionEventKind::Completed { summary, changed_files }
+                if (has_reply || summary.trim().is_empty()) && changed_files.is_empty());
+            let item = if empty_completion {
+                div().id(SharedString::from(event.id.clone()))
+            } else {
+                if let Some(session) = session.filter(|_| {
+                    !continuation && !matches!(event.kind, SessionEventKind::Prompt { .. })
+                }) {
+                    let name = runner.map_or(session.runner_id.as_str(), |r| &r.display_name);
+                    message.avatar = Some(self.runner_icon(
+                        &session.runner_id,
+                        px(if column.outside_avatar { 20. } else { 14. }),
+                        cx,
+                    ));
+                    message.header = Some(
+                        sender_header(
+                            name,
+                            None,
+                            (!details.is_empty()).then_some(details.as_str()),
+                            &[],
+                            cx,
+                        )
+                        .when_some(bot_source, |header, bot| {
+                            header.child(badge("reply-source", bot, palette.bot_accent, false))
+                        })
+                        .into_any_element(),
+                    );
+                }
+                self.chat_event(event, message, has_reply, cx)
+                    .when(index > 0, |row| {
+                        row.mt(px(if continuation { 6. } else { 18. }))
+                    })
             };
             let item = if let Some(request) = event.request_id.as_deref().filter(|request| {
                 remaining
@@ -1692,7 +1779,7 @@ impl TetherWindow {
             } else {
                 item
             };
-            if message_menu.is_empty() {
+            if message_menu.is_empty() || empty_completion {
                 items.push(item.into_any_element());
             } else {
                 let view = cx.weak_entity();
@@ -1722,9 +1809,11 @@ impl TetherWindow {
                     };
                 let actions = icon_button("message-actions", AppIcon::Ellipsis, "更多消息操作")
                     .dropdown_menu(menu.clone());
-                let item = item.group("plugin-message").child(
+                let item = item.relative().group("plugin-message").child(
                     h_flex()
-                        .justify_end()
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
                         .invisible()
                         .group_hover("plugin-message", |el| el.visible())
                         .child(actions),
@@ -1964,11 +2053,12 @@ impl TetherWindow {
                     cx.notify();
                 });
             });
-            viewport.rail(id, turns, jump, window, cx)
+            viewport.rail(id, turns, jump, column.rail_inset, window, cx)
         });
         let timeline = Timeline {
             id: format!("timeline:{id}").into(),
             selector: "timeline",
+            column,
             viewport,
             focus: self.timeline_focus.clone(),
             content,

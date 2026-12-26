@@ -8,12 +8,11 @@ use std::{
 use gpui_kit::{
     base::{h_flex, v_flex, SelectableText, StyledExt, TestTextExt},
     component::{
-        avatar::Avatar,
         button::{Button, ButtonVariants},
         label::Label,
         menu::{ContextMenuExt, PopupMenuItem},
         tooltip::Tooltip,
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -43,6 +42,8 @@ pub(in crate::ui) struct Message<'a> {
     pub id: &'a str,
     pub role: ChatMessageRole,
     pub appearance: ChatMessageAppearance,
+    pub avatar: Option<AnyElement>,
+    pub outside_avatar: bool,
     pub header: Option<AnyElement>,
     pub header_action: Option<Button>,
     pub accent: Option<Hsla>,
@@ -74,6 +75,8 @@ impl<'a> Message<'a> {
             id,
             role,
             appearance: ChatMessageAppearance::Plain,
+            avatar: None,
+            outside_avatar: false,
             header: None,
             header_action: None,
             accent: None,
@@ -184,15 +187,78 @@ impl<'a> Message<'a> {
                     }
                 })
         };
+        let heading = (self.header.is_some() || self.timestamp.is_some()).then(|| {
+            h_flex()
+                .debug_selector(|| "chat-message-header".into())
+                .relative()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .when(user_bubble, |row| row.justify_end())
+                .children(self.avatar.map(|avatar| {
+                    let size = px(if self.outside_avatar { 34. } else { 22. });
+                    h_flex()
+                        .debug_selector(|| "chat-avatar".into())
+                        .size(size)
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded(px(if self.outside_avatar { 10. } else { 6. }))
+                        .when(self.outside_avatar, |avatar| {
+                            avatar.absolute().top_0().left(px(-46.))
+                        })
+                        .bg(self
+                            .accent
+                            .map_or(palette.soft_bg, |tone| tone.opacity(0.16)))
+                        .text_color(self.accent.unwrap_or(palette.text_primary))
+                        .text_size(px(if self.outside_avatar { 14. } else { 11. }))
+                        .font_semibold()
+                        .child(avatar)
+                }))
+                .children(self.header)
+                .children(self.header_action)
+                .children(self.timestamp.map(|time| {
+                    Label::new(time.to_owned())
+                        .ml_auto()
+                        .font_features(tabular_numbers())
+                        .text_xs()
+                        .flex_shrink_0()
+                        .text_color(palette.text_secondary)
+                }))
+        });
+        let directions = self
+            .directions
+            .iter()
+            .enumerate()
+            .map(|(index, direction)| {
+                Label::new(direction.clone())
+                    .id(("message-direction", index))
+                    .text_xs()
+                    .truncate()
+                    .text_color(palette.text_secondary)
+            });
         let content = v_flex()
             .min_w_0()
+            .debug_selector(|| "chat-message-body".into())
+            .gap_2()
             .when(
-                user_bubble || compact || alert.is_some() || self.header.is_some(),
-                |el| el.gap_2(),
+                self.role == ChatMessageRole::Assistant
+                    && !compact
+                    && alert.is_none()
+                    && self.card_tone.is_none(),
+                |el| {
+                    crate::ui::raised(
+                        el.w_full().px(px(14.)).py(px(10.)),
+                        palette,
+                        14.,
+                        crate::ui::palette::Elevation::Card,
+                    )
+                    .bg(palette.surface_bg)
+                    .hover(|style| style.bg(palette.surface_bg.blend(palette.hover())))
+                },
             )
             .when(user_bubble, |el| {
                 crate::ui::raised(
-                    el.max_w(px(560.)),
+                    el.max_w(px(620.)),
                     palette,
                     16.,
                     crate::ui::palette::Elevation::Card,
@@ -219,26 +285,6 @@ impl<'a> Message<'a> {
                             el.border_1().border_color(color.opacity(0.22))
                         })
                 },
-            )
-            .children(self.header.map(|sender| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .min_h(px(24.))
-                    .child(sender)
-                    .children(self.header_action)
-            }))
-            .children(
-                self.directions
-                    .iter()
-                    .enumerate()
-                    .map(|(index, direction)| {
-                        Label::new(direction.clone())
-                            .id(("message-direction", index))
-                            .text_xs()
-                            .truncate()
-                            .text_color(palette.text_secondary)
-                    }),
             )
             .children(self.quote.map(|quote| {
                 div()
@@ -282,44 +328,33 @@ impl<'a> Message<'a> {
                         .unwrap_or(palette.text_secondary),
                 )
             }));
-        let footer = (!self.actions.is_empty() || self.timestamp.is_some()).then(|| {
-            let timestamp = self.timestamp.map(|time| {
-                Label::new(time.to_owned())
-                    .font_features(tabular_numbers())
-                    .text_xs()
-                    .flex_shrink_0()
-                    .text_color(palette.text_secondary)
-            });
-            let actions = h_flex()
+        let footer = (!self.actions.is_empty()).then(|| {
+            h_flex()
                 .gap_1()
                 .flex_wrap()
                 .min_w_0()
-                .children(self.actions);
-            let footer = h_flex().gap_2().w_full();
-            if self.hover_actions {
-                footer
-                    .justify_start()
-                    .invisible()
-                    .group_hover("chat-message-body", |row| row.visible())
-                    .children(timestamp)
-                    .child(actions)
-            } else {
-                footer
-                    .when(user_bubble, |row| row.justify_end())
-                    .when(!user_bubble, |row| row.justify_between())
-                    .child(actions)
-                    .children(timestamp)
-            }
+                .w_full()
+                .when(user_bubble, |row| row.justify_end())
+                .when(self.hover_actions, |row| {
+                    row.invisible()
+                        .group_hover("chat-message-body", |row| row.visible())
+                })
+                .children(self.actions)
         });
+        let shell = v_flex()
+            .group("chat-message-body")
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .children(heading)
+            .children(directions);
         let tags =
             (!self.tags.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(self.tags));
         if user_bubble {
-            v_flex()
-                .group("chat-message-body")
-                .w_full()
-                .gap_1()
+            shell
+                .items_end()
                 .child(
-                    h_flex().w_full().justify_end().mb(px(6.)).child(
+                    h_flex().w_full().justify_end().child(
                         h_flex()
                             .id("local-prompt")
                             .group("local-prompt")
@@ -363,15 +398,12 @@ impl<'a> Message<'a> {
                 .children(footer)
                 .children(tags)
         } else {
-            content
-                .group("chat-message-body")
-                .children(footer)
-                .children(tags)
+            shell.child(content.children(footer)).children(tags)
         }
     }
 }
 
-fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {
+pub(in crate::ui) fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {
     h_flex()
         .gap_1()
         .px_1p5()
@@ -387,8 +419,6 @@ fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {
 
 pub(in crate::ui) fn sender_header(
     name: &str,
-    avatar: Option<Hsla>,
-    icon: Option<AnyElement>,
     subtitle: Option<&str>,
     model: Option<&str>,
     badges: &[ChatMessageBadge],
@@ -399,14 +429,6 @@ pub(in crate::ui) fn sender_header(
         .gap_2()
         .min_w_0()
         .flex_1()
-        .children(avatar.map(|tone| {
-            Avatar::new()
-                .name(name.to_owned())
-                .xsmall()
-                .bg(tone.opacity(0.18))
-                .text_color(tone)
-        }))
-        .children(icon)
         .child(
             Label::new(name.to_owned())
                 .text_size(px(12.))
@@ -416,6 +438,8 @@ pub(in crate::ui) fn sender_header(
         )
         .children(subtitle.map(|subtitle| {
             Label::new(subtitle.to_owned())
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .text_color(palette.text_secondary)
         }))
@@ -703,15 +727,15 @@ impl TetherWindow {
     pub(in crate::ui) fn chat_event(
         &self,
         event: &SessionEvent,
-        first: bool,
+        message: Message<'_>,
         has_reply: bool,
-        workspace: Option<&Path>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let mut message = Message::new(&event.id, ChatMessageRole::Assistant);
+        let mut message = message;
         let time;
-        message.workspace = workspace;
+        let preview;
+        let detail;
         let mut row = div().id(SharedString::from(event.id.clone()));
         match &event.kind {
             SessionEventKind::Prompt {
@@ -719,9 +743,7 @@ impl TetherWindow {
                 text,
                 images,
             } => {
-                row = row
-                    .debug_selector(|| format!("turn-prompt:{}", event.id))
-                    .when(!first, |row| row.mt_4());
+                row = row.debug_selector(|| format!("turn-prompt:{}", event.id));
                 message.role = ChatMessageRole::User;
                 message.content = Some(text);
                 message.images = images
@@ -760,24 +782,17 @@ impl TetherWindow {
                     message.appearance = ChatMessageAppearance::Compact;
                     message.accent = Some(palette.bot_accent);
                     message.format = Some(ChatContentFormat::Markdown);
+                    message.avatar = plugin
+                        .is_none()
+                        .then(|| Self::bot_badge_icon(px(14.), cx).into_any_element());
                     message.header = Some(
-                        sender_header(
-                            &source,
-                            None,
-                            plugin
-                                .is_none()
-                                .then(|| Self::bot_badge_icon(px(13.), cx).into_any_element()),
-                            None,
-                            None,
-                            &[],
-                            cx,
-                        )
-                        .text_color(palette.bot_accent)
-                        .child(badge("bot-instruction", "指令", palette.bot_accent, false))
-                        .into_any_element(),
+                        sender_header(&source, None, None, &[], cx)
+                            .text_color(palette.bot_accent)
+                            .child(badge("bot-instruction", "指令", palette.bot_accent, false))
+                            .into_any_element(),
                     );
                     if let Some(excerpt) = collapsed_prompt_excerpt(text) {
-                        let preview = format!("{excerpt}…");
+                        preview = format!("{excerpt}…");
                         message.collapsed = !expanded;
                         message.collapsed_preview = Some(&preview);
                         message.preview_lines = PROMPT_PREVIEW_LINES;
@@ -797,14 +812,11 @@ impl TetherWindow {
                                     cx.listener(move |view, _, _, cx| view.toggle_event(&key, cx)),
                                 ),
                         );
-                        return row.child(message.render(cx).mb_4());
                     }
-                    return row.child(message.render(cx).mb_4());
                 }
             }
             SessionEventKind::AssistantDelta { text } => {
                 message.content = Some(text);
-                row = row.when(!first, |row| row.mt(px(12.)));
             }
             SessionEventKind::Completed {
                 summary,
@@ -812,20 +824,17 @@ impl TetherWindow {
             } => {
                 message.content = (!has_reply && !summary.trim().is_empty()).then_some(summary);
                 message.changed_files = changed_files;
-                row = row.when(message.content.is_some(), |row| row.mt_3());
             }
             SessionEventKind::Failed { message: error } => {
-                let detail = format!("执行失败：{error}");
+                detail = format!("执行失败：{error}");
                 message.status = Some((&detail, Tone::Danger));
-                return row.child(message.render(cx));
+                message.appearance = ChatMessageAppearance::Danger;
             }
             SessionEventKind::Cancelled => message.status = Some(("已停止", Tone::Muted)),
-            SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
-                unreachable!("思考与工具调用由过程组渲染")
-            }
+            SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {}
         }
         if message.role == ChatMessageRole::Assistant {
-            if let Some(text) = message.content.filter(|text| !text.trim().is_empty()) {
+            if message.header.is_some() {
                 #[cfg(target_os = "macos")]
                 {
                     use objc2_foundation::{NSDate, NSDateFormatter, NSString};
@@ -850,6 +859,8 @@ impl TetherWindow {
                     time = format!("{:02}:{:02} UTC", minutes / 60, minutes % 60);
                 }
                 message.timestamp = Some(&time);
+            }
+            if let Some(text) = message.content.filter(|text| !text.trim().is_empty()) {
                 message.hover_actions = true;
                 let text = text.to_owned();
                 message.actions.push(
@@ -863,16 +874,7 @@ impl TetherWindow {
                         }))
                         .into_any_element(),
                 );
-                row = row
-                    .debug_selector(|| format!("assistant-reply:{}", event.id))
-                    .mx(px(-11.))
-                    .px(px(11.))
-                    .py_2()
-                    .map(|row| {
-                        crate::ui::raised(row, palette, 14., crate::ui::palette::Elevation::Card)
-                    })
-                    .bg(palette.surface_bg)
-                    .hover(|style| style.bg(palette.surface_bg.blend(palette.hover())));
+                row = row.debug_selector(|| format!("assistant-reply:{}", event.id));
             }
         }
         row.child(message.render(cx))

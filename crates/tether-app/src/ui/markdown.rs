@@ -487,6 +487,15 @@ impl TetherWindow {
             .with_link(palette.md_link)
             .with_border(palette.hairline)
             .with_paragraph_gap(rems(0.45))
+            // GPUI 默认标记列仅为 1.4em，右对齐后两位序号几乎贴住卡片左缘。
+            // 只扩展标记列，多位数可按固有宽度继续增长，代码块与表格不缩进。
+            .with_list_style(
+                StyleRefinement::default()
+                    .min_w(px(32.))
+                    .pl(px(6.))
+                    .pr(px(7.))
+                    .whitespace_nowrap(),
+            )
             .with_heading(move |level| {
                 let (size, height, gap) = match level {
                     1 => (21., 28., 6.),

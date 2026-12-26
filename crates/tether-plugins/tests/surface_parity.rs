@@ -980,6 +980,14 @@ fn appearance_rpc_and_opt_in_event_match_desktop_and_schema() {
     for (method, params, valid) in [
         ("app.get_appearance", json!({}), true),
         ("app.get_appearance", json!({"extra":0}), false),
+        ("app.set_reading_width", json!({"mode":"standard"}), true),
+        ("app.set_reading_width", json!({"mode":"wide"}), true),
+        ("app.set_reading_width", json!({"mode":"full"}), false),
+        (
+            "app.set_reading_width",
+            json!({"mode":"wide","extra":1}),
+            false,
+        ),
         ("app.set_theme", json!({"mode":"system"}), true),
         ("app.set_theme", json!({"mode":"auto"}), false),
         ("app.set_accent", json!({"hex":"#00AAff"}), true),
@@ -993,7 +1001,7 @@ fn appearance_rpc_and_opt_in_event_match_desktop_and_schema() {
     }
     assert!(PLUGIN_HOST_SRC.contains("app.appearance_changed"));
     let mut frame = json!({"event":"app.appearance_changed","params":{
-        "theme_preference":"system","theme":"dark","accent_hex":"#0D9488",
+        "reading_width":"wide","theme_preference":"system","theme":"dark","accent_hex":"#0D9488",
         "motion_mode":"crisp","reduce_motion":true,"tokens":{"--tether-accent":"#ffffff"}
     }});
     assert!(validator.is_valid(&frame));

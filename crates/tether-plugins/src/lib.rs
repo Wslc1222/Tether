@@ -81,9 +81,19 @@ pub enum ThemePreference {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingWidth {
+    #[default]
+    Standard,
+    Wide,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginAppearance {
+    #[serde(default)]
+    pub reading_width: ReadingWidth,
     pub theme_preference: ThemePreference,
     pub theme: PluginTheme,
     pub accent_hex: String,

@@ -18,6 +18,7 @@ mod webview;
 
 fn appearance(hex: &str) -> tether_plugins::PluginAppearance {
     tether_plugins::PluginAppearance {
+        reading_width: tether_plugins::ReadingWidth::Standard,
         theme_preference: tether_plugins::ThemePreference::System,
         theme: tether_plugins::PluginTheme::Light,
         accent_hex: hex.into(),
@@ -61,6 +62,10 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
     host.push_appearance(appearance("#0D9488"));
     host.push_appearance(appearance("#0D9488"));
     host.push_appearance(appearance("#FFFFFF"));
+    host.push_appearance(tether_plugins::PluginAppearance {
+        reading_width: tether_plugins::ReadingWidth::Wide,
+        ..appearance("#FFFFFF")
+    });
     host.push_app_state(tether_plugins::PluginAppState {
         active_view: Some("settings".into()),
         ..Default::default()
@@ -90,10 +95,19 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
         let changes: Vec<_> = frames
             .iter()
             .filter(|frame| frame["event"] == "app.appearance_changed")
-            .map(|frame| frame["params"]["accent_hex"].as_str().unwrap())
+            .map(|frame| {
+                (
+                    &frame["params"]["accent_hex"],
+                    &frame["params"]["reading_width"],
+                )
+            })
             .collect();
         if id == "appearance-aware" {
-            assert_eq!(changes, ["#0D9488", "#FFFFFF"]);
+            assert_eq!(changes.len(), 3);
+            assert_eq!(changes[0].0, "#0D9488");
+            assert_eq!(changes[1].0, "#FFFFFF");
+            assert_eq!(changes[1].1, "standard");
+            assert_eq!(changes[2].1, "wide");
         } else {
             assert!(changes.is_empty());
         }

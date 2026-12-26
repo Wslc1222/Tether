@@ -1599,8 +1599,11 @@ impl PluginCard {
 impl PluginsState {
     pub(super) fn select_session_tab(&mut self) {
         self.active_command_tab = None;
+        // 普通辅助标签随会话切换清除来源。渐进表面的入口仍归原视图所有。
         for tab in &mut self.command_tabs {
-            tab.return_view = None;
+            if !self.right.tab_entries.contains_key(&tab.plugin_id) {
+                tab.return_view = None;
+            }
         }
     }
 
@@ -2574,6 +2577,7 @@ impl PluginRenderer<'_, '_> {
             }
             .map(|el| self.slot.clickable(el))
             .on_click(self.cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
         } else {

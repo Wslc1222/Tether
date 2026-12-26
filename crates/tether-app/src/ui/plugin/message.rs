@@ -17,6 +17,16 @@ impl PluginRenderer<'_, '_> {
         node: &ChatMessage,
         path: SharedString,
     ) -> AnyElement {
+        self.chat_message_row(node, path, false, false)
+    }
+
+    pub(super) fn chat_message_row(
+        &mut self,
+        node: &ChatMessage,
+        path: SharedString,
+        outside_avatar: bool,
+        continuation: bool,
+    ) -> AnyElement {
         let action_nodes = |nodes: &[tether_plugins::UiNode], slot: &str, renderer: &mut Self| {
             nodes
                 .iter()
@@ -70,22 +80,35 @@ impl PluginRenderer<'_, '_> {
             .status_detail
             .as_deref()
             .map(|text| (text, node.status_tone.unwrap_or(Tone::Muted)));
-        message.timestamp = node.timestamp.as_deref();
+        message.timestamp = node.timestamp.as_deref().filter(|_| !continuation);
         message.copy_text = node.copy_text.as_deref();
         message.actions = actions;
         message.tags = tags;
-        if let Some(sender) = &node.sender {
-            let tone = tone_color(sender.avatar_tone.map(Tone::as_str), self.cx);
-            let icon = sender
-                .icon
-                .as_deref()
-                .and_then(plugin_icon)
-                .map(|icon| Icon::new(icon).size(px(13.)).into_any_element());
+        message.accent = tone_color(
+            node.sender
+                .as_ref()
+                .and_then(|s| s.avatar_tone)
+                .map(Tone::as_str),
+            self.cx,
+        );
+        if let Some(sender) = node.sender.as_ref().filter(|_| !continuation) {
+            message.outside_avatar =
+                outside_avatar && node.role == tether_plugins::ui::ChatMessageRole::Assistant;
+            let icon = sender.icon.as_deref().and_then(plugin_icon).map(|icon| {
+                Icon::new(icon)
+                    .size(px(if message.outside_avatar { 19. } else { 13. }))
+                    .into_any_element()
+            });
+            message.avatar = icon.or_else(|| {
+                sender
+                    .name
+                    .chars()
+                    .next()
+                    .map(|initial| initial.to_string().into_any_element())
+            });
             message.header = Some(
                 sender_header(
                     &sender.name,
-                    tone,
-                    icon,
                     sender.subtitle.as_deref(),
                     sender.model.as_deref(),
                     &sender.badges,
@@ -93,7 +116,6 @@ impl PluginRenderer<'_, '_> {
                 )
                 .into_any_element(),
             );
-            message.accent = tone;
         }
 
         if !message.collapsed {

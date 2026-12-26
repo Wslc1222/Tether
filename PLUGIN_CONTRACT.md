@@ -259,7 +259,8 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 桌面外观使用独立快照，保持上述 v3 帧不变。
 
-- `app.get_appearance({})` 返回 `AppearanceState`，包含 `theme_preference`（system / light / dark）、实际 `theme`（light / dark）、原始 `accent_hex`（大写 #RRGGBB）、`motion_mode`、`reduce_motion` 和 `tokens`（CSS 变量名到字符串值的映射）。
+- `app.get_appearance({})` 返回 `AppearanceState`，包含 `reading_width`（standard / wide）、`theme_preference`（system / light / dark）、实际 `theme`（light / dark）、原始 `accent_hex`（大写 #RRGGBB）、`motion_mode`、`reduce_motion` 和 `tokens`（CSS 变量名到字符串值的映射）。
+- `app.set_reading_width({mode})` 设置并保存桌面 Chat Kit 阅读宽度。默认 `standard` 弹性居中，双侧收起且主区至少 1150px 时放宽至 900px。`wide` 充分利用主区，最大 1180px。返回 `{}`，字段缺失、未知字段或非法值返回 `invalid_params`。变更经 `app.appearance_changed` 同步。
 - `app.set_theme({mode})` 接受 `system`、`light`、`dark`。仅 system 跟随系统。`app.set_accent({hex})` 接受六位 #RRGGBB，传 null 恢复墨黑 `#111111`。深色模式下，墨黑和极暗中性色显示为浅银色，`accent_hex` 保留原始选色。渲染时请使用 `tokens` 中的实际颜色。两个设置方法返回 `{}`，字段缺失、未知字段或非法值返回 `invalid_params`。
 - 清单或 `events.subscribe` 须显式订阅 `appearance`，子进程和活跃 WebView 分别接收 `app.appearance_changed`，参数与查询结果相同。初值请主动查询。拖动色板只在松手时提交。
 - 插件 WebView、内嵌 HTML 和放大窗同步更新样式并在 window 派发 `appearancechange`，detail 为完整快照，独立于协议订阅。保留原有变量及事件。新增 `--tether-accent`、`--tether-accent-fg`、`--tether-accent-text`、`--tether-tint-canvas`、`--tether-tint-island`、`--tether-tint-soft`、`--tether-tint-selected`、`--tether-border-highlight` 和 `--tether-shadow-card` 等。主按钮和强调文字按合成底色校正对比度，可能与原始色值不同。
@@ -350,7 +351,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - 清单顶层 `settings_section_position = "top" | "bottom"` 决定 `settings_section` 在托管表单上方或下方，默认 `bottom`。
 - `button.menu_items` 为单层菜单数组。每项必填 `label` 和 `action_id`，可选 `icon`、`tone`、`disabled`（默认 false）、`payload`。非空菜单取代按钮默认点击行为，选择可用项后以该项动作和载荷派发原槽位的 `ui.action`。按钮本身可省略 `action_id`。
 - `box` 或 `row` 设置 `reveal_on_hover: true` 时，在父级 `box`、`row`、`column`、`card`、`section` 悬停时淡入，保留布局占位。缺省常显。
-- `chat_message.card_tone` 复用 `ChatMessageTone` 语义色，绘制淡色底和 1px 边框。`actions_visibility: "hover" | "always"` 控制时间与动作底栏，默认常显，悬停模式在左下角显示。
+- `chat_message.card_tone` 复用 `ChatMessageTone` 语义色，绘制淡色底和 1px 边框。`actions_visibility: "hover" | "always"` 控制动作栏，默认常显，悬停模式在左下角显示。时间随发送者显示在卡片上方。
 - `composer_footer` 的 `StatusItem.active` 默认 false，为 true 时使用选中色高亮。
 
 九个槽位是 `left_sidebar`、`main_view`、`main_header`、`header_tools`、`command_tab`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
@@ -467,6 +468,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `process_groups: [{id,live?,at_tail?,items}]` 显式声明过程组。过程项为 `{kind:"thought",id?,text}` 或 `{kind:"tool_call",id?,tool_name,summary,ok?}`。工具执行结果未确定时省略 `ok`。`changed_files` 提供路径数组。可同时使用 `source_turn: {session_id,request_id}` 引用已知本地会话。宿主分别为省略或传 null 的过程组、改动文件字段读取相应内核事件，显式空数组独立关闭该项投影。来源工作区优先用于解析相对文件路径。显式来源不可用时，绝对路径仍可使用，相对文件入口禁用。折叠的来源消息在展开时加载需要的历史。过程展开状态由宿主按消息与步骤键保留，消息移除或槽位隐藏后清理。
 - `actions` 与 `tags` 接收任意声明式节点，可通过 `ui.render_patch` 按键更新各插槽及整条消息。引用会话事件由宿主直接读取，插件进程继续通过既有核心 RPC 获取其所需数据。
 - `chat_timeline` 与指挥台共用聊天阅读区。必填 `items`，接收消息、日期分隔及其他声明式节点。可选 `header`、`footer` 接收分页或状态节点，`empty_state` 在没有条目时居中展示。可按 `key` 更新整条时间线、各插槽或其中的消息。
+- 时间线按可用宽度将助手头像置于阅读列左侧或标题行内。相邻同名助手消息省略重复标题，告警和独立引用保留标题。空 `directions` 不占位。
 - `anchor_key` 为阅读位置的语义键，例如群聊 ID 与当前话题 ID 的组合。宿主按插件、槽位、时间线及阅读键隔离卷动和跟随状态。`stick_to_bottom` 默认 `true`。滚离底部时保留在读条目，回到底部后恢复跟随。插件从 `false` 恢复为 `true` 时回到最新内容。
 - `minimap` 提供时间线右侧的跳转索引。至少两项时，悬停右缘或用键盘聚焦「对话轮次跳转」即可展开，即使当前页不足一屏也可使用。索引可独立滚动，悬停或聚焦条目时在左侧即时显示预览。正文溢出时右侧常驻淡色滑块，拖拽期间收起索引与预览。设置 `stick_to_bottom: false` 时，拖到当前页底部仍保留浏览位置。每项的 `id` 对应 `items` 中某个条目的 `key`，`preview` 用于提示。可选 `loaded` 默认 `true`，`accent` 和 `substantial` 分别标明高亮及较长条目。未加载项可声明 `on_jump_unloaded_action_id` 与 `on_jump_unloaded_payload`，由插件分页加载。响应应保持同一阅读键及索引 ID，并为返回的目标条目使用该键，宿主在新布局中定位。替换时间线或槽位后目标仍缺失或尚未加载时，宿主结束本次跳转并保持浏览位置。消息子节点补丁不结束分页等待。
 - `presentation` 默认为 `structured`。预留的 `terminal` 在当前 GUI 中继续显示结构化条目。提供有效的 `terminal_session_id` 时，可由用户点击系统终端接管。协议字段可供未来非 GUI / TUI 渲染器消费。原生终端展示由后续宿主在显式的 PTY 生命周期、输入、大小、退出与权限边界上挂载，插件声明仅表达展示意图。
