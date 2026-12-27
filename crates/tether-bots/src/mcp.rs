@@ -60,6 +60,12 @@ pub struct BearerValidator {
     pub challenge: HeaderValue,
 }
 
+impl BearerValidator {
+    pub fn token_matches(value: &str, expected: &str) -> bool {
+        value.as_bytes().ct_eq(expected.as_bytes()).into()
+    }
+}
+
 pub struct McpServerOptions {
     pub default_principal: Option<SubscriptionPrincipal>,
     pub principal_validator: PrincipalValidator,
@@ -161,6 +167,8 @@ impl McpServer {
         runtime: Arc<TetherRuntime>,
         options: McpServerOptions,
     ) -> Result<Self, BotError> {
+        let request_identity =
+            options.target == ToolTarget::Runners && options.bearer_validator.is_some();
         let validator =
             match (options.bearer_token, options.bearer_validator) {
                 (Some(_), Some(_)) => {
@@ -180,8 +188,7 @@ impl McpServer {
                     });
                     Some(BearerValidator {
                         validate: Arc::new(move |value| {
-                            bool::from(value.as_bytes().ct_eq(token.as_bytes()))
-                                .then(|| principal.clone())
+                            BearerValidator::token_matches(value, &token).then(|| principal.clone())
                         }),
                         challenge: HeaderValue::from_static("Bearer"),
                     })
@@ -212,6 +219,7 @@ impl McpServer {
             _ => None,
         };
         let state = Arc::new(McpState {
+            request_identity,
             event_service: event_service.clone(),
             runtime,
             bot_id: options.bot_id,
@@ -541,6 +549,7 @@ impl RuntimeEventRelay {
 }
 
 struct McpState {
+    request_identity: bool,
     event_service: Option<Arc<Events>>,
     runtime: Arc<TetherRuntime>,
     bot_id: String,
@@ -621,6 +630,7 @@ impl TetherMcp {
         target: ToolTarget,
     ) -> Self {
         Self::from_state(Arc::new(McpState {
+            request_identity: false,
             event_service: None,
             runtime,
             bot_id: caller_id.into(),
@@ -1243,9 +1253,22 @@ impl TetherMcp {
             .map_err(|_| ErrorData::internal_error("运行时请求异常退出", None))?
     }
 
-    fn record_audit(&self, tool_name: String, ok: bool, summary: String) {
+    fn caller_id(&self, context: &RequestContext<RoleServer>) -> Result<String, ErrorData> {
+        if !self.state.request_identity {
+            return Ok(self.state.bot_id.clone());
+        }
+        context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<SubscriptionPrincipal>())
+            .filter(|principal| !principal.bot_id.is_empty())
+            .map(|principal| principal.bot_id.clone())
+            .ok_or_else(|| ErrorData::internal_error("Runner MCP 缺少可信会话身份", None))
+    }
+
+    fn record_audit(&self, caller_id: &str, tool_name: String, ok: bool, summary: String) {
         self.state.runtime.bot_tools.record_audit(BotAuditEvent {
-            bot_id: self.state.bot_id.clone(),
+            bot_id: caller_id.to_owned(),
             tool_name,
             ok,
             summary,
@@ -1394,6 +1417,7 @@ impl ServerHandler for TetherMcp {
     ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
         use rmcp::model::ReadResourceResult;
         use tether_core::bot_tools::ToolError;
+        let caller_id = self.caller_id(&context)?;
         let Some(resource) = self
             .state
             .runtime
@@ -1405,12 +1429,25 @@ impl ServerHandler for TetherMcp {
                 None,
             ));
         };
-        let read = (resource.read)(self.state.bot_id.clone(), request.uri.clone());
+        let read = (resource.read)(caller_id.clone(), request.uri.clone());
         let result = tokio::select! {
             biased;
             _ = context.ct.cancelled() => Err(ToolError::Execution("资源读取已取消".into())),
             result = read => result,
         };
+        if self.state.request_identity {
+            self.record_audit(
+                &caller_id,
+                "resources/read".into(),
+                result.is_ok(),
+                if result.is_ok() {
+                    "读取成功"
+                } else {
+                    "读取失败"
+                }
+                .into(),
+            );
+        }
         match result {
             Ok(items) => {
                 let contents = items.into_iter().map(resource_content_to_mcp).collect();
@@ -1434,6 +1471,7 @@ impl ServerHandler for TetherMcp {
         };
         use tether_core::bot_tools::ToolError;
 
+        let caller_id = self.caller_id(&context)?;
         let tool_name = request.name.to_string();
         if let Some(tool) = self
             .state
@@ -1441,10 +1479,7 @@ impl ServerHandler for TetherMcp {
             .bot_tools
             .get_for(self.state.target, &tool_name)
         {
-            let call = (tool.call)(
-                self.state.bot_id.clone(),
-                request.arguments.unwrap_or_default(),
-            );
+            let call = (tool.call)(caller_id.clone(), request.arguments.unwrap_or_default());
             let result = tokio::select! {
                 biased;
                 _ = context.ct.cancelled() => Err(ToolError::Execution("工具调用已取消".into())),
@@ -1453,7 +1488,7 @@ impl ServerHandler for TetherMcp {
             return match result {
                 Ok(reply) => {
                     let summary = summarize_tool_reply(&reply);
-                    self.record_audit(tool_name, true, summary);
+                    self.record_audit(&caller_id, tool_name, true, summary);
                     let mut result = CallToolResult::success(
                         reply.content.into_iter().map(tool_content_to_mcp).collect(),
                     );
@@ -1461,11 +1496,11 @@ impl ServerHandler for TetherMcp {
                     Ok(result.into())
                 }
                 Err(ToolError::InvalidArguments(message)) => {
-                    self.record_audit(tool_name, false, message.clone());
+                    self.record_audit(&caller_id, tool_name, false, message.clone());
                     Err(ErrorData::invalid_params(message, None))
                 }
                 Err(ToolError::Execution(message)) => {
-                    self.record_audit(tool_name, false, message.clone());
+                    self.record_audit(&caller_id, tool_name, false, message.clone());
                     Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into())
                 }
             };
@@ -1473,7 +1508,7 @@ impl ServerHandler for TetherMcp {
 
         if self.state.target != ToolTarget::Bots {
             let message = format!("未找到工具: {tool_name}");
-            self.record_audit(tool_name, false, message.clone());
+            self.record_audit(&caller_id, tool_name, false, message.clone());
             return Err(ErrorData::invalid_params(message, None));
         }
 
@@ -1485,13 +1520,13 @@ impl ServerHandler for TetherMcp {
             Ok(CallToolResponse::Complete(result)) => {
                 let ok = result.is_error != Some(true);
                 let summary = summarize_call_result(result, ok);
-                self.record_audit(tool_name, ok, summary);
+                self.record_audit(&caller_id, tool_name, ok, summary);
             }
             Ok(_) => {
-                self.record_audit(tool_name, true, "ok".into());
+                self.record_audit(&caller_id, tool_name, true, "ok".into());
             }
             Err(error) => {
-                self.record_audit(tool_name, false, error.message.to_string());
+                self.record_audit(&caller_id, tool_name, false, error.message.to_string());
             }
         }
         response

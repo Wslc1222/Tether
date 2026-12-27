@@ -636,9 +636,12 @@ class PromptTests(unittest.TestCase):
             "- 非 Lead 成员完成自动接力任务后，若无需交接给特定成员，直接汇报即可。"
             "本轮分派的任务全部完成后，系统会自动汇回 Lead，无需各自提前点名 Lead。\n"
             "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。\n"
-            '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
+            "- 常规进度与结果直接在本轮回复中输出，不要调用 `post_group_message`；"
+            '忙碌成员的追问默认排队，仅在需要向忙碌成员插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
             "停止单个成员或槽位用 `stop_member`。\n"
-            "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。\n"
+            "- 所有群聊 MCP 工具（查群历史、`post_group_message`、`stop_member`、`request_user_decision` 等）"
+            '仅使用本地 `tether` MCP（原生挂载的 `tether` 工具或 `mcp-cli -c "$TETHER_MCP_CONFIG"`），'
+            "严禁通过 `codex_apps` 等云端桥接调用 Tether。\n"
             "- 遇到需要用户拍板的方案/权衡选择时，在群消息中说清背景与选项后，"
             "调用 `request_user_decision`（传入稳定的 `idempotency_key`）提交结构化选项，"
             "以便外部助手向用户弹出选择卡片；普通进度汇报和已拍板决策不要调用。",
@@ -6543,10 +6546,29 @@ class ProtocolTests(unittest.TestCase):
         posted, _ = self.mcp_call("post_group_message", caller=sid, group_id=group_id, content="第一话题进度")
         self.assertEqual(posted["message"]["topic_id"], first)
         self.assertEqual(posted["message"]["session_id"], sid)
+        second_turn = relay.turns[(second, member["id"])]
+        second_turn_before = (
+            second_turn.posted_to_group, second_turn.delegated_via_post,
+            list(second_turn.posted_return_ids), second_turn.session_id, second_turn.request_id,
+        )
+        second_run_before = store.get_run(second_run)
         explicit, _ = self.mcp_call("post_group_message", caller=sid, group_id=group_id, topic_id=second,
                                     content="第二话题进度")
         self.assertEqual(explicit["message"]["topic_id"], second)
-        self.assertNotEqual(explicit["message"]["session_id"], sid)
+        self.assertEqual(explicit["message"]["sender_type"], "member")
+        self.assertEqual(explicit["message"]["sender_name"], "开发（跨话题）")
+        self.assertIsNone(explicit["message"]["sender_id"])
+        self.assertIsNone(explicit["message"]["instance_slot"])
+        self.assertIsNone(explicit["message"]["session_id"])
+        self.assertEqual(
+            (second_turn.posted_to_group, second_turn.delegated_via_post,
+             list(second_turn.posted_return_ids), second_turn.session_id, second_turn.request_id),
+            second_turn_before,
+        )
+        second_run_after = store.get_run(second_run)
+        self.assertEqual(second_run_after["status"], second_run_before["status"])
+        self.assertEqual(second_run_after["return_results"], second_run_before["return_results"])
+        self.assertEqual(second_run_after["pending_queue"], second_run_before["pending_queue"])
         for options, expected in (({"caller": sid, "current_topic_only": True}, {first}),
                                   ({"topic_id": second, "current_topic_only": True}, {second}),
                                   ({"caller": sid, "topic_id": second, "current_topic_only": True}, {second}),
@@ -6637,6 +6659,159 @@ class ProtocolTests(unittest.TestCase):
                                            "arguments": {"group_id": group_id, **args}})
         schema = next(tool["input_schema"] for tool in mcp.TOOLS if tool["name"] == "start_new_topic")
         self.assertEqual(set(schema["properties"]), {"group_id"})
+
+    def test_mcp_slot_member_post_uses_real_name_and_does_not_wake_lead(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        group_id, topic_id = group["id"], group["topic_id"]
+        lead = store.add_member(group_id, "规划者", "runner", is_lead=True)
+        codex = store.add_member(group_id, "Codex执行者", "runner", max_concurrency=2)
+        reviewer = store.add_member(group_id, "验收者", "runner", max_concurrency=2)
+        self.plugin.select_group(group_id)
+
+        codex_slot1 = store.get_or_create_instance(codex["id"], 1, topic_id=topic_id)
+        reviewer_slot1 = store.get_or_create_instance(reviewer["id"], 1, topic_id=topic_id)
+        store.update_instance(codex_slot1["id"], session_id="codex-s1")
+        store.update_instance(reviewer_slot1["id"], session_id="reviewer-s1")
+        self.plugin.sessions["codex-s1"] = {"id": "codex-s1", "status": "idle", "thinking_level": "high"}
+        self.plugin.sessions["reviewer-s1"] = {"id": "reviewer-s1", "status": "idle", "thinking_level": "high"}
+        self.assertEqual(store.get_group(group_id)["lead_member_id"], lead["id"])
+
+        for sid, expected_member, expected_name in (
+            ("codex-s1", codex, "Codex执行者-1"),
+            ("reviewer-s1", reviewer, "验收者-1"),
+        ):
+            posted, frames = self.mcp_call(
+                "post_group_message", caller=sid, group_id=group_id, topic_id=topic_id,
+                content="普通进度同步（无 @）",
+            )
+            message = posted["message"]
+            self.assertEqual(message["sender_type"], "member")
+            self.assertEqual(message["sender_id"], expected_member["id"])
+            self.assertEqual(message["instance_slot"], 1)
+            self.assertEqual(message["session_id"], sid)
+            self.assertEqual(message["sender_name"], expected_name)
+            self.assertEqual(message["mentions"], [])
+            self.assertIsNone(message["relay_run_id"])
+            self.assertEqual(posted["dispatches"], [])
+            self.assertFalse(any(
+                frame.get("method") in {"core.create_session", "core.send_prompt", "core.submit_follow_up"}
+                for frame in frames
+            ))
+        self.assertEqual(store.list_runs(group_id, topic_id=topic_id), [])
+
+    def test_mcp_slot_member_steer_keeps_delegated_via_post_and_auto_return_to_lead(self):
+        store = self.plugin.store
+        relay = self.plugin.orchestrator
+        group = store.create_group("研发", "ws")
+        group_id, topic_id = group["id"], group["topic_id"]
+        lead = store.add_member(group_id, "规划者", "runner", is_lead=True)
+        codex = store.add_member(group_id, "Codex执行者", "runner", max_concurrency=2)
+        self.plugin.select_group(group_id)
+
+        store.update_execution(store.get_execution(lead["id"], None, topic_id=topic_id), session_id="lead-s")
+        self.plugin.sessions["lead-s"] = {"id": "lead-s", "status": "idle", "thinking_level": "high"}
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(codex["id"], slot, topic_id=topic_id)
+            sid = f"codex-s{slot}"
+            store.update_instance(instance["id"], session_id=sid)
+            self.plugin.sessions[sid] = {"id": sid, "status": "idle", "thinking_level": "high"}
+
+        # Lead 发起派单，两个槽位同时运行在同一 run 中。
+        trigger = relay.post_message(group_id, "开始迭代")
+        run_id = trigger["relay_run_id"]
+        lead_req, = [f for f in self.frames() if f.get("method") == "core.send_prompt"]
+        self.reply(lead_req, {"request_id": "lead-r1"})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "lead-s", "request_id": "lead-r1",
+            "kind": {"type": "assistant_delta", "text": "@Codex执行者-1 实现后端\n@Codex执行者-2 编写测试"},
+        }}})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "lead-s", "request_id": "lead-r1",
+            "kind": {"type": "completed"},
+        }}})
+        slot_reqs = [f for f in self.frames() if f.get("method") == "core.send_prompt"]
+        self.assertEqual({f["params"]["session_id"] for f in slot_reqs}, {"codex-s1", "codex-s2"})
+        for req in slot_reqs:
+            sid = req["params"]["session_id"]
+            self.reply(req, {"request_id": f"{sid}-r1"})
+
+        turn_1 = relay.turns[(topic_id, f"{codex['id']}#1")]
+        turn_2 = relay.turns[(topic_id, f"{codex['id']}#2")]
+        self.assertTrue(turn_1.automatic)
+        self.assertTrue(turn_2.automatic)
+
+        # Codex执行者-1 以自身 session_id 插话 Codex执行者-2。
+        self.plugin.handle_frame({"id": "steer-post", "method": "mcp.call_tool", "params": {
+            "tool_name": "post_group_message", "caller": "codex-s1",
+            "arguments": {
+                "group_id": group_id, "topic_id": topic_id,
+                "content": "@Codex执行者-2 请补充边界检查", "delivery_mode": "steer",
+            },
+        }})
+        steer_frames = self.frames()
+        follow_up = next(f for f in steer_frames if f.get("method") == "core.submit_follow_up")
+        self.assertEqual(follow_up["params"]["session_id"], "codex-s2")
+        self.assertEqual(follow_up["params"]["mode"], "steer")
+        self.reply(follow_up, {"outcome": "steered", "request_id": "codex-s2-r1"})
+        steer_resp = next(f for f in self.frames() if f.get("id") == "steer-post")
+        steer_msg = steer_resp["result"]["structured_content"]["message"]
+        self.assertEqual(steer_msg["sender_name"], "Codex执行者-1")
+        self.assertEqual(steer_msg["sender_id"], codex["id"])
+        self.assertEqual(steer_msg["instance_slot"], 1)
+        self.assertEqual(steer_msg["relay_run_id"], run_id)
+        self.assertTrue(turn_1.delegated_via_post)
+
+        # 槽位 1 完成（不提前汇回 Lead）；槽位 2 原轮次完成后仍等待原生 steer 追问轮次，全部完成后才触发唯一一次自动汇回 Lead。
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s1", "request_id": "codex-s1-r1",
+            "kind": {"type": "assistant_delta", "text": "后端已完成"},
+        }}})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s1", "request_id": "codex-s1-r1",
+            "kind": {"type": "completed"},
+        }}})
+        self.assertFalse(any(f.get("method") == "core.send_prompt" for f in self.frames()))
+
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s2", "request_id": "codex-s2-r1",
+            "kind": {"type": "assistant_delta", "text": "测试已完成"},
+        }}})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s2", "request_id": "codex-s2-r1",
+            "kind": {"type": "completed"},
+        }}})
+        self.assertFalse(any(f.get("method") == "core.send_prompt" for f in self.frames()))
+
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s2", "request_id": "codex-s2-r2",
+            "kind": {"type": "prompt", "sender": follow_up["params"]["sender"]},
+        }}})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s2", "request_id": "codex-s2-r2",
+            "kind": {"type": "assistant_delta", "text": "测试与边界检查已完成"},
+        }}})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "codex-s2", "request_id": "codex-s2-r2",
+            "kind": {"type": "completed"},
+        }}})
+        return_reqs = [f for f in self.frames() if f.get("method") == "core.send_prompt"]
+        self.assertEqual(len(return_reqs), 1)
+        self.assertEqual(return_reqs[0]["params"]["session_id"], "lead-s")
+        self.assertIn("[接力汇回]", return_reqs[0]["params"]["prompt"])
+        self.assertIn("[Codex执行者-2] 测试与边界检查已完成", return_reqs[0]["params"]["prompt"])
+        self.assertNotIn(steer_msg["id"], store.get_run(run_id)["return_results"])
+        self.reply(return_reqs[0], {"request_id": "lead-r2"})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "lead-s", "request_id": "lead-r2",
+            "kind": {"type": "assistant_delta", "text": "已汇总完成"},
+        }}})
+        self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+            "session_id": "lead-s", "request_id": "lead-r2",
+            "kind": {"type": "completed"},
+        }}})
+        self.assertFalse(any(f.get("method") == "core.send_prompt" for f in self.frames()))
+        self.assertEqual(store.get_run(run_id)["status"], "completed")
 
     def test_mcp_read_defaults_distinguish_unbound_runners_from_bots(self):
         store = self.plugin.store
@@ -8325,6 +8500,49 @@ class DecisionAndEventTests(unittest.TestCase):
             }
             self.assertIn("group_decisions_idempotency", indexes)
             self.assertTrue(db_path.exists())
+
+    def test_request_user_decision_resolves_requester_name_for_session_callers(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        codex = store.add_member(gid, "Codex执行者", "runner", max_concurrency=2)
+        slot1 = store.get_or_create_instance(codex["id"], 1, topic_id=tid)
+        store.update_instance(slot1["id"], session_id="codex-s1")
+        options = [{"id": "a", "label": "方案 A"}, {"id": "b", "label": "方案 B"}]
+
+        # 同群同话题：解析为真实成员名及槽位。
+        same_topic = self.call_tool(
+            "request_user_decision", caller="codex-s1",
+            group_id=gid, topic_id=tid, idempotency_key="same-topic",
+            title="同话题决策", summary="请拍板", options=options,
+        )["structured_content"]
+        self.assertTrue(same_topic["emitted"])
+        ev1, = self.emitted_events("decision_required")
+        self.assertEqual(ev1["data"]["requester_name"], "Codex执行者-1")
+        self.assertEqual(store.get_decision(same_topic["decision_id"])["requester_id"], codex["id"])
+
+        # 同群跨话题：保留真实成员名并标注跨话题，但不绑定 requester_id。
+        second_tid = store.create_topic(gid, "并行话题")["id"]
+        cross_topic = self.call_tool(
+            "request_user_decision", caller="codex-s1",
+            group_id=gid, topic_id=second_tid, idempotency_key="cross-topic",
+            title="跨话题决策", summary="请拍板", options=options,
+        )["structured_content"]
+        self.assertTrue(cross_topic["emitted"])
+        ev2, = self.emitted_events("decision_required")
+        self.assertEqual(ev2["data"]["requester_name"], "Codex执行者-1（跨话题）")
+        self.assertIsNone(store.get_decision(cross_topic["decision_id"])["requester_id"])
+
+        # 未绑定会话：回退到 执行器 · caller。
+        unbound = self.call_tool(
+            "request_user_decision", caller="local-runner",
+            group_id=gid, topic_id=second_tid, idempotency_key="unbound",
+            title="未绑定决策", summary="请拍板", options=options,
+        )["structured_content"]
+        self.assertTrue(unbound["emitted"])
+        ev3, = self.emitted_events("decision_required")
+        self.assertEqual(ev3["data"]["requester_name"], "执行器 · local-runner")
+        self.assertEqual(store.get_decision(unbound["decision_id"])["requester_id"], "local-runner")
 
 
 if __name__ == "__main__":

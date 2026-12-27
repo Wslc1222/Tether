@@ -197,6 +197,11 @@ struct AccountCache {
     probing: bool,
 }
 
+type RunnerEnvProvider =
+    Arc<dyn Fn(&str) -> Result<BTreeMap<String, String>, String> + Send + Sync>;
+
+type RunnerSessionRevoker = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct RuntimeState {
     #[cfg(test)]
     fail_worker: bool,
@@ -205,6 +210,8 @@ struct RuntimeState {
     title_generation: TitleGenerationConfig,
     permission_mode: PermissionMode,
     runner_env: BTreeMap<String, String>,
+    runner_env_provider: Option<RunnerEnvProvider>,
+    runner_session_revoker: Option<RunnerSessionRevoker>,
     active: HashMap<String, ActiveRequest>,
     queues: HashMap<String, VecDeque<(QueuedPrompt, PendingFiles)>>,
 }
@@ -267,6 +274,8 @@ impl TetherRuntime {
                     usages,
                     permission_mode: PermissionMode::default(),
                     runner_env: BTreeMap::new(),
+                    runner_env_provider: None,
+                    runner_session_revoker: None,
                     active: HashMap::new(),
                     queues: HashMap::new(),
                 }),
@@ -298,6 +307,16 @@ impl TetherRuntime {
     pub fn set_runner_env(&self, key: impl Into<String>, value: impl Into<String>) {
         let mut state = self.inner.state.lock().unwrap();
         state.runner_env.insert(key.into(), value.into());
+    }
+
+    /// 仅宿主使用。按会话生成运行期环境，回调在 Runner 工作线程中于状态锁外执行。
+    pub fn set_runner_env_provider(&self, provider: Option<RunnerEnvProvider>) {
+        self.inner.state.lock().unwrap().runner_env_provider = provider;
+    }
+
+    /// 仅宿主使用。会话删除成功后在状态锁外同步撤销凭据，删除方法返回前完成。
+    pub fn set_runner_session_revoker(&self, revoker: Option<RunnerSessionRevoker>) {
+        self.inner.state.lock().unwrap().runner_session_revoker = revoker;
     }
 
     /// 移除已注入的执行器运行期环境变量。
@@ -767,16 +786,25 @@ impl TetherRuntime {
         if !state.store.remove_workspace(id)? {
             return Err(RuntimeError::WorkspaceNotFound(id.into()));
         }
-        for session in sessions {
+        self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        for session in &sessions {
             if let Some(queue) = state.queues.remove(&session.id) {
                 for (_, pending) in queue {
                     files.extend(pending.paths);
                 }
             }
             state.usages.remove(&session.id);
+            self.inner
+                .bus
+                .publish(RuntimeEvent::SessionDeleted(session.id.clone()));
         }
-        self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        let revoker = state.runner_session_revoker.clone();
         drop(state);
+        if let Some(revoke) = revoker {
+            for session in sessions {
+                revoke(&session.id);
+            }
+        }
         self.reclaim_attachments(files);
         Ok(())
     }
@@ -940,7 +968,11 @@ impl TetherRuntime {
         self.inner
             .bus
             .publish(RuntimeEvent::SessionDeleted(session_id.into()));
+        let revoker = state.runner_session_revoker.clone();
         drop(state);
+        if let Some(revoke) = revoker {
+            revoke(session_id);
+        }
         self.reclaim_attachments(files);
         Ok(())
     }
@@ -1569,6 +1601,7 @@ impl TetherRuntime {
         let control = Arc::new(RunnerControl::with_previous_usage(
             state.usages.get(&session_id).cloned(),
         ));
+        let provider = state.runner_env_provider.clone();
         let worker_control = control.clone();
         let runtime = self.clone();
         #[cfg(test)]
@@ -1582,7 +1615,7 @@ impl TetherRuntime {
             .name("tether-runner".into())
             .spawn(move || {
                 if ready.recv().is_ok() {
-                    runtime.run_request(&runner, request, &worker_control);
+                    runtime.run_request(&runner, request, provider, &worker_control);
                 }
             })
             .map_err(RuntimeError::Worker)?;
@@ -1773,7 +1806,8 @@ impl TetherRuntime {
     fn run_request(
         &self,
         runner: &Arc<dyn AgentRunner>,
-        request: RunnerRequest,
+        mut request: RunnerRequest,
+        provider: Option<RunnerEnvProvider>,
         control: &RunnerControl,
     ) {
         let session_id = request.session_id.clone();
@@ -1783,6 +1817,11 @@ impl TetherRuntime {
             Ok(RunnerOutcome::Cancelled)
         } else {
             panic::catch_unwind(AssertUnwindSafe(|| {
+                if let Some(provider) = provider {
+                    request
+                        .env
+                        .extend(provider(&session_id).map_err(RunnerError::Runtime)?);
+                }
                 runner.run_with_control(request, control, &mut |event| {
                     self.on_runner_event(runner, &session_id, &request_id, event)
                         .map_err(|error| RunnerError::Runtime(error.to_string()))

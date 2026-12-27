@@ -16,9 +16,9 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, Condvar, LazyLock, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
@@ -156,7 +156,6 @@ impl AgentRunner for CodexRunner {
         control: &RunnerControl,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
-        let cancellation = control.cancellation();
         let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
         if request.external_session_id.is_some() && request.service_tier.is_none() {
             // Codex 续接时会继承上轮的档位。显式恢复默认值，避免单轮覆盖留在原生线程上。
@@ -172,39 +171,7 @@ impl AgentRunner for CodexRunner {
                     .into(),
             );
         }
-        let mut command = Command::new(binary);
-        command
-            .current_dir(&request.workspace_path)
-            .args(["app-server", "--listen", "stdio://"])
-            .envs(child_proxy_environment())
-            .envs(&request.env)
-            .stdin(Stdio::piped());
-        let Some(mut process) = CliProcess::spawn(command, cancellation, SHUTDOWN_GRACE)? else {
-            return Ok(RunnerOutcome::Cancelled);
-        };
-        let stdout = process.stdout.take().expect("已配置 stdout 管道");
-        let (send, output) = mpsc::sync_channel(32);
-        thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if send.send(line).is_err() {
-                    break;
-                }
-            }
-        })?;
-        let result = run_rpc(
-            &request,
-            process.stdin.as_mut().expect("已配置 stdin 管道"),
-            output,
-            control,
-            emit,
-        );
-        control.mark_turn_ended();
-        // turn/completed 之后关闭 stdin，让 app-server 完成会话收尾。
-        process.wait_for_exit(SHUTDOWN_GRACE)?;
-        if cancellation.is_cancelled() {
-            return Ok(RunnerOutcome::Cancelled);
-        }
-        result
+        run_with_binary(&binary, &request, control, emit)
     }
 
     fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String> {
@@ -224,6 +191,8 @@ fn complete_text_with_binary(
     let output = tempfile::NamedTempFile::new()?;
     command.args([
         "exec",
+        "-c",
+        "features.apps=false",
         "--ephemeral",
         "--sandbox",
         "read-only",
@@ -262,6 +231,569 @@ fn codex_home(override_path: Option<&String>) -> Option<PathBuf> {
         .or_else(|| env::var_os("CODEX_HOME").map(PathBuf::from))
         .filter(|path| !path.as_os_str().is_empty())
         .or_else(|| env::home_dir().map(|home| home.join(".codex")))
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const PROBE_TTL: Duration = Duration::from_secs(600);
+const POLL: Duration = Duration::from_millis(25);
+
+const MCP_TOKEN_ENV: &str = "TETHER_MCP_BEARER_TOKEN";
+
+struct RunnerMcp {
+    url: String,
+    token: String,
+}
+
+impl RunnerMcp {
+    fn read(request: &RunnerRequest) -> Option<Self> {
+        let bytes = fs::read(request.env.get("TETHER_MCP_CONFIG")?).ok()?;
+        let config: Value = serde_json::from_slice(&bytes).ok()?;
+        let server = &config["mcpServers"]["tether"];
+        let url = server["url"].as_str()?;
+        // 严格匹配整个 authority，拒绝用户信息、伪造的回环域名及缺失端口。
+        let (authority, _) = url.strip_prefix("http://")?.split_once('/')?;
+        let (host, port) = authority.rsplit_once(':')?;
+        if !matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok()? == 0
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let token = server["headers"]["Authorization"]
+            .as_str()?
+            .strip_prefix("Bearer ")?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        Some(Self {
+            url: url.into(),
+            token: token.into(),
+        })
+    }
+}
+
+struct AppServer<'a> {
+    process: CliProcess<'a>,
+    output: mpsc::Receiver<io::Result<String>>,
+    cancellation: &'a CancellationToken,
+    deadline: Instant,
+}
+
+fn check_deadline(
+    cancellation: &CancellationToken,
+    deadline: Instant,
+    method: &str,
+) -> Result<(), RunnerError> {
+    if cancellation.is_cancelled() {
+        return Err(RunnerError::Runtime("Codex 启动已取消".into()));
+    }
+    if Instant::now() >= deadline {
+        return Err(RunnerError::Runtime(format!("Codex {method} 超时")));
+    }
+    Ok(())
+}
+
+// 仅 -32601 表示方法不存在。收到通知时继续等待，不能把空结果或断流解释成未安装。
+fn response(
+    output: &mpsc::Receiver<io::Result<String>>,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+    method: &str,
+) -> Result<Option<Value>, RunnerError> {
+    loop {
+        check_deadline(cancellation, deadline, method)?;
+        let line = match output.recv_timeout(POLL) {
+            Ok(line) => line?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(RunnerError::Runtime(format!("Codex {method} 响应中断")))
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: RpcMessage = serde_json::from_str(&line)?;
+        if message.method.is_some() || message.id.as_ref().and_then(Value::as_str) != Some(method) {
+            continue;
+        }
+        if let Some(error) = message.error {
+            if error.code == Some(-32601) {
+                return Ok(None);
+            }
+            return Err(RunnerError::Runtime(format!(
+                "Codex {method}: {}",
+                error.message
+            )));
+        }
+        return Ok(Some(message.result));
+    }
+}
+
+fn handshake(
+    input: &mut impl Write,
+    output: &mpsc::Receiver<io::Result<String>>,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+) -> Result<(), RunnerError> {
+    initialize(input)?;
+    response(output, cancellation, deadline, "initialize")?
+        .filter(Value::is_object)
+        .ok_or_else(|| RunnerError::Runtime("Codex initialize 未成功".into()))?;
+    send_rpc(input, json!({"method":"initialized"}))
+}
+
+impl<'a> AppServer<'a> {
+    fn start(
+        binary: &Path,
+        request: &RunnerRequest,
+        cancellation: &'a CancellationToken,
+        deadline: Instant,
+        disabled: &BTreeSet<String>,
+        runner_mcp: Option<&RunnerMcp>,
+    ) -> Result<Self, RunnerError> {
+        check_deadline(cancellation, deadline, "app-server")?;
+        let mut command = Command::new(binary);
+        command
+            .current_dir(&request.workspace_path)
+            .args(["app-server", "--listen", "stdio://"])
+            .envs(child_proxy_environment())
+            .envs(&request.env)
+            .env_remove(MCP_TOKEN_ENV)
+            .stdin(Stdio::piped());
+        if let Some(mcp) = runner_mcp {
+            command
+                .env(MCP_TOKEN_ENV, &mcp.token)
+                .arg("-c")
+                .arg(format!("mcp_servers.tether.url={}", json!(mcp.url)))
+                .arg("-c")
+                .arg(format!(
+                    "mcp_servers.tether.bearer_token_env_var={}",
+                    json!(MCP_TOKEN_ENV)
+                ))
+                .args(["-c", "mcp_servers.tether.enabled=true"]);
+        }
+        for id in disabled {
+            command.arg("-c").arg(format!("apps.{id}.enabled=false"));
+        }
+        let mut process = CliProcess::spawn(command, cancellation, SHUTDOWN_GRACE)?
+            .ok_or_else(|| RunnerError::Runtime("Codex 启动已取消".into()))?;
+        let stdout = process.stdout.take().expect("已配置 stdout 管道");
+        let (send, output) = mpsc::sync_channel(32);
+        thread::Builder::new().spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
+        handshake(
+            process.stdin.as_mut().unwrap(),
+            &output,
+            cancellation,
+            deadline,
+        )?;
+        Ok(Self {
+            process,
+            output,
+            cancellation,
+            deadline,
+        })
+    }
+
+    fn query(&mut self, method: &str, params: Value) -> Result<Option<Value>, RunnerError> {
+        check_deadline(self.cancellation, self.deadline, method)?;
+        send_rpc(
+            self.process.stdin.as_mut().unwrap(),
+            json!({"id":method,"method":method,"params":params}),
+        )?;
+        response(&self.output, self.cancellation, self.deadline, method)
+    }
+
+    fn installed(&mut self) -> Result<Option<Vec<InstalledApp>>, RunnerError> {
+        #[derive(Deserialize)]
+        struct Installed {
+            apps: Vec<InstalledApp>,
+        }
+        Ok(self
+            .query("app/installed", json!({}))?
+            .map(serde_json::from_value::<Installed>)
+            .transpose()?
+            .map(|result| result.apps))
+    }
+
+    fn scan(&mut self, apps: Option<&[InstalledApp]>) -> Result<Catalog, RunnerError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            data: Vec<Server>,
+            next_cursor: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Server {
+            name: String,
+            tools: BTreeMap<String, Value>,
+            #[serde(rename = "toolsError")]
+            tools_error: Option<String>,
+            #[serde(default)]
+            tool_list_meta: Value,
+        }
+        let mut tools = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut named = BTreeSet::new();
+        let mut cursors = HashSet::new();
+        let mut params = json!({});
+        loop {
+            let Some(result) = self.query("mcpServerStatus/list", params)? else {
+                if apps.is_none() && cursors.is_empty() {
+                    // 两个方法都明确不支持的旧版 CLI。
+                    return Ok(Catalog::default());
+                }
+                return Err(RunnerError::Runtime(
+                    "Codex mcpServerStatus/list 不可用".into(),
+                ));
+            };
+            let page: Page = serde_json::from_value(result)?;
+            for server in page
+                .data
+                .into_iter()
+                .filter(|server| server.name == "codex_apps")
+            {
+                if server.tools_error.is_some() {
+                    return Err(RunnerError::Runtime(
+                        "Codex codex_apps.toolsError：工具目录读取失败，无法确认连接器列表".into(),
+                    ));
+                }
+                collect_connector_names(&server.tool_list_meta, None, &mut named);
+                for (key, tool) in server.tools {
+                    let meta = &tool["_meta"];
+                    let Some(id) = meta["connector_id"]
+                        .as_str()
+                        .or_else(|| meta["connectorId"].as_str())
+                    else {
+                        continue;
+                    };
+                    let group = tools.entry(id.into()).or_default();
+                    for name in [tool["title"].as_str(), tool["name"].as_str(), Some(&key)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        group.insert(name.to_owned());
+                        if let Some((_, suffix)) = name.rsplit_once('.') {
+                            group.insert(suffix.to_owned());
+                        }
+                    }
+                }
+            }
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            if !cursors.insert(cursor.clone()) {
+                return Err(RunnerError::Runtime(
+                    "Codex mcpServerStatus/list 重复分页游标".into(),
+                ));
+            }
+            params = json!({"cursor":cursor});
+        }
+        let apps = apps.ok_or_else(|| RunnerError::Runtime("Codex app/installed 不可用".into()))?;
+        let mut catalog = Catalog::default();
+        for app in apps {
+            if app.callable {
+                catalog.checked.insert(app.id.clone(), app.named_tether());
+            }
+            if app.named_tether() {
+                named.insert(app.id.clone());
+            }
+        }
+        for (id, group) in tools {
+            // 前四个工具构成完整的会话控制组合，另两个只参与插件和名称的交叉确认。
+            let core = [
+                "start_session",
+                "list_workspaces",
+                "list_session_changes",
+                "get_request_result",
+                "list_sessions",
+                "get_session_history",
+            ];
+            let count = core.iter().filter(|&&name| group.contains(name)).count();
+            let plugin = group.iter().any(|name| {
+                name.starts_with("agent-group.")
+                    || name.starts_with("task-board.")
+                    || name.contains(".agent-group.")
+                    || name.contains(".task-board.")
+            });
+            if (plugin && count >= 2) || core[..4].iter().all(|&name| group.contains(name)) {
+                named.insert(id);
+            } else if count == 0 {
+                named.remove(&id);
+            }
+        }
+        // 仅完整目录中的合法 ID 能进入缓存和两种配置，保留键不能用于禁用单个应用。
+        for id in named {
+            if id.is_empty()
+                || id == "_default"
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(RunnerError::Runtime(
+                    "Tether connector_id 不是合法的独立配置键".into(),
+                ));
+            }
+            catalog.tether.insert(id);
+        }
+        Ok(catalog)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledApp {
+    id: String,
+    runtime_name: Option<String>,
+    enabled: bool,
+    callable: bool,
+}
+
+impl InstalledApp {
+    fn named_tether(&self) -> bool {
+        self.runtime_name.as_deref().is_some_and(is_tether_name)
+    }
+}
+
+fn is_tether_name(name: &str) -> bool {
+    name.split_whitespace()
+        .collect::<String>()
+        .eq_ignore_ascii_case("tether")
+}
+
+// toolListMeta 是不透明对象，兼容 connectorId 字段和以 ID 为键的目录。
+fn collect_connector_names(meta: &Value, key: Option<&str>, named: &mut BTreeSet<String>) {
+    match meta {
+        Value::Array(items) => {
+            for item in items {
+                collect_connector_names(item, None, named);
+            }
+        }
+        Value::Object(fields) => {
+            if meta["connectorName"].as_str().is_some_and(is_tether_name) {
+                if let Some(id) = meta["connectorId"]
+                    .as_str()
+                    .or_else(|| meta["connector_id"].as_str())
+                    .or_else(|| meta["id"].as_str())
+                    .or(key)
+                {
+                    named.insert(id.into());
+                }
+            }
+            for (key, value) in fields {
+                collect_connector_names(value, Some(key), named);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Default)]
+struct Catalog {
+    tether: BTreeSet<String>,
+    // 已完整扫描的可调用 ID 及名称是否匹配。新出现、从禁用变为可调用或名称匹配变化时重扫。
+    checked: BTreeMap<String, bool>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    binary: PathBuf,
+    modified: [Option<SystemTime>; 3],
+}
+
+#[derive(Default)]
+struct ProbeState {
+    confirmed: Option<(Stamp, Instant, Catalog)>,
+    running: bool,
+    failure: Option<String>,
+}
+
+#[derive(Default)]
+struct ProbeSlot {
+    state: Mutex<ProbeState>,
+    ready: Condvar,
+}
+
+static PROBES: LazyLock<Mutex<BTreeMap<PathBuf, Arc<ProbeSlot>>>> = LazyLock::new(Mutex::default);
+
+impl ProbeSlot {
+    fn catalog(
+        &self,
+        stamp: &Stamp,
+        request: &RunnerRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<Catalog, RunnerError> {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let mut state = self.state.lock().unwrap();
+        while state.running {
+            check_deadline(cancellation, deadline, "等待连接器探测")?;
+            state = self.ready.wait_timeout(state, POLL).unwrap().0;
+            if let Some(error) = &state.failure {
+                return Err(RunnerError::Runtime(error.clone()));
+            }
+        }
+        if let Some((previous, at, catalog)) = &state.confirmed {
+            if previous == stamp && at.elapsed() < PROBE_TTL {
+                return Ok(catalog.clone());
+            }
+        }
+        state.running = true;
+        state.failure = None;
+        drop(state);
+
+        // 独立探测进程在通知等待方前完成回收。不得与正式进程同时占用同一个取消令牌。
+        let result = (|| {
+            let mut server = AppServer::start(
+                &stamp.binary,
+                request,
+                cancellation,
+                deadline,
+                &BTreeSet::new(),
+                None,
+            )?;
+            let apps = server.installed()?;
+            server.scan(apps.as_deref())
+        })();
+        let mut state = self.state.lock().unwrap();
+        state.running = false;
+        match &result {
+            Ok(catalog) => state.confirmed = Some((stamp.clone(), Instant::now(), catalog.clone())),
+            Err(error) if !cancellation.is_cancelled() => state.failure = Some(error.to_string()),
+            Err(_) => {}
+        }
+        self.ready.notify_all();
+        result
+    }
+}
+
+enum Isolation<'a> {
+    ConfirmedIsolated(AppServer<'a>, BTreeSet<String>),
+    ConfirmedAbsent(AppServer<'a>),
+    Unconfirmed(String),
+}
+
+fn prepare_server<'a>(
+    binary: &Path,
+    request: &RunnerRequest,
+    cancellation: &'a CancellationToken,
+) -> Result<Isolation<'a>, RunnerError> {
+    let home = codex_home(request.env.get("CODEX_HOME"))
+        .ok_or_else(|| RunnerError::Runtime("无法定位 CODEX_HOME".into()))?;
+    let home = request.workspace_path.join(home);
+    let home = home.canonicalize().unwrap_or(home);
+    let stamp = Stamp {
+        binary: binary.to_owned(),
+        modified: [
+            binary.to_owned(),
+            home.join("config.toml"),
+            home.join("auth.json"),
+        ]
+        .map(|path| path.metadata().and_then(|m| m.modified()).ok()),
+    };
+    let slot = PROBES.lock().unwrap().entry(home).or_default().clone();
+    let mut catalog = slot.catalog(&stamp, request, cancellation)?;
+    let runner_mcp = RunnerMcp::read(request);
+    for attempt in 0..=1 {
+        let mut server = AppServer::start(
+            binary,
+            request,
+            cancellation,
+            Instant::now() + Duration::from_secs(5),
+            &catalog.tether,
+            runner_mcp.as_ref(),
+        )?;
+        let apps = server.installed()?;
+        let installed = apps.as_deref().unwrap_or_default();
+        if apps.is_none()
+            || installed.iter().any(|app| {
+                app.callable
+                    && !catalog.tether.contains(&app.id)
+                    && catalog.checked.get(&app.id) != Some(&app.named_tether())
+            })
+        {
+            let current = server.scan(apps.as_deref())?;
+            let restart = installed.iter().any(|app| {
+                app.enabled
+                    && app.callable
+                    && current.tether.contains(&app.id)
+                    && !catalog.tether.contains(&app.id)
+            });
+            catalog.tether.extend(current.tether);
+            catalog.checked.extend(current.checked);
+            if let Some((previous, _, cached)) = &mut slot.state.lock().unwrap().confirmed {
+                if previous == &stamp {
+                    cached.tether.extend(catalog.tether.iter().cloned());
+                    cached.checked.extend(catalog.checked.clone());
+                }
+            }
+            if restart && attempt == 0 {
+                drop(server);
+                continue;
+            }
+        }
+        if let Some(app) = installed
+            .iter()
+            .find(|app| app.callable && catalog.tether.contains(&app.id))
+        {
+            return Ok(Isolation::Unconfirmed(format!(
+                "Tether 连接器 {} 仍可调用",
+                app.id
+            )));
+        }
+        return Ok(if catalog.tether.is_empty() {
+            Isolation::ConfirmedAbsent(server)
+        } else {
+            Isolation::ConfirmedIsolated(server, catalog.tether)
+        });
+    }
+    unreachable!()
+}
+
+fn run_with_binary(
+    binary: &Path,
+    request: &RunnerRequest,
+    control: &RunnerControl,
+    emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+) -> Result<RunnerOutcome, RunnerError> {
+    let cancellation = control.cancellation();
+    let prepared = prepare_server(binary, request, cancellation)
+        .unwrap_or_else(|error| Isolation::Unconfirmed(error.to_string()));
+    if cancellation.is_cancelled() {
+        return Ok(RunnerOutcome::Cancelled);
+    }
+    let (server, disabled) = match prepared {
+        Isolation::ConfirmedAbsent(server) => (server, BTreeSet::new()),
+        Isolation::ConfirmedIsolated(server, disabled) => (server, disabled),
+        Isolation::Unconfirmed(reason) => {
+            return Err(RunnerError::Runtime(format!(
+                "无法确认 Codex Tether 连接器隔离，已停止本轮：{reason}"
+            )))
+        }
+    };
+    let AppServer {
+        mut process,
+        output,
+        ..
+    } = server;
+    let result = run_rpc(
+        request,
+        &disabled,
+        process.stdin.as_mut().unwrap(),
+        output,
+        control,
+        emit,
+    );
+    process.wait_for_exit(SHUTDOWN_GRACE)?;
+    if cancellation.is_cancelled() {
+        return Ok(RunnerOutcome::Cancelled);
+    }
+    result
 }
 
 #[derive(Deserialize)]
@@ -793,6 +1325,7 @@ fn parse_questions(params: &Value) -> Vec<UserQuestion> {
 
 fn run_rpc(
     request: &RunnerRequest,
+    disabled: &BTreeSet<String>,
     input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
@@ -802,13 +1335,14 @@ fn run_rpc(
     let mut requests = ServerRequests::default();
     let mut result = drive_server(
         request,
-        input,
-        output,
+        disabled,
+        (input, output),
         control,
         &mut steers,
         &mut requests,
         emit,
     );
+    control.mark_turn_ended();
     if let Some(pending) = requests.question {
         let resolved = pending.resolve(control, emit);
         result = result.and_then(|outcome| resolved.map(|()| outcome));
@@ -829,8 +1363,8 @@ fn run_rpc(
 
 fn drive_server(
     request: &RunnerRequest,
-    mut input: impl Write,
-    output: mpsc::Receiver<io::Result<String>>,
+    disabled: &BTreeSet<String>,
+    (mut input, output): (impl Write, mpsc::Receiver<io::Result<String>>),
     control: &RunnerControl,
     steers: &mut SteerRequests,
     requests: &mut ServerRequests,
@@ -842,7 +1376,7 @@ fn drive_server(
         .to_str()
         .ok_or_else(|| RunnerError::Runtime("Codex 工作区路径必须是 UTF-8".into()))?;
     let native = NativeCommand::find(&request.prompt);
-    let mut thread_start = thread_request(request, cwd);
+    let mut thread_start = thread_request(request, cwd, disabled);
     if let Some((command, invocation)) = native {
         match command {
             NativeCommand::New if invocation.arguments.is_empty() => {
@@ -895,7 +1429,7 @@ fn drive_server(
             _ => {}
         }
     }
-    initialize(&mut input)?;
+    send_rpc(&mut input, thread_start)?;
     let mut turn: Option<CodexTurn> = None;
     let mut skills = None;
     let mut wait_for_skills = false;
@@ -1088,7 +1622,6 @@ fn drive_server(
             (Some(method), None) => {
                 if let Some(turn) = &mut turn {
                     if let Some(outcome) = turn.on_notification(method, message.params, emit)? {
-                        control.mark_turn_ended();
                         return Ok(outcome);
                     }
                 }
@@ -1141,7 +1674,7 @@ fn drive_server(
                                 .to_ascii_lowercase()
                                 .contains("already has an active writer")
                         {
-                            let mut fork = thread_request(request, cwd);
+                            let mut fork = thread_request(request, cwd, disabled);
                             fork["method"] = json!("thread/fork");
                             send_rpc(&mut input, fork)?;
                             fork_attempted = true;
@@ -1154,10 +1687,6 @@ fn drive_server(
                     )));
                 }
                 match id.as_str() {
-                    Some("initialize") => {
-                        send_rpc(&mut input, json!({"method": "initialized"}))?;
-                        send_rpc(&mut input, thread_start.clone())?;
-                    }
                     Some("thread") => {
                         let response: ThreadResponse = serde_json::from_value(message.result)?;
                         let thread_id = response.thread.id;
@@ -1479,7 +2008,7 @@ fn send_rpc(input: &mut impl Write, message: Value) -> Result<(), RunnerError> {
     Ok(())
 }
 
-fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
+fn thread_request(request: &RunnerRequest, cwd: &str, disabled: &BTreeSet<String>) -> Value {
     let sandbox = match request.permission_mode {
         PermissionMode::CliDefault => None,
         PermissionMode::ReadOnly => Some("read-only"),
@@ -1491,6 +2020,11 @@ fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
         "model": request.model,
         "config": {"features": {"default_mode_request_user_input": true}},
     });
+    for id in disabled {
+        params["config"]["apps"][id] = json!({
+            "enabled": false, "omit_tools_from": ["direct", "deferred", "code_mode"]
+        });
+    }
     if let Some(service_tier) = request.service_tier.as_deref() {
         params["serviceTier"] = json!(codex_service_tier(service_tier));
     }
@@ -1564,6 +2098,7 @@ struct RpcMessage {
 
 #[derive(Deserialize)]
 struct RpcError {
+    code: Option<i64>,
     message: String,
 }
 

@@ -294,6 +294,8 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 ## MCP 工具、资源与事件
 
+桌面宿主启用每会话凭据时，Runner 端点按每次请求的 Bearer 凭据确定调用方。`mcp.call_tool` 和 `mcp.read_resource` 的 `caller` 为调用方 Tether `session_id`，`caller_target` 仍为 `"runners"`。`mcp_audit` 主题中对应的 `audit.bot_id` 记录同一 `caller`。静态凭据端点和 Bot 端点继续使用服务配置的身份。会话归属和端点权限不提供同一 macOS UID 下进程间的系统级隔离。
+
 `mcp.register_tools({tools})`、`mcp.register_resources({resources})` 和 `mcp.register_events({events})` 分别替换本插件的工具、资源和事件目录。每项可指定 `targets`，缺省或空数组继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出或停用时宿主撤销注册并通知客户端刷新工具与资源列表；每次启动分配递增的 `instance_id`，宿主拒绝过期实例的注册与发射，旧进程退出不会清除新实例的目录。`mcp.call_tool` 和 `mcp.read_resource` 的 `caller_target` 由宿主按实际 MCP 端点绑定，值为 `bots` 或 `runners`，不能从 `caller` 名称或工具参数推断。
 
 `mcp.register_tools` 中的每项工具声明（`ToolSpec`）包含 `name`、`description`、对象类型的 `input_schema`，可选 `targets`、`timeout_ms`（1000 至 600000，默认 30000）和行为提示对象 `annotations`。外部名称为 `<插件 ID>.<name>`。

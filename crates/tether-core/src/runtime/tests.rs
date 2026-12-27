@@ -3445,3 +3445,57 @@ fn deletion_events_precede_blocked_attachment_maintenance() {
         assert!(!image.path.exists());
     }
 }
+
+#[test]
+fn session_env_provider_can_reenter_runtime_and_fail_without_starting_runner() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let reader = runtime.clone();
+    runtime.set_runner_env_provider(Some(Arc::new(move |id| {
+        assert!(reader.get_session(id).unwrap().is_some());
+        Err("无法生成会话配置".into())
+    })));
+    runtime.send_prompt(&session.id, "user", "hi").unwrap();
+    wait_status(&events, &session.id, SessionStatus::Failed);
+    assert!(calls.try_recv().is_err());
+    assert!(
+        matches!(&runtime.list_session_events(&session.id).unwrap().last().unwrap().kind,
+        SessionEventKind::Failed {message} if message.contains("无法生成会话配置"))
+    );
+    runtime.set_runner_env_provider(None);
+    runtime.remove_workspace(&workspace.id).unwrap();
+    next_event(
+        &events,
+        |event| matches!(event, RuntimeEvent::SessionDeleted(id) if id == &session.id),
+    );
+}
+
+#[test]
+fn session_revocation_runs_synchronously_after_deletion_outside_the_state_lock() {
+    let (runtime, _) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let create = || create_session(&runtime, &workspace.id, SessionOrigin::Local).id;
+    let (a, b, c) = (create(), create(), create());
+    let state = Arc::downgrade(&runtime.inner);
+    let (tx, rx) = mpsc::channel();
+    runtime.set_runner_session_revoker(Some(Arc::new(move |id| {
+        let inner = state.upgrade().unwrap();
+        let guard = inner.state.try_lock().expect("撤销回调不能持有全局状态锁");
+        assert!(guard.store.get_session(id).unwrap().is_none());
+        tx.send(id.to_owned()).unwrap();
+    })));
+    runtime.delete_session(&a).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), a);
+    assert!(runtime.delete_session(&a).is_err());
+    assert!(rx.try_recv().is_err());
+    runtime.remove_workspace(&workspace.id).unwrap();
+    assert_eq!(rx.try_iter().collect::<HashSet<_>>(), HashSet::from([b, c]));
+}

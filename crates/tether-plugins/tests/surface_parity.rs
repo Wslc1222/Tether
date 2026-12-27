@@ -106,6 +106,14 @@ const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
         "宿主内部运行期环境变量注入（含本地 Runner MCP 凭据配置路径），不向插件开放篡改权限",
     ),
     (
+        "set_runner_env_provider",
+        "宿主内部按会话注入 Runner MCP 凭据配置路径，不允许插件替换凭据提供方",
+    ),
+    (
+        "set_runner_session_revoker",
+        "宿主内部同步撤销已删除会话的 Runner MCP 凭据，不允许插件替换或关闭撤销回调",
+    ),
+    (
         "remove_runner_env",
         "宿主内部运行期环境变量清理钩子，不向插件开放篡改权限",
     ),

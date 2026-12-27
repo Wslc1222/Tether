@@ -2054,3 +2054,107 @@ async fn group_controls_reject_runner_calls_and_keep_secret_answers_out_of_mcp_a
     assert!(host.stop_all().await.is_empty());
 }
 pub(crate) mod events;
+
+#[tokio::test]
+async fn runner_identity_follows_each_http_request_and_audit() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let (_root, host) = probe_plugin(runtime.clone());
+    let mut changed = runtime.bot_tools.subscribe();
+    let mut audit = runtime.bot_tools.subscribe_audit();
+    host.start_plugin("probe").await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while runtime
+            .bot_tools
+            .get_resource_for(ToolTarget::Runners, "probe://runners")
+            .is_none()
+        {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut options = McpServerOptions::for_target("local-runner", 0, ToolTarget::Runners);
+    options.bearer_validator = Some(BearerValidator {
+        validate: Arc::new(|token| {
+            let id = match token {
+                "a" => "first",
+                "b" => "second",
+                _ => return None,
+            };
+            Some(SubscriptionPrincipal {
+                bot_id: id.into(),
+                principal_id: "test".into(),
+            })
+        }),
+        challenge: HeaderValue::from_static("Bearer"),
+    });
+    let server = McpServer::start(runtime, options).await.unwrap();
+    let mut first = TestClient::new(server.endpoint(), Some("a"));
+    let mut second = TestClient::new(server.endpoint(), Some("b"));
+    tokio::join!(first.initialize(), second.initialize());
+    let check = async |client: &TestClient, id: &str| {
+        let tool = client
+            .rpc(
+                "tools/call",
+                json!({"name":"probe.local","arguments":{"mode":"ok"}}),
+            )
+            .await;
+        assert_eq!(tool["structuredContent"]["caller"], id);
+        let resource = client
+            .rpc("resources/read", json!({"uri":"probe://runners"}))
+            .await;
+        assert_eq!(resource["contents"][0]["text"], id);
+    };
+    tokio::join!(check(&first, "first"), check(&second, "second"));
+    let mut records = vec![];
+    for _ in 0..4 {
+        let event = audit.try_recv().unwrap();
+        assert!(event.ok);
+        records.push((event.bot_id, event.tool_name));
+    }
+    records.sort();
+    for (i, id) in ["first", "second"].into_iter().enumerate() {
+        assert_eq!(records[i * 2], (id.into(), "probe.local".into()));
+        assert_eq!(records[i * 2 + 1], (id.into(), "resources/read".into()));
+    }
+    first.bearer = Some("b".into());
+    check(&first, "second").await;
+    for name in ["probe.echo", "start_session"] {
+        let denied = first
+            .rpc_envelope("tools/call", json!({"name":name,"arguments":{}}))
+            .await;
+        assert_eq!(denied["error"]["message"], format!("未找到工具: {name}"));
+    }
+    server.shutdown().await.unwrap();
+    host.stop_plugin("probe").await.unwrap();
+}
+
+#[tokio::test]
+async fn runner_dynamic_identity_rejects_missing_request_principal() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    for (method, params) in [
+        ("tools/call", json!({"name":"probe.local","arguments":{}})),
+        ("resources/read", json!({"uri":"probe://runners"})),
+    ] {
+        let mut handler =
+            TetherMcp::new_for_target(runtime.clone(), "local-runner", ToolTarget::Runners);
+        Arc::get_mut(&mut handler.state).unwrap().request_identity = true;
+        let message =
+            serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                .unwrap();
+        let (transport, mut responses) = rmcp::transport::OneshotTransport::new(message);
+        let _service = rmcp::service::serve_directly(
+            handler,
+            transport,
+            Some(rmcp::model::ClientConfig::default()),
+        );
+        let response = serde_json::to_value(
+            tokio::time::timeout(WAIT, responses.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["error"]["message"], "Runner MCP 缺少可信会话身份");
+    }
+}

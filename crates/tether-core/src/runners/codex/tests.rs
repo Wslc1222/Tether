@@ -4,6 +4,23 @@ use super::{
 };
 use crate::UserQuestionAnswer;
 
+// 既有协议用例从 initialize 开始，连接器探测由下方独立子进程用例覆盖。
+fn run_rpc(
+    request: &RunnerRequest,
+    mut input: impl Write,
+    output: mpsc::Receiver<io::Result<String>>,
+    control: &RunnerControl,
+    emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+) -> Result<RunnerOutcome, RunnerError> {
+    handshake(
+        &mut input,
+        &output,
+        control.cancellation(),
+        Instant::now() + PROBE_TIMEOUT,
+    )?;
+    super::run_rpc(request, &BTreeSet::new(), input, output, control, emit)
+}
+
 fn output_from(lines: &str) -> mpsc::Receiver<io::Result<String>> {
     let (send, output) = mpsc::channel();
     for line in lines.lines() {
@@ -239,7 +256,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
 fn full_access_sends_danger_full_access_without_approval() {
     let mut request = request();
     request.permission_mode = PermissionMode::FullAccess;
-    let thread = thread_request(&request, "/work");
+    let thread = thread_request(&request, "/work", &BTreeSet::new());
     assert_eq!(thread["method"], "thread/start");
     assert_eq!(thread["params"]["sandbox"], "danger-full-access");
     assert_eq!(thread["params"]["approvalPolicy"], "never");
@@ -1234,6 +1251,8 @@ echo "unrelated stdout"
         read("args").lines().collect::<Vec<_>>(),
         [
             "exec",
+            "-c",
+            "features.apps=false",
             "--ephemeral",
             "--sandbox",
             "read-only",
@@ -1251,4 +1270,425 @@ echo "unrelated stdout"
             "-",
         ]
     );
+}
+
+#[cfg(unix)]
+mod isolation {
+    use super::*;
+
+    fn fixture(mode: &str) -> (tempfile::TempDir, PathBuf, RunnerRequest) {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = super::super::super::executable(
+            dir.path(),
+            "codex",
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+mode = os.environ['MODE']
+def log(**fields):
+    with open('log', 'a') as out:
+        out.write(json.dumps(dict(pid=os.getpid(), **fields))+'\n')
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+def tool(id, title):
+    return {'_meta':{'connector_id':id},'title':title}
+bearer = os.getenv('TETHER_MCP_BEARER_TOKEN')
+log(argv=sys.argv[1:], has_bearer=bearer is not None, bearer_matches=bearer=='synthetic-runner-token')
+disabled = 'apps.renamed-1.enabled=false' in sys.argv
+late = mode in ('restart','cancel') and not Path('scanned').exists()
+if mode == 'restart' and disabled:
+    try:
+        os.kill(int(Path('prior').read_text()),0)
+        sys.exit(1)
+    except ProcessLookupError:
+        pass
+for line in sys.stdin:
+    msg = json.loads(line)
+    log(**msg)
+    method = msg['method']
+    if method == 'initialized':
+        continue
+    def reply(**fields):
+        send(id=msg['id'],result=fields)
+    def error(code, message):
+        send(id=msg['id'],error=dict(code=code,message=message))
+    if method == 'initialize':
+        reply()
+    elif method in ('app/installed','mcpServerStatus/list') and mode == 'legacy':
+        error(-32601,'unsupported')
+    elif method == 'app/installed':
+        assert msg['params'] == {}
+        if mode == 'half':
+            error(-32601,'unsupported')
+            continue
+        if disabled and mode == 'error':
+            error(-32603,'recheck failed')
+            continue
+        if disabled and mode in ('timeout','cancel'):
+            Path('waiting').touch()
+            time.sleep(60)
+        if mode == 'restart' and not late and not disabled:
+            Path('prior').write_text(str(os.getpid()))
+        if mode in ('_default', 'bad.key', 'bad=1', 'empty'):
+            reply(apps=[dict(id='' if mode=='empty' else mode, runtimeName=' TethEr ', enabled=True, callable=True)])
+            continue
+        apps = [dict(id='exa',runtimeName='Exa',enabled=True,callable=True),
+                dict(id='other',runtimeName='Tether',enabled=True,callable=True)]
+        if not late:
+            apps.append(dict(id='renamed-1',runtimeName=None,enabled=not disabled,callable=not disabled or mode=='stuck'))
+        reply(apps=apps)
+    elif method == 'mcpServerStatus/list':
+        if mode == 'tools-error':
+            reply(data=[dict(name='codex_apps',tools={},toolsError='inventory unavailable')])
+            continue
+        if 'cursor' not in msg['params']:
+            if mode == 'concurrent':
+                time.sleep(0.15)
+            tools = {'other.search':tool('other','search'),'exa.start_session':tool('exa','start_session')}
+            if not late:
+                tools.update({'old.start_session':tool('renamed-1',None)})
+            reply(data=[dict(name='codex_apps',tools=tools)],nextCursor='second')
+        else:
+            assert msg['params']['cursor']=='second'
+            if mode == 'partial':
+                error(-32601,'page failed')
+                continue
+            Path('scanned').touch()
+            tools = {} if late else {'a':tool('renamed-1','agent-group.list_groups'),'b':tool('renamed-1','list_sessions')}
+            meta = {}
+            if mode == 'multi':
+                for name in ['start_session','list_workspaces','list_session_changes','get_request_result']:
+                    tools['xyz.'+name] = tool('quartet',None)
+                tools['z'] = tool('by_meta','list_sessions')
+                meta = {'connectors':[dict(connectorId='by_meta',connectorName=' T eTHER ')]}
+            servers = [dict(name='codex_apps',tools=tools,toolListMeta=meta,
+                            toolsError='' if mode=='empty-error' else None)]
+            if mode=='restart':
+                local = {name:tool('local',name) for name in ['start_session','list_workspaces','list_session_changes','get_request_result']}
+                servers.append(dict(name='tether',tools=local,toolsError='not a cloud connector'))
+            reply(data=servers,nextCursor=None)
+    elif method == 'thread/resume' and mode == 'conflict':
+        error(-32000,'already has an active writer')
+    elif method.startswith('thread/'):
+        reply(thread=dict(id='native'))
+    elif method in ('turn/start','turn/steer'):
+        if method == 'turn/start':
+            reply(turn=dict(id='t'))
+            if mode == 'restart':
+                send(method='turn/started',params=dict(threadId='native',turn=dict(id='t',status='inProgress')))
+                continue
+        else:
+            reply(turnId='t')
+        send(method='turn/completed',params=dict(threadId='native',turn=dict(id='t',status='completed')))
+    else:
+        raise AssertionError(method)
+"#,
+        );
+        let mut req = request();
+        req.workspace_path = dir.path().into();
+        req.env
+            .insert("CODEX_HOME".into(), dir.path().to_str().unwrap().into());
+        req.env.insert("MODE".into(), mode.into());
+        (dir, binary, req)
+    }
+
+    fn log(dir: &Path) -> Vec<Value> {
+        fs::read_to_string(dir.join("log"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn run(binary: &Path, req: &RunnerRequest) -> Result<RunnerOutcome, RunnerError> {
+        run_with_binary(binary, req, &RunnerControl::default(), &mut |_| Ok(()))
+    }
+
+    #[test]
+    fn paginated_renamed_connector_is_disabled_on_all_thread_paths() {
+        for (mode, expected) in [
+            ("start", vec!["thread/start"]),
+            ("resume", vec!["thread/resume"]),
+            ("fork", vec!["thread/fork"]),
+            ("conflict", vec!["thread/resume", "thread/fork"]),
+        ] {
+            let (dir, binary, mut req) = fixture(mode);
+            if mode != "start" {
+                req.external_session_id = Some("old".into());
+            }
+            if mode == "fork" {
+                req.prompt = " /fork".into();
+            }
+            assert!(matches!(
+                run(&binary, &req).unwrap(),
+                RunnerOutcome::Completed { .. }
+            ));
+            let trace = log(dir.path());
+            let processes: Vec<_> = trace.iter().filter(|m| m["argv"].is_array()).collect();
+            assert_eq!(processes.len(), 2);
+            assert_eq!(
+                processes[1]["argv"],
+                json!([
+                    "app-server",
+                    "--listen",
+                    "stdio://",
+                    "-c",
+                    "apps.renamed-1.enabled=false"
+                ])
+            );
+            let mut methods = vec![];
+            for message in &trace {
+                if let Some(method) = message["method"]
+                    .as_str()
+                    .filter(|m| m.starts_with("thread/"))
+                {
+                    methods.push(method);
+                    assert_eq!(
+                        message["params"]["config"]["apps"],
+                        json!({"renamed-1":{"enabled":false,"omit_tools_from":["direct","deferred","code_mode"]}})
+                    );
+                }
+            }
+            assert_eq!(methods, expected);
+        }
+    }
+
+    #[test]
+    fn merges_connector_signatures_and_supports_legacy_only_when_both_methods_are_missing() {
+        for mode in ["multi", "legacy"] {
+            let (dir, binary, req) = fixture(mode);
+            run(&binary, &req).unwrap();
+            let trace = log(dir.path());
+            let apps = &trace
+                .iter()
+                .find(|m| m["method"] == "thread/start")
+                .unwrap()["params"]["config"]["apps"];
+            if mode == "legacy" {
+                assert!(apps.is_null());
+            } else {
+                assert_eq!(
+                    apps.as_object().unwrap().keys().collect::<Vec<_>>(),
+                    ["by_meta", "quartet", "renamed-1"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_cold_start_shares_one_probe_and_invalidates_on_home_changes() {
+        let (dir, binary, req) = fixture("concurrent");
+        let gate = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    gate.wait();
+                    run(&binary, &req).unwrap();
+                });
+            }
+        });
+        let scans = || {
+            log(dir.path())
+                .iter()
+                .filter(|m| m["method"] == "mcpServerStatus/list" && m["params"] == json!({}))
+                .count()
+        };
+        assert_eq!(scans(), 1);
+        for (index, file) in ["config.toml", "auth.json"].into_iter().enumerate() {
+            fs::write(dir.path().join(file), "").unwrap();
+            run(&binary, &req).unwrap();
+            assert_eq!(scans(), index + 2);
+        }
+    }
+
+    #[test]
+    fn tools_error_blocks_dispatch_and_retries_after_recovery_without_a_new_stamp() {
+        let (dir, binary, mut req) = fixture("start");
+        run(&binary, &req).unwrap();
+        let first = log(dir.path());
+        assert!(first.iter().any(|msg| msg["method"] == "thread/start"
+            && msg["params"]["config"]["apps"]["renamed-1"]["enabled"] == false));
+        fs::write(dir.path().join("config.toml"), "# changed").unwrap();
+        req.env.insert("MODE".into(), "tools-error".into());
+        assert!(
+            matches!(run(&binary, &req), Err(RunnerError::Runtime(msg)) if msg.contains("codex_apps.toolsError"))
+        );
+        let failed = log(dir.path());
+        let attempt = &failed[first.len()..];
+        assert!(attempt
+            .iter()
+            .any(|m| m["method"] == "mcpServerStatus/list"));
+        assert!(!attempt
+            .iter()
+            .any(|m| matches!(m["method"].as_str(), Some("thread/start" | "turn/start"))));
+        req.env.insert("MODE".into(), "start".into());
+        run(&binary, &req).unwrap();
+        let trace = log(dir.path());
+        let recovery = &trace[failed.len()..];
+        assert!(recovery
+            .iter()
+            .any(|m| m["method"] == "mcpServerStatus/list"));
+        let thread = recovery
+            .iter()
+            .find(|m| m["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(
+            thread["params"]["config"]["apps"],
+            json!({"renamed-1":{"enabled":false,"omit_tools_from":["direct","deferred","code_mode"]}})
+        );
+    }
+
+    fn attach_config(req: &mut RunnerRequest, url: &str, authorization: &str) {
+        let path = req.workspace_path.join("mcp.json");
+        fs::write(
+            &path,
+            json!({"mcpServers":{"tether":{"url":url,"headers":{"Authorization":authorization}}}})
+                .to_string(),
+        )
+        .unwrap();
+        req.env
+            .insert("TETHER_MCP_CONFIG".into(), path.to_str().unwrap().into());
+    }
+
+    #[test]
+    fn invalid_runner_mcp_configs_do_not_mount_or_pass_a_bearer() {
+        let (dir, binary, mut req) = fixture("start");
+        for url in [
+            "https://example.com/mcp",
+            "http://example.com:123/mcp",
+            "http://localhost:80@example.com:123/mcp",
+            "http://127.0.0.1.evil:123/mcp",
+            "http://[::1]:65536/mcp",
+            "http://localhost/mcp",
+        ] {
+            attach_config(&mut req, url, "Bearer synthetic-runner-token");
+            run(&binary, &req).unwrap();
+        }
+        attach_config(&mut req, "http://127.0.0.1:123/mcp", "Bearer ");
+        run(&binary, &req).unwrap();
+        for process in log(dir.path()).iter().filter(|m| m["argv"].is_array()) {
+            assert!(!process["argv"].to_string().contains("mcp_servers"));
+            assert_eq!(process["has_bearer"], false);
+        }
+    }
+
+    #[test]
+    fn restart_reaps_old_child_and_preserves_steer_until_real_turn() {
+        let (dir, binary, mut req) = fixture("restart");
+        attach_config(
+            &mut req,
+            "http://127.0.0.1:3456/mcp",
+            "Bearer synthetic-runner-token",
+        );
+        let control = RunnerControl::default();
+        control.push_steer(RunnerSteer {
+            sender: "user".into(),
+            prompt: "继续".into(),
+            images: vec![],
+        });
+        let mut accepted = 0;
+        run_with_binary(&binary, &req, &control, &mut |event| {
+            assert!(control.turn_ended_at.get().is_none());
+            if let RunnerEvent::SteerAccepted(steer) = event {
+                assert_eq!(steer.prompt, "继续");
+                accepted += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(accepted, 1);
+        assert!(control.turn_ended_at.get().is_some());
+        let trace = log(dir.path());
+        let processes: Vec<_> = trace.iter().filter(|m| m["argv"].is_array()).collect();
+        assert_eq!(processes.len(), 3);
+        assert!(!trace
+            .iter()
+            .any(|m| m.to_string().contains("synthetic-runner-token")));
+        assert!(!processes[0]["argv"].to_string().contains("mcp_servers"));
+        assert_eq!(processes[0]["has_bearer"], false);
+        for process in &processes[1..] {
+            assert_eq!(process["bearer_matches"], true);
+            let args = process["argv"].as_array().unwrap();
+            for arg in [
+                r#"mcp_servers.tether.url="http://127.0.0.1:3456/mcp""#,
+                r#"mcp_servers.tether.bearer_token_env_var="TETHER_MCP_BEARER_TOKEN""#,
+                "mcp_servers.tether.enabled=true",
+            ] {
+                assert!(args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-c" && pair[1] == arg));
+            }
+            assert!(!args.iter().any(|arg| arg == "apps.local.enabled=false"));
+        }
+        assert_eq!(
+            trace.iter().filter(|m| m["method"] == "initialize").count(),
+            3
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|m| m["method"] == "thread/start")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cancelling_restart_does_not_consume_pending_steer_or_end_a_turn() {
+        let (dir, binary, req) = fixture("cancel");
+        let control = RunnerControl::default();
+        control.push_steer(RunnerSteer {
+            sender: "user".into(),
+            prompt: "继续".into(),
+            images: vec![],
+        });
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run_with_binary(&binary, &req, &control, &mut |_| Ok(())));
+            let start = Instant::now();
+            while !dir.path().join("waiting").exists() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(10));
+            }
+            control.cancellation().cancel();
+            assert!(matches!(
+                worker.join().unwrap().unwrap(),
+                RunnerOutcome::Cancelled
+            ));
+        });
+        assert_eq!(control.try_pop_steer().unwrap().prompt, "继续");
+        assert!(control.turn_ended_at.get().is_none());
+    }
+
+    #[test]
+    fn rejects_incomplete_or_unsafe_discovery_without_dispatching_threads() {
+        for (mode, diagnostic) in [
+            ("empty-error", "codex_apps.toolsError"),
+            ("half", "app/installed"),
+            ("partial", "mcpServerStatus/list"),
+            ("stuck", "仍可调用"),
+            ("error", "recheck failed"),
+            ("_default", "配置键"),
+            ("bad.key", "配置键"),
+            ("bad=1", "配置键"),
+            ("empty", "配置键"),
+            ("timeout", "超时"),
+        ] {
+            let (dir, binary, req) = fixture(mode);
+            let result = run(&binary, &req);
+            assert!(
+                matches!(&result, Err(RunnerError::Runtime(msg)) if msg.contains(diagnostic)),
+                "{mode}: {result:?}"
+            );
+            for line in log(dir.path()) {
+                assert!(!line["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("thread/")));
+                if let Some(argv) = line["argv"].as_array() {
+                    assert!(argv
+                        .iter()
+                        .skip(3)
+                        .all(|arg| arg == "-c" || arg == "apps.renamed-1.enabled=false"));
+                }
+            }
+        }
+    }
 }

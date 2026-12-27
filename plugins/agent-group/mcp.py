@@ -1001,11 +1001,15 @@ def call_tool(app, params, reply=None):
             }
         elif tool == "post_group_message":
             instance_slot = None
-            if caller_topic == topic_id:
+            if member is not None and caller_topic == topic_id:
                 instance_slot = member.get("instance_slot")
                 sender_type, sender_id, sender_name = "member", member["id"], execution_name(member, instance_slot)
             elif is_bot:
                 sender_type, sender_id, sender_name = "bot", caller, app.bots.get(caller, caller)
+            elif member is not None and member["group_id"] == group_id and caller_topic != topic_id:
+                # 跨话题保留真实成员署名，但不传 sender_id/instance_slot，避免误绑定目标话题里的同名成员会话与接力状态。
+                sender_type, sender_id = "member", None
+                sender_name = f"{execution_name(member, member.get('instance_slot'))}（跨话题）"
             else:
                 sender_type, sender_id, sender_name = "member", caller, f"执行器 · {caller}"
             posted = app.orchestrator.post_message(
@@ -1064,9 +1068,12 @@ def call_tool(app, params, reply=None):
                     raise ValueError(
                         f"当前话题待决决策已达上限（{MAX_PENDING_DECISIONS_PER_TOPIC} 条），请等待用户拍板后再发起"
                     )
-                if caller_topic == topic_id and member is not None:
+                if member is not None and caller_topic == topic_id:
                     requester_id = member["id"]
                     requester_name = execution_name(member, member.get("instance_slot"))
+                elif member is not None and member["group_id"] == group_id and caller_topic != topic_id:
+                    requester_id = None
+                    requester_name = f"{execution_name(member, member.get('instance_slot'))}（跨话题）"
                 else:
                     requester_id = caller
                     requester_name = f"执行器 · {caller}" if caller else "执行器"

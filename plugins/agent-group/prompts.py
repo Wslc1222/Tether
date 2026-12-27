@@ -92,9 +92,12 @@ def build_identity_prompt(
         )
     rules.extend([
         "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。",
-        '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
+        "- 常规进度与结果直接在本轮回复中输出，不要调用 `post_group_message`；"
+        '忙碌成员的追问默认排队，仅在需要向忙碌成员插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
         "停止单个成员或槽位用 `stop_member`。",
-        "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
+        "- 所有群聊 MCP 工具（查群历史、`post_group_message`、`stop_member`、`request_user_decision` 等）"
+        '仅使用本地 `tether` MCP（原生挂载的 `tether` 工具或 `mcp-cli -c "$TETHER_MCP_CONFIG"`），'
+        "严禁通过 `codex_apps` 等云端桥接调用 Tether。",
     ])
     if topic:
         rules.append("- 通过 MCP 调用群聊工具时请显式传入当前 `topic_id`（工具支持该参数时）。")
