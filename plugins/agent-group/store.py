@@ -781,6 +781,15 @@ class Store:
         with self.connection:
             return self._cancel_pending_decisions_locked(group_id, topic_id)
 
+    def cancel_decision(self, group_id: str, decision_id: str) -> bool:
+        with self.connection:
+            cursor = self.connection.execute(
+                """UPDATE group_decisions SET status = 'cancelled', resolved_at_ms = ?
+                   WHERE group_id = ? AND decision_id = ? AND status = 'pending'""",
+                (now_ms(), group_id, decision_id),
+            )
+            return cursor.rowcount == 1
+
     def get_decision(self, decision_id: str) -> dict[str, Any] | None:
         return self._one("SELECT * FROM group_decisions WHERE decision_id = ?", (decision_id,))
 

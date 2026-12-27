@@ -1144,6 +1144,40 @@ fn has_text(root: &Value, text: &str) -> bool {
 }
 
 #[tokio::test]
+async fn pending_decision_cards_render_and_dismiss_through_the_host() {
+    let group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    let created = group
+        .tool(
+            ToolTarget::Runners,
+            "request_user_decision",
+            json!({
+                "group_id": group_id, "title": "上线范围", "summary": "选择发布方案",
+                "options": [{"id":"a","label":"灰度","recommended":true}]
+            }),
+        )
+        .await;
+    let key = format!("decision-{}", created["decision_id"].as_str().unwrap());
+    let view = group.wait_main(|view| keyed(view, &key).is_some()).await;
+    assert!(action(&view, "confirm_decision").is_none());
+    group.click("preview_decision").await;
+    group
+        .wait_main(|view| action(view, "confirm_decision").is_some())
+        .await;
+    group.click("dismiss_decision").await;
+    group.wait_main(|view| keyed(view, &key).is_none()).await;
+    let pending = group
+        .tool(
+            ToolTarget::Bots,
+            "list_pending_decisions",
+            json!({"group_id":group_id}),
+        )
+        .await;
+    assert_eq!(pending["decisions"], json!([]));
+    group.finish().await;
+}
+
+#[tokio::test]
 async fn empty_main_header_can_toggle_view_options() {
     let group = AgentGroup::start().await;
     let header = group

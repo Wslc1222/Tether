@@ -693,6 +693,86 @@ def _respond(app, group, tool, args, reply):
                           lambda ok: reply(_tool_result(summary) if ok else None))
 
 
+def resolve_user_decision(app, decision, *, selected_option_id, resolved_by, custom_text=None,
+                          sender_type="user", sender_id=None, reply=None):
+    """桌面和外部助手共享同一次状态转换，只有首次拍板才派发。"""
+    store = app.store
+    group_id = decision["group_id"]
+    decision_id = decision["decision_id"]
+    if decision["status"] == "cancelled":
+        raise ValueError("该决策已取消")
+    if decision["status"] == "resolved":
+        updated, is_first = decision, False
+    else:
+        if selected_option_id is not None:
+            selected_option_id = str(selected_option_id).strip()
+            if not selected_option_id:
+                raise ValueError("selected_option_id 不能为空字符串")
+        if custom_text is not None:
+            custom_text = str(custom_text).strip() or None
+        if selected_option_id is None and custom_text is None:
+            raise ValueError("selected_option_id 与 custom_text 至少提供其一")
+        matched_option = None
+        if selected_option_id is not None:
+            matched_option = next(
+                (opt for opt in decision["options"] if opt["id"] == selected_option_id), None,
+            )
+            if matched_option is None:
+                raise ValueError("所选决策选项无效")
+        if custom_text is not None and selected_option_id is not None and not decision["allow_freeform"]:
+            raise ValueError("该决策不允许在选项外补充自由文本")
+        resolution = {
+            "selected_option_id": selected_option_id,
+            "selected_option_label": matched_option["label"] if matched_option else None,
+            "custom_text": custom_text,
+        }
+        updated, is_first = store.resolve_decision(group_id, decision_id, resolution, resolved_by)
+    result = {
+        "decision_id": decision_id,
+        "group_id": group_id,
+        "topic_id": updated["topic_id"],
+        "status": "resolved",
+        "already_resolved": not is_first,
+        "resolution": updated["resolution"],
+        "resolved_by": updated["resolved_by"],
+    }
+    app.decision_picks.pop(decision_id, None)
+    if not is_first:
+        return _tool_result(result)
+
+    decision_topic_id = updated["topic_id"]
+    members = store.list_members(group_id, topic_id=decision_topic_id)
+    topic_group = store.get_group(group_id, decision_topic_id)
+    target_name = None
+    lead_id = topic_group.get("lead_member_id") if topic_group else None
+    if lead_id:
+        lead = next((m for m in members if m["id"] == lead_id), None)
+        if lead:
+            target_name = lead["display_name"]
+    if not target_name and updated.get("requester_id"):
+        requester = next((m for m in members if m["id"] == updated["requester_id"]), None)
+        if requester:
+            target_name = updated["requester_name"]
+    mention = f"@{target_name} " if target_name else ""
+    parts = [f"{mention}[决策已拍板 decision_id={updated['decision_id']}] {updated['title']}"]
+    if matched_option:
+        parts.append(f"选择：{matched_option['label']}（{matched_option['id']}）")
+    if custom_text:
+        parts.append(f"补充说明：{custom_text}")
+    message_content = "\n".join(parts)
+
+    def make_resolved(posted):
+        return _tool_result({**result, "message_id": posted["id"], "dispatches": posted["dispatches"]})
+
+    posted = app.orchestrator.post_message(
+        group_id, message_content, sender_type=sender_type, sender_id=sender_id,
+        sender_name=resolved_by if sender_type == "bot" else None,
+        topic_id=decision_topic_id, delivery_mode="queue",
+        on_dispatched=(lambda message: reply(make_resolved(message))) if reply is not None else None,
+    )
+    return None if reply is not None else make_resolved(posted)
+
+
 def call_tool(app, params, reply=None):
     tool = params["tool_name"]
     if tool not in TOOL_NAMES:
@@ -1024,98 +1104,11 @@ def call_tool(app, params, reply=None):
             decision = store.get_decision(decision_id)
             if decision is None or decision["group_id"] != group_id:
                 raise KeyError("在群聊中未找到该决策")
-            if decision["status"] == "cancelled":
-                raise ValueError("该决策已取消")
-            if decision["status"] == "resolved":
-                result = {
-                    "decision_id": decision["decision_id"],
-                    "group_id": group_id,
-                    "topic_id": decision["topic_id"],
-                    "status": "resolved",
-                    "already_resolved": True,
-                    "resolution": decision["resolution"],
-                    "resolved_by": decision["resolved_by"],
-                }
-            else:
-                selected_option_id = args.get("selected_option_id")
-                if selected_option_id is not None:
-                    selected_option_id = str(selected_option_id).strip()
-                    if not selected_option_id:
-                        raise ValueError("selected_option_id 不能为空字符串")
-                custom_text = args.get("custom_text")
-                if custom_text is not None:
-                    custom_text = str(custom_text).strip() or None
-                if selected_option_id is None and custom_text is None:
-                    raise ValueError("selected_option_id 与 custom_text 至少提供其一")
-                matched_option = None
-                if selected_option_id is not None:
-                    matched_option = next(
-                        (opt for opt in decision["options"] if opt["id"] == selected_option_id), None,
-                    )
-                    if matched_option is None:
-                        raise ValueError("所选决策选项无效")
-                if custom_text is not None and selected_option_id is not None and not decision["allow_freeform"]:
-                    raise ValueError("该决策不允许在选项外补充自由文本")
-                resolution = {
-                    "selected_option_id": selected_option_id,
-                    "selected_option_label": matched_option["label"] if matched_option else None,
-                    "custom_text": custom_text,
-                }
-                resolved_by = app.bots.get(caller, caller) if caller else "Bot"
-                updated, is_first = store.resolve_decision(group_id, decision_id, resolution, resolved_by)
-                if not is_first:
-                    result = {
-                        "decision_id": updated["decision_id"],
-                        "group_id": group_id,
-                        "topic_id": updated["topic_id"],
-                        "status": "resolved",
-                        "already_resolved": True,
-                        "resolution": updated["resolution"],
-                        "resolved_by": updated["resolved_by"],
-                    }
-                else:
-                    decision_topic_id = updated["topic_id"]
-                    members = store.list_members(group_id, topic_id=decision_topic_id)
-                    topic_group = store.get_group(group_id, decision_topic_id)
-                    target_name = None
-                    lead_id = topic_group.get("lead_member_id") if topic_group else None
-                    if lead_id:
-                        lead = next((m for m in members if m["id"] == lead_id), None)
-                        if lead:
-                            target_name = lead["display_name"]
-                    if not target_name and updated.get("requester_id"):
-                        requester = next((m for m in members if m["id"] == updated["requester_id"]), None)
-                        if requester:
-                            target_name = updated["requester_name"]
-                    mention = f"@{target_name} " if target_name else ""
-                    parts = [f"{mention}[决策已拍板 decision_id={updated['decision_id']}] {updated['title']}"]
-                    if matched_option:
-                        parts.append(f"选择：{matched_option['label']}（{matched_option['id']}）")
-                    if custom_text:
-                        parts.append(f"补充说明：{custom_text}")
-                    message_content = "\n".join(parts)
-                    sender_id = caller
-                    sender_name = resolved_by
-
-                    def make_resolved(posted):
-                        return _tool_result({
-                            "decision_id": updated["decision_id"],
-                            "group_id": group_id,
-                            "topic_id": decision_topic_id,
-                            "status": "resolved",
-                            "already_resolved": False,
-                            "resolution": updated["resolution"],
-                            "resolved_by": updated["resolved_by"],
-                            "message_id": posted["id"],
-                            "dispatches": posted["dispatches"],
-                        })
-
-                    posted = app.orchestrator.post_message(
-                        group_id, message_content, sender_type="bot", sender_id=sender_id,
-                        sender_name=sender_name, topic_id=decision_topic_id, delivery_mode="queue",
-                        on_dispatched=(lambda message: reply(make_resolved(message))) if reply is not None else None,
-                    )
-                    return None if reply is not None else make_resolved(posted)
+            return resolve_user_decision(
+                app, decision, selected_option_id=args.get("selected_option_id"), custom_text=args.get("custom_text"),
+                resolved_by=app.bots.get(caller, caller) if caller else "Bot", sender_type="bot", sender_id=caller,
+                reply=reply,
+            )
         else:
             run_id = args.get("run_id")
             if run_id:

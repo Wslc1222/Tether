@@ -3166,6 +3166,99 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(self.frames()[0]["event"], "app.toast")
             self.assertEqual([t["id"] for t in store.list_topics(gid, status="active")], ids)
 
+    def test_pending_decisions_stay_in_their_page_before_later_and_pinned_messages(self):
+        store = self.plugin.store
+        group = store.create_group("方案", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        lead = store.add_member(gid, "规划者", "runner", is_lead=True)
+        dev = store.add_member(gid, "执行者", "runner")
+        group = store.get_group(gid)
+        members = store.list_members(gid, topic_id=tid)
+        first = store.append_message(gid, "user", "你", "开始")
+        second = store.append_message(gid, "user", "你", "新消息")
+        stream = store.append_message(gid, "member", "执行者", "生成中", sender_id=dev["id"], status="streaming")
+        first["created_at_ms"], second["created_at_ms"], stream["created_at_ms"] = 100, 300, 400
+        pending = []
+        for timestamp, member in [(50, lead), (100, dev), (200, lead)]:
+            with patch("store.now_ms", return_value=timestamp):
+                pending.append(store.create_decision(
+                    gid, tid, str(timestamp), member["id"], member["display_name"], "选择方案", "",
+                    [{"id": "a", "label": "方案一", "recommended": False, "description": ""}],
+                    decision_id=str(timestamp),
+                ))
+
+        def keys(messages, **kwargs):
+            root = ui.build_main_view(group, members, messages, decisions=pending, **kwargs)
+            return [node["key"] for node in find_ui(root, key="chat_scroll")["items"]
+                    if not node["key"].startswith("date-")]
+
+        a, b, live = [f"msg-{m['id']}" for m in (first, second, stream)]
+        self.assertEqual(keys([first, second, stream]), [
+            "decision-50", a, "decision-100", "decision-200", b, live,
+        ])
+        self.assertEqual(keys([second, stream], earlier_count=1), [b, live])
+        self.assertEqual(keys([first], has_later=True), ["decision-50", a, "decision-100"])
+        self.assertEqual(keys([first, second], earlier_count=1, has_later=True),
+                         [a, "decision-100", "decision-200", b])
+        pinned = keys([first, second], pinned_streaming=[stream])
+        self.assertEqual(pinned[:-2], ["decision-50", a, "decision-100", "decision-200", b, "pinned-streaming-banner"])
+        self.assertEqual(pinned[-1], live)
+        self.assertEqual(keys([first, second], member_filter=(dev["id"], None)), [a, "decision-100", b])
+        self.assertEqual(keys([first, second], mainline=True), ["decision-50", a, "decision-200", b])
+
+    def test_desktop_decision_confirm_dispatches_once_and_dismiss_releases_capacity(self):
+        store = self.plugin.store
+        group = store.create_group("决策", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        store.add_member(gid, "规划者", "runner", is_lead=True)
+        self.plugin.select_group(gid, tid)
+        self.render()
+
+        def request(title):
+            return mcp.call_tool(self.plugin, {
+                "tool_name": "request_user_decision", "caller": "runner", "caller_target": "runners",
+                "arguments": {"group_id": gid, "topic_id": tid, "title": title, "summary": "",
+                              "options": [{"id": "a", "label": "灰度"}, {"id": "b", "label": "全量"}]},
+            })["structured_content"]["decision_id"]
+
+        first, second, third = [request(title) for title in ("范围", "发布", "平台")]
+        with self.assertRaisesRegex(ValueError, "上限"):
+            request("策略")
+        view = self.render()["main_view"]
+        ignored = find_ui(view, key="decision-" + first)
+        self.click(ignored, "dismiss_decision")
+        self.click(ignored, "dismiss_decision")
+        self.assertEqual(store.get_decision(first)["status"], "cancelled")
+        self.assertEqual(store.count_pending_decisions(gid, tid), 2)
+        self.assertEqual(store.list_messages(gid), [])
+        self.assertFalse(any(n.get("key") == "decision-" + first for n in walk_ui(self.render()["main_view"])))
+        request("策略")
+        self.assertEqual(store.count_pending_decisions(gid, tid), 3)
+
+        card = find_ui(self.render()["main_view"], key="decision-" + second)
+        self.assertTrue(find_ui(card, action_id="confirm_decision")["disabled"])
+        self.click(card, "preview_decision", option_id="b")
+        card = find_ui(self.render()["main_view"], key="decision-" + second)
+        self.click(card, "confirm_decision")
+        self.click(card, "confirm_decision")
+        self.assertFalse(store.cancel_decision(gid, second))
+        resolved = store.get_decision(second)
+        self.assertEqual((resolved["status"], resolved["resolved_by"]), ("resolved", "desktop"))
+        self.assertEqual(resolved["resolution"]["selected_option_id"], "b")
+        self.assertEqual(store.get_decision(third)["status"], "pending")
+        created, = [frame for frame in self.frames() if frame.get("method") == "core.create_session"]
+        self.reply(created, {"id": "lead-session"})
+        prompt, = [f["params"]["prompt"] for f in self.frames() if f.get("method") == "core.send_prompt"]
+        self.assertIn(f"@规划者 [决策已拍板 decision_id={second}] 发布", prompt)
+        self.assertIn("选择：全量（b）", prompt)
+        again = mcp.call_tool(self.plugin, {
+            "tool_name": "resolve_user_decision", "caller": "bot", "caller_target": "bots",
+            "arguments": {"group_id": gid, "decision_id": second, "selected_option_id": "a"},
+        })["structured_content"]
+        self.assertTrue(again["already_resolved"])
+        self.assertEqual(again["resolved_by"], "desktop")
+        self.assertEqual(len(store.list_messages(gid, include_streaming=False)), 1)
+
     def test_pending_decision_preview_is_topic_local_and_does_not_submit(self):
         group = self.plugin.store.create_group("设计", "ws")
         gid, tid = group["id"], group["topic_id"]

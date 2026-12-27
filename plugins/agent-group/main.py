@@ -1408,9 +1408,23 @@ class AgentGroupPlugin:
                 self.relay_page = max(0, payload["page"])
                 self.dirty_slots.add("command_tab")
                 return
-            elif action == "preview_decision":
-                self.decision_picks[payload["decision_id"]] = payload["option_id"]
+            elif action in {"preview_decision", "confirm_decision", "dismiss_decision"}:
+                decision_id = payload["decision_id"]
+                decision = self.store.get_decision(decision_id)
+                if not decision or decision["group_id"] != group_id or decision["topic_id"] != topic_id:
+                    return
                 self.dirty_slots.add("main_view")
+                if decision["status"] != "pending":
+                    self.decision_picks.pop(decision_id, None)
+                elif action == "dismiss_decision":
+                    self.store.cancel_decision(group_id, decision_id)
+                    self.decision_picks.pop(decision_id, None)
+                elif action == "preview_decision":
+                    self.decision_picks[decision_id] = payload["option_id"]
+                elif decision_id in self.decision_picks:
+                    mcp.resolve_user_decision(
+                        self, decision, selected_option_id=self.decision_picks[decision_id], resolved_by="desktop",
+                    )
                 return
             elif action == "new_topic":
                 result = self.orchestrator.start_new_topic(group_id)

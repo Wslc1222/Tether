@@ -340,9 +340,47 @@ def _format_date_label(timestamp_ms, today):
     return {0: "今天", 1: "昨天"}.get(days_ago, f"{message_date.month}月{message_date.day}日")
 
 
+def _decision_card(decision, picked):
+    decision_id = decision["decision_id"]
+    payload = {"group_id": decision["group_id"], "topic_id": decision["topic_id"], "decision_id": decision_id}
+    body = [_row([
+        {"kind": "badge", "tone": "accent", "label": "待拍板决策"},
+        _text(decision["requester_name"], "caption", "muted", truncate=True),
+        _button("忽略", "dismiss_decision", icon="x", payload=payload, tone="ghost", size="xs"),
+    ], justify="between", wrap=False), _text(decision["title"], "heading")]
+    if decision["summary"]:
+        body.append(_text(decision["summary"]))
+    for option in decision["options"]:
+        selected = picked == option["id"]
+        labels = [_text(option["label"], "label")]
+        if option["recommended"]:
+            labels.append({"kind": "badge", "tone": "accent", "label": "推荐"})
+        if selected:
+            labels.append({"kind": "badge", "tone": "success", "label": "已预选"})
+        body.append({
+            "kind": "box", "gap": "xs", "action_id": "preview_decision",
+            "payload": {**payload, "option_id": option["id"]},
+            "node_style": {**CARD_STYLE, "padding": 10, "hover": {"bg": "$tint.soft"},
+                           **({"border_color": "$accent", "bg": "$tint.selected"} if selected else {})},
+            "children": [_row(labels, wrap=True), *(
+                [_text(option["description"], "caption", "muted")] if option["description"] else []
+            )],
+        })
+    body.append(_row([
+        _text("可在桌面直接确认或忽略，也可在外部助手卡片中拍板。", "caption", "muted"),
+        _button("确认拍板", "confirm_decision", payload=payload, disabled=picked is None, tone="primary", size="sm"),
+    ], justify="between", wrap=True))
+    return {
+        "kind": "box", "key": f"decision-{decision_id}", "gap": "sm",
+        "node_style": {**CARD_STYLE, "padding": 14, "elevation": "raised",
+                       "gradient": {"from": "$tint.selected", "to": "$surface.island", "angle_deg": 120}},
+        "children": body,
+    }
+
+
 def _build_message_list(
     messages, *, members_by_id, references, member_states, expanded_messages, today, key_prefix="",
-    pinned_streaming=(),
+    pinned_streaming=(), decisions=(), picks=None,
 ):
     all_messages = [*messages, *pinned_streaming]
     run_members = {}
@@ -376,23 +414,35 @@ def _build_message_list(
 
     cards = []
     previous_date = None
-    for index, message in enumerate(all_messages):
-        if index == len(messages):
+    # 同毫秒的消息先于决策；较早的流式回复单列，不能参与分页边界计算。
+    entries = [*messages, *decisions]
+    if decisions:
+        entries.sort(key=lambda item: item["created_at_ms"])
+    pinned_start = len(entries)
+    entries.extend(pinned_streaming)
+    previous_id = None
+    for index, message in enumerate(entries):
+        if index == pinned_start:
+            previous_id = None
             cards.append(_row([
                 {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
                 {"kind": "badge", "label": f"{len(pinned_streaming)} 条较早回复生成中", "tone": "info", "dot": True, "pulse": True},
                 {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
             ], key="pinned-streaming-banner", align="center", gap="sm", wrap=False))
             previous_date = None
-        sender_type = message["sender_type"]
-        wave = wave_progress.pop(message["relay_run_id"], None)
         message_date = datetime.fromtimestamp(message["created_at_ms"] / 1000).date()
         if message_date != previous_date:
             label = _format_date_label(message["created_at_ms"], today)
             cards.append(_row([
                 {"kind": "badge", "label": label, "tone": "muted"},
-            ], key=f"{key_prefix}{'pinned-' if index >= len(messages) else ''}date-{message_date.isoformat()}",
+            ], key=f"{key_prefix}{'pinned-' if index >= pinned_start else ''}date-{message_date.isoformat()}",
                 justify="center"))
+        previous_date = message_date
+        if "decision_id" in message:
+            cards.append(_decision_card(message, (picks or {}).get(message["decision_id"])))
+            continue
+        sender_type = message["sender_type"]
+        wave = wave_progress.pop(message["relay_run_id"], None)
         if wave:
             cards.append(wave)
         sender_id = message["sender_id"] if sender_type == "member" else None
@@ -402,9 +452,9 @@ def _build_message_list(
             references.get(message["reply_to_msg_id"]),
             member_states.get(execution_key(sender_id, message.get("instance_slot"))),
             expanded=message["id"] in expanded_messages,
-            previous_id=all_messages[index - 1]["id"] if index and index != len(messages) else None,
+            previous_id=previous_id,
         ))
-        previous_date = message_date
+        previous_id = message["id"]
     return cards
 
 
@@ -1041,44 +1091,28 @@ def build_main_view(
                 key="load-earlier", payload=group_payload, tone="ghost", size="xs",
             ),
         ], key="load-earlier-row", justify="center"))
+    visible_decisions = []
+    for decision in decisions:
+        created = decision["created_at_ms"]
+        if earlier_count and (not messages or created < messages[0]["created_at_ms"]):
+            continue
+        if has_later and (not messages or created > messages[-1]["created_at_ms"]):
+            continue
+        if member_filter:
+            member_id, slot = member_filter
+            if decision["requester_id"] != member_id:
+                continue
+            if slot is not None and decision["requester_name"] != execution_name(members_by_id[member_id], slot):
+                continue
+        elif mainline and decision["requester_id"] != group["lead_member_id"]:
+            continue
+        visible_decisions.append(decision)
     message_cards = _build_message_list(
         messages,
         members_by_id=members_by_id, references=references,
         member_states=member_states, expanded_messages=expanded_messages, today=today,
-        pinned_streaming=pinned_streaming,
+        pinned_streaming=pinned_streaming, decisions=visible_decisions, picks=picks,
     )
-    for decision in decisions:
-        decision_id = decision["decision_id"]
-        picked = (picks or {}).get(decision_id)
-        body = [_row([
-            {"kind": "badge", "tone": "accent", "label": "待拍板决策"},
-            _text(decision["requester_name"], "caption", "muted", truncate=True),
-        ]), _text(decision["title"], "heading")]
-        if decision["summary"]:
-            body.append(_text(decision["summary"]))
-        for option in decision["options"]:
-            selected = picked == option["id"]
-            labels = [_text(option["label"], "label")]
-            if option["recommended"]:
-                labels.append({"kind": "badge", "tone": "accent", "label": "推荐"})
-            if selected:
-                labels.append({"kind": "badge", "tone": "success", "label": "已预选"})
-            body.append({
-                "kind": "box", "gap": "xs", "action_id": "preview_decision",
-                "payload": {**group_payload, "decision_id": decision_id, "option_id": option["id"]},
-                "node_style": {**CARD_STYLE, "padding": 10, "hover": {"bg": "$tint.soft"},
-                               **({"border_color": "$accent", "bg": "$tint.selected"} if selected else {})},
-                "children": [_row(labels, wrap=True), *(
-                    [_text(option["description"], "caption", "muted")] if option["description"] else []
-                )],
-            })
-        body.append(_text("在此预选方案，请在外部助手卡片中确认。", "caption", "muted"))
-        message_cards.append({
-            "kind": "box", "key": f"decision-{decision_id}", "gap": "sm",
-            "node_style": {**CARD_STYLE, "padding": 14, "elevation": "raised",
-                           "gradient": {"from": "$tint.selected", "to": "$surface.island", "angle_deg": 120}},
-            "children": body,
-        })
     if hidden_replies:
         timeline_footer.append(_row([
             _button(
