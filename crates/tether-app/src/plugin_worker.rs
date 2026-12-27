@@ -63,7 +63,7 @@ type WebViewReply = oneshot::Sender<Result<Value, RpcError>>;
 
 enum Request {
     Manage(PluginOperation, oneshot::Sender<RequestResult>),
-    Action {
+    DesktopAction {
         plugin_id: String,
         action_id: String,
         payload: Value,
@@ -226,7 +226,7 @@ impl PluginWorker {
                                         // 在请求循环中按入队顺序等待管理操作，避免旧操作覆盖新的用户选择。
                                         let _ = reply.send(operation.apply(&host).await);
                                     }
-                                    Request::Action { plugin_id, action_id, payload, source, slot, reply } => {
+                                    Request::DesktopAction { plugin_id, action_id, payload, source, slot, reply } => {
                                         let host = host.clone();
                                         tokio::spawn(async move {
                                             let result = host.dispatch_action_from(&plugin_id, action_id, payload, source, slot).await;
@@ -411,7 +411,7 @@ impl PluginWorker {
         source: &'static str,
         slot: Option<PluginSlot>,
     ) -> Option<oneshot::Receiver<RequestResult>> {
-        self.request(|reply| Request::Action {
+        self.request(|reply| Request::DesktopAction {
             plugin_id,
             action_id,
             payload,

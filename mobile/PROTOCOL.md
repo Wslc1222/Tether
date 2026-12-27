@@ -423,14 +423,16 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `plugins.list({})` | `{plugins:[...摘要]}` |
 | `plugins.get_views({plugin_id,slots?,ensure_started?})` | `{plugin_id,views,rail_badge,header_badges,status_items}`。views 按槽位名映射到 UiNode。省略 slots 返回全部。ensure_started 默认 false，传 true 时按需启动已启用的插件。 |
 | `plugins.set_slot_visible({plugin_id,slot,visible})` | `{visible,merged_visible}`。显示已声明槽位时按需启动已启用插件。各端独立持有引用，merged_visible 表示桌面或任一远端仍可见。 |
-| `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?})` | `{ok:true}`。source 默认 slot，payload 和 slot 默认 null。 |
+| `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?})` | `{ok:true}`。source 默认 slot，payload 和 slot 默认 null。客户端无需传 origin。宿主向插件派发 `ui.action` 时强制写入 `params.origin = "remote"`，忽略请求中伪造的 origin，并将已有的 `payload.origin` 覆盖为 `"remote"`。只有桌面本机动作的来源为 `"desktop"`，插件不可从 source 或载荷推断来源。 |
 | `plugins.respond_dialog({request_id,submitted,values?})` | 用当前认证会话回复表单。values 为字段键到值的对象，默认 `{}`。成功返回 `{ok:true}`。其他连接、已结束的请求或过期请求返回 `not_found`。 |
 | `plugins.set_context({active_workspace_id?,active_session_id?})` | `{ok:true}`。省略保留、null 清除、字符串替换。V1 共用宿主上下文和视图树，各端选择会相互影响。 |
-| `plugins.read_local_image({plugin_id,path})` | `{mime_type,data_base64,filename}`。相对路径按当前工作区解析。仅限已渲染图片引用或插件数据、缓存和白名单工作区目录内的图片。宿主上限 10 MiB，另受下文中继限制。 |
+| `plugins.read_local_image({plugin_id,path})` | `{mime_type,data_base64,filename}`。相对路径按当前工作区解析。允许插件数据、缓存和白名单工作区内的图片。目录外仅限当前视图显式引用的绝对文件路径，拒绝越界相对路径或符号链接。引用包括 `image.path`、`chat_message.images[].path`、`avatar.src`、`chat_message.sender.avatar_src` 和 `textarea` / `chat_composer` 的 `completions[].items[].avatar_src`。宿主上限 10 MiB，另受下文中继限制。 |
 | `plugins.webview_activate({plugin_id})` | `{active_plugin_id}`。每条连接只有一个活跃 WebView，激活时使用目标清单的初始订阅。显式传 null 注销。 |
 | `plugins.webview_init({plugin_id})` | 返回 v3 host.init 的 params。初始化和 settings.updated 均剔除 secret 设置键。 |
 | `plugins.webview_rpc({plugin_id,method,params?})` | 返回内层 WebView RPC 结果。events.subscribe 只替换当前连接的订阅。禁止转发 app.secrets_* 和 plugins.*。 |
 | `plugins.read_asset({plugin_id,path})` | `{mime_type,data_base64}`。仅 WebView 插件目录内不超过 4 MiB 的常规文件。拒绝绝对路径、父目录、NUL 和越界链接。 |
+
+**v3 头像字段**。节点 `avatar` 新增可选 `shape`、`src`、`seed`、`variant`，`size` 支持 `xs`、`sm`、`md`、`lg` 或 18 到 96 的整数像素。消息发送者与补全项使用 `avatar_shape`、`avatar_src`、`avatar_seed`、`avatar_variant`。省略或 null 沿用原显示。形状为 `circle` 或 `squircle`。图片通过 `plugins.read_local_image` 读取并居中裁切，失败时按种子、消息图标、首字母顺序回退。生成风格为 `face`（默认）、`bauhaus`、`pixel`，UTF-8 FNV-1a 与 Mulberry32 的取样顺序见 `PLUGIN_CONTRACT.md`。旧客户端可以忽略新增头像字段。
 
 手机不可通过 `plugins.*` 操作 `mobile-bridge` 自身的配对管理界面。Mac 按挂载可见范围、传输通道和需要转换的 `bots` 能力分组，跳过空集合。仅中继使用 `relay.broadcast`，其中 `conn_ids` 及定向回复的 `conn_id` 均保留中继原始 UUID。LAN 为每个目标单独发出 `relay.forward`。中继断线或更换不清理 LAN，单个 LAN 断开不清理其他连接。
 

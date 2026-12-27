@@ -409,6 +409,27 @@ fn context_actions_is_a_leaf_in_the_header_schema() {
 }
 
 #[test]
+fn avatar_fields_match_on_sender_and_completion_items() {
+    let schema: serde_json::Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let defs = &schema["$defs"];
+    let mobile = include_str!("../../../mobile/PROTOCOL.md");
+    for field in [
+        "avatar_shape",
+        "avatar_src",
+        "avatar_seed",
+        "avatar_variant",
+    ] {
+        let sender = &defs["ChatMessageSender"]["properties"][field];
+        assert!(!sender.is_null(), "{field}");
+        assert_eq!(sender, &defs["CompletionItem"]["properties"][field]);
+        assert!(
+            PLUGIN_CONTRACT_DOC.contains(field) && mobile.contains(field),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn selectable_text_matches_the_v3_wire_schema() {
     use serde_json::{json, Value};
 

@@ -45,17 +45,16 @@ impl PluginHost {
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             let active = self.app.lock().unwrap().active_workspace_id.clone();
             let workspace = workspaces.iter().find(|w| Some(&w.id) == active.as_ref());
-            let resolve = |p: &Path| {
-                if p.is_absolute() {
-                    Some(p.to_owned())
-                } else {
-                    workspace.map(|w| w.path.join(p))
-                }
-            };
-            let file = resolve(requested)
-                .ok_or_else(denied)?
-                .canonicalize()
-                .map_err(missing)?;
+            let file = if requested.is_absolute() {
+                requested.canonicalize()
+            } else {
+                workspace
+                    .ok_or_else(denied)?
+                    .path
+                    .join(requested)
+                    .canonicalize()
+            }
+            .map_err(missing)?;
             let id = plugin
                 .view
                 .data
@@ -69,31 +68,58 @@ impl PluginHost {
                 self.settings.data_dir.join(&id),
                 self.settings.cache_dir.join(&id),
             ];
-            let allowed = dirs
+            let roots: Vec<_> = dirs
                 .iter()
                 .chain(workspaces.iter().map(|w| &w.path))
-                .any(|dir| {
-                    dir.canonicalize()
-                        .is_ok_and(|root| file != root && file.starts_with(root))
-                });
-            if !allowed {
+                .filter_map(|dir| dir.canonicalize().ok())
+                .collect();
+            if !roots
+                .iter()
+                .any(|root| file != *root && file.starts_with(root))
+            {
+                // 显式引用只授权绝对文件。规范化后已在目录外，若上级路径曾经过授权根，
+                // 就是通过父目录或链接越界，不能再借视图树获得授权。
+                let explicit = |p: &Path| {
+                    p.is_absolute()
+                        && !p.components().any(|part| part == Component::ParentDir)
+                        && !p.is_symlink()
+                        && !p.ancestors().skip(1).any(|parent| {
+                            parent.canonicalize().is_ok_and(|dir| roots.contains(&dir))
+                        })
+                };
+                if !explicit(requested) {
+                    return Err(denied());
+                }
                 let mut images = Vec::new();
                 for root in plugin.view.data.lock().unwrap().snapshot.views.values() {
                     root.visit(&mut |node| match node {
                         UiNode::Image {
                             path: Some(path), ..
                         } => images.push(PathBuf::from(path)),
+                        UiNode::Avatar { src, .. } => images.extend(src.iter().cloned()),
                         UiNode::ChatMessage(m) => {
-                            images.extend(m.images.iter().map(|i| i.path.clone()))
+                            images.extend(m.images.iter().map(|i| i.path.clone()));
+                            images.extend(m.sender.as_ref().and_then(|s| s.avatar_src.clone()));
+                        }
+                        UiNode::Textarea { completions, .. }
+                        | UiNode::ChatComposer(crate::ui::ChatComposer { completions, .. }) => {
+                            images.extend(
+                                completions
+                                    .iter()
+                                    .flatten()
+                                    .flat_map(|group| &group.items)
+                                    .filter_map(|item| item.avatar_src.clone()),
+                            );
                         }
                         _ => {}
                     });
                 }
-                if !images
-                    .iter()
-                    .filter_map(|p| resolve(p))
-                    .any(|p| p.canonicalize().is_ok_and(|image| image == file))
-                {
+                if !images.iter().any(|p| {
+                    p == requested
+                        || (p.is_absolute()
+                            && p.canonicalize().is_ok_and(|image| image == file)
+                            && explicit(p))
+                }) {
                     return Err(denied());
                 }
             }

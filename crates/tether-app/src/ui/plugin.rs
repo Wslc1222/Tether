@@ -48,7 +48,7 @@ use gpui_kit::{
 };
 use serde_json::{json, Value};
 use tether_plugins::{
-    ui::{CompletionTrigger, ProgressVariant, UiEntrance},
+    ui::{AvatarShape, AvatarSize, CompletionTrigger, ProgressVariant, UiEntrance},
     MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState,
     SelectOption, TabItem, UiNode,
 };
@@ -550,6 +550,7 @@ impl PluginCompletionMenu {
         &self,
         window: &Window,
         cx: &App,
+        workspace: Option<&std::path::Path>,
         popover_triggers: Option<OverlayTriggers>,
         dispatch: impl Fn(PluginCompletionAction, &mut Window, &mut App) + Clone + 'static,
     ) -> Option<Canvas<()>> {
@@ -567,7 +568,6 @@ impl PluginCompletionMenu {
             .track_scroll(&self.scroll)
             .children(self.matches.iter().enumerate().map(|(index, &item)| {
                 let item = &trigger.items[item];
-                let tint = tone_color(item.tone.as_deref(), cx);
                 let dispatch = dispatch.clone();
                 h_flex()
                     .id(("plugin-completion", index))
@@ -583,9 +583,7 @@ impl PluginCompletionMenu {
                     .cursor_pointer()
                     .when(index == self.selected, |row| row.bg(palette.selection()))
                     .hover(|row| row.bg(palette.selection()))
-                    .when_some(tint, |row, tint| {
-                        row.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(tint))
-                    })
+                    .children(composer::completion_avatar(item, workspace, cx))
                     .child(
                         Label::new(item.label.clone())
                             .text_sm()
@@ -3439,6 +3437,7 @@ impl PluginRenderer<'_, '_> {
             menu.popup(
                 self.window,
                 self.cx,
+                self.markdown_workspace,
                 (self.slot == Surface::Slot(PluginSlot::Popover))
                     .then(|| self.popover_triggers.clone()),
                 dispatch.clone(),
@@ -3771,106 +3770,107 @@ impl PluginRenderer<'_, '_> {
                 size,
                 overlap,
                 tone,
+                shape,
+                src,
+                seed,
+                variant,
                 ..
             } => {
+                let tint = tone_color(tone.as_deref(), self.cx);
+                let size = size.unwrap_or(AvatarSize::Sm);
+                let (diameter, text_size, margin) = match size {
+                    AvatarSize::Xs => (if tint.is_some() { 20 } else { 16 }, 9.5, -2.),
+                    AvatarSize::Sm => (if tint.is_some() { 28 } else { 24 }, 11.5, -4.),
+                    AvatarSize::Md => (48, 14., -4.),
+                    AvatarSize::Lg => (80, 30., -6.),
+                    AvatarSize::Pixels(n) => {
+                        (n, (f32::from(n) * 0.4).max(9.), -f32::from(n) * 0.12)
+                    }
+                };
+                let radius = super::avatar::radius(shape.unwrap_or(AvatarShape::Circle), diameter);
                 let wrapper = div()
                     .id(path)
                     .debug_selector(|| "plugin-node:avatar".into())
                     .flex_shrink_0()
-                    .rounded_full();
-                if let Some(color) = tone_color(tone.as_deref(), self.cx) {
-                    let (diameter, text_size, overlap_margin) = match size.as_deref() {
-                        Some("xs") => (20., 9.5, -2.),
-                        Some("md") => (48., 14., -4.),
-                        Some("lg") => (80., 30., -6.),
-                        _ => (28., 11.5, -4.),
-                    };
-                    let mut words = name.split_whitespace();
-                    let mut first_word = words.next().unwrap_or_default().chars();
-                    let first = first_word.next();
-                    let second = words
-                        .next()
-                        .and_then(|word| word.chars().next())
-                        .or_else(|| first_word.next());
-                    let initials: String = first
-                        .into_iter()
-                        .chain(second.filter(|ch| {
-                            size.as_deref() != Some("xs")
-                                || (first.is_some_and(|ch| ch.is_ascii()) && ch.is_ascii())
-                        }))
-                        .flat_map(char::to_uppercase)
-                        .collect();
-                    let foreground = if !palette.is_dark
-                        && matches!(
-                            tone.as_deref(),
-                            Some("bot" | "brain" | "warning" | "danger")
-                        ) {
-                        Hsla { l: 0.34, ..color }
-                    } else {
-                        color
+                    .rounded(radius);
+                let small = diameter <= 22;
+                let initials = super::avatar::initials(name, small);
+                // 旧无色调节点保留组件库的姓名配色、边框和命名尺寸。
+                if tint.is_none()
+                    && shape.is_none()
+                    && seed.is_none()
+                    && src.is_none()
+                    && !matches!(size, AvatarSize::Pixels(_))
+                {
+                    let mut avatar = Avatar::new();
+                    if size != AvatarSize::Xs {
+                        avatar = avatar.name(name.clone());
+                    } else if !initials.is_empty() {
+                        avatar = avatar.name(initials);
+                    }
+                    let avatar = match size {
+                        AvatarSize::Xs => avatar.xsmall(),
+                        AvatarSize::Lg => avatar.large(),
+                        AvatarSize::Md => avatar,
+                        _ => avatar.small(),
                     };
                     return wrapper
-                        .role(Role::Image)
-                        .aria_label(name.clone())
-                        .size(px(diameter))
-                        .relative()
-                        .when(*overlap == Some(true), |el| {
-                            let inset = px(-1.5);
-                            el.ml(px(overlap_margin)).child(
-                                div()
-                                    .absolute()
-                                    .top(inset)
-                                    .bottom(inset)
-                                    .left(inset)
-                                    .right(inset)
-                                    .rounded_full()
-                                    .bg(self.surface_background),
-                            )
-                        })
-                        .child(
+                        .overflow_hidden()
+                        .when(*overlap == Some(true), |el| el.ml(px(-2.)))
+                        .child(avatar)
+                        .into_any_element();
+                }
+                let color = tint.unwrap_or(palette.accent);
+                let foreground = if !palette.is_dark
+                    && matches!(
+                        tone.as_deref(),
+                        Some("bot" | "brain" | "warning" | "danger")
+                    ) {
+                    Hsla { l: 0.34, ..color }
+                } else {
+                    color
+                };
+                wrapper
+                    .role(Role::Image)
+                    .aria_label(name.clone())
+                    .size(px(f32::from(diameter)))
+                    .relative()
+                    .when(*overlap == Some(true), |el| {
+                        let inset = px(-1.5);
+                        el.ml(px(margin)).child(
+                            div()
+                                .absolute()
+                                .top(inset)
+                                .bottom(inset)
+                                .left(inset)
+                                .right(inset)
+                                .rounded(radius - inset)
+                                .bg(self.surface_background),
+                        )
+                    })
+                    .child(super::avatar::portrait(
+                        src.as_deref(),
+                        self.markdown_workspace,
+                        seed.as_deref(),
+                        *variant,
+                        radius,
+                        move || {
                             h_flex()
-                                .size(px(diameter))
+                                .size_full()
                                 .justify_center()
-                                .rounded_full()
+                                .rounded(radius)
                                 .bg(color.opacity(0.18))
                                 .text_color(foreground)
                                 .text_size(px(text_size))
                                 .font_semibold()
-                                .when(initials.is_empty(), |el| {
-                                    el.child(Icon::new(IconName::User).size(px(text_size)))
-                                })
-                                .when(!initials.is_empty(), |el| el.child(initials)),
-                        )
-                        .into_any_element();
-                }
-                let mut avatar = Avatar::new();
-                if size.as_deref() == Some("xs") {
-                    let mut words = name.split_whitespace();
-                    let mut chars = words.next().unwrap_or_default().chars();
-                    if let Some(first) = chars.next() {
-                        let second = words
-                            .next()
-                            .and_then(|word| word.chars().next())
-                            .or_else(|| chars.next());
-                        let mut initials = first.to_uppercase().take(1).collect::<String>();
-                        if first.is_ascii() {
-                            initials.extend(second.filter(char::is_ascii));
-                        }
-                        avatar = avatar.name(initials);
-                    }
-                } else {
-                    avatar = avatar.name(name.clone());
-                }
-                let avatar = match size.as_deref() {
-                    Some("xs") => avatar.xsmall(),
-                    Some("lg") => avatar.large(),
-                    Some("md") => avatar,
-                    _ => avatar.small(),
-                };
-                wrapper
-                    .overflow_hidden()
-                    .when(*overlap == Some(true), |el| el.ml(px(-2.)))
-                    .child(avatar)
+                                .when_else(
+                                    initials.is_empty(),
+                                    |el| el.child(Icon::new(IconName::User).size(px(text_size))),
+                                    |el| el.child(initials.clone()),
+                                )
+                                .into_any_element()
+                        },
+                    ))
                     .into_any_element()
             }
             UiNode::Skeleton {

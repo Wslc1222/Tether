@@ -39,6 +39,7 @@ struct AppBridge {
     host: OnceLock<Weak<PluginHost>>,
     surface_calls: Mutex<Vec<SetSurfaceParams>>,
     surface_changed: Notify,
+    avatar_picker: Notify,
 }
 
 impl HostBridge for AppBridge {
@@ -55,6 +56,14 @@ impl HostBridge for AppBridge {
                     })
                 });
                 json!({"right_surface": surface})
+            }
+            "ui.pick_path" => {
+                assert_eq!(
+                    params,
+                    json!({"files":true, "multiple":false, "prompt":"选择头像图片"})
+                );
+                self.avatar_picker.notify_one();
+                json!({"paths":[]})
             }
             "ui.show_dialog" => {
                 let dialog: DialogSpec =
@@ -279,7 +288,10 @@ struct AgentGroup {
 
 impl AgentGroup {
     async fn start() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn start_in(temp: tempfile::TempDir) -> Self {
         let workspace = temp.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
@@ -1292,6 +1304,10 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         assert_eq!(avatar["kind"], "avatar");
         assert_eq!(avatar["overlap"] == true, index > 0);
         assert!(avatar["tone"].is_string());
+        assert_eq!(avatar["shape"], "squircle");
+        assert_eq!(avatar["size"], 18);
+        assert_eq!(avatar["variant"], "face");
+        assert!(avatar["seed"].is_string());
     }
     let timeline = keyed(&view, "chat_scroll").unwrap();
     assert_eq!(timeline["kind"], "chat_timeline");
@@ -1315,6 +1331,13 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert!(keyed(&panel, "panel-member-form").is_none());
     let settings = keyed(&panel, "panel-group-settings").unwrap();
     assert!(keyed(settings, "gs_desc").is_none());
+    let editor = keyed(settings, "avatar-editor").unwrap();
+    let cover = find_node(editor, &|n| n["kind"] == "avatar").unwrap();
+    assert_eq!(cover["size"], 64);
+    assert_eq!(cover["shape"], "squircle");
+    assert_eq!(cover["variant"], "bauhaus");
+    assert_eq!(cover["seed"], format!("group:{group_id}"));
+    assert!(action(editor, "avatar_pick").is_some());
     assert_eq!(keyed(settings, "gs_name").unwrap()["value"], GROUP);
     assert_eq!(
         keyed(settings, "gs_workspace").unwrap()["selected"],
@@ -2165,7 +2188,13 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     assert!(action(&streaming, "toggle_message").is_none());
     let filters = group.open_filters().await;
     let target = keyed(&filters, &a_filter).unwrap();
-    assert!(has_text(target, "生成中"));
+    assert!(target["tooltip"].as_str().unwrap().contains("生成中"));
+    let avatar = find_node(target, &|n| n["kind"] == "avatar").unwrap();
+    assert_eq!(avatar["shape"], "squircle");
+    assert_eq!(avatar["size"], 44);
+    let message = find_node(&streaming, &|n| n["content"] == REPORT).unwrap();
+    assert_eq!(message["sender"]["avatar_seed"], avatar["seed"]);
+    assert_eq!(message["sender"]["avatar_shape"], "squircle");
     group.click_node(target, RightPanel, None).await;
     group
         .wait_view(HeaderTools, |header| {
@@ -2276,7 +2305,8 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     );
     group
         .wait_view(RightPanel, |view| {
-            keyed(view, &b_filter).is_some_and(|chip| has_text(chip, "失败"))
+            keyed(view, &b_filter)
+                .is_some_and(|chip| chip["tooltip"].as_str().is_some_and(|s| s.contains("失败")))
         })
         .await;
     group.finish().await;
@@ -2667,6 +2697,138 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
 }
 
 #[tokio::test]
+async fn avatar_picker_only_reaches_desktop_for_a_local_action() {
+    let temp = tempfile::tempdir().unwrap();
+    let phone = temp.path().join("phone");
+    fs::create_dir(&phone).unwrap();
+    fs::write(
+        phone.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="phone"
+name="测试远端"
+version="1"
+entry="python3 -B main.py"
+remote_surface=true
+subscribe=["plugins"]
+"#,
+    )
+    .unwrap();
+    fs::write(phone.join("main.py"), r#"
+import json, sys
+for line in sys.stdin:
+    f = json.loads(line)
+    if f.get("event") == "host.init":
+        print(json.dumps({"id":1,"method":"plugins.dispatch_action","params":{
+            "plugin_id":"agent-group","surface_id":"mobile","action_id":"avatar_pick","slot":"right_panel",
+            "source":"slot","origin":"desktop","payload":{"origin":"desktop"}
+        }}), flush=True)
+    elif f.get("event") == "plugins.surface_event":
+        p = f["params"]
+        if p["kind"] == "toast" and p["plugin_id"] == "agent-group" and p["surface_id"] == "mobile":
+            print(json.dumps({"event":"app.log","params":{"level":"info","message":p["params"]["message"]}}), flush=True)
+    elif f.get("event") == "host.shutdown":
+        break
+"#).unwrap();
+
+    let group = AgentGroup::start_in(temp).await;
+    group.create_group().await;
+    group.click_from("edit_member", RightPanel, None).await;
+    group
+        .wait_view(RightPanel, |v| action(v, "avatar_pick").is_some())
+        .await;
+    let mut changes = group.host.subscribe();
+    group.host.start_plugin("phone").await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            let event = changes.recv().await.unwrap();
+            if event.plugin_id == "phone" && event.change == tether_plugins::PluginChange::Logs {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("远端应收到群聊插件定向返回的选图提示");
+    let phone = group.host.snapshot("phone").unwrap();
+    assert_eq!(phone.logs.back().unwrap().message, "请在桌面端选择本机图片");
+    assert!(!group
+        .wire_frames()
+        .iter()
+        .any(|f| f["method"] == "ui.pick_path"));
+
+    // 保持远端在线，通过桌面通道点击同一表单按钮，桥接层模拟用户取消。
+    group.click_from("avatar_pick", RightPanel, None).await;
+    timeout(WAIT, group.bridge.avatar_picker.notified())
+        .await
+        .expect("桌面选图请求没有送达");
+    assert!(group.host.stop_all().await.is_empty());
+    assert_eq!(
+        group
+            .wire_frames()
+            .iter()
+            .filter(|f| f["method"] == "ui.pick_path")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn changing_avatar_preserves_live_session_and_updates_stream_and_completions() {
+    let mut group = AgentGroup::start().await;
+    let gid = group.create_group().await;
+    group.send("@成员 A 更新头像").await;
+    let turn = group.next_turn("成员 A").await;
+    group.click_from("edit_member", RightPanel, None).await;
+    let form = group
+        .wait_view(RightPanel, |v| keyed(v, "avatar-editor").is_some())
+        .await;
+    group.select_panel("avatar_variant", "pixel").await;
+    let updated = group
+        .wait_view(RightPanel, |v| {
+            find_node(v, &|n| n["kind"] == "avatar" && n["variant"] == "pixel").is_some()
+        })
+        .await;
+    for key in ["mf_display_name", "mf_role_prompt"] {
+        assert_eq!(keyed(&form, key).unwrap(), keyed(&updated, key).unwrap());
+    }
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({
+                "mf_display_name":"成员 A", "mf_role_prompt":"处理 成员 A 的分工"
+            })),
+        )
+        .await;
+    let panel = group
+        .wait_view(RightPanel, |v| {
+            keyed(v, "panel-members").is_some()
+                && find_node(v, &|n| {
+                    n["kind"] == "avatar" && n["size"] == 28 && n["variant"] == "pixel"
+                })
+                .is_some()
+        })
+        .await;
+    let avatar = find_node(&panel, &|n| n["variant"] == "pixel").unwrap();
+    let state = group.group_state(&gid).await;
+    let member = &state["members"][0];
+    assert_eq!(member["session_id"], turn.request.session_id);
+    assert!(member.get("avatar").is_none());
+    turn.delta("头像已更新");
+    let view = group.wait_main(|v| has_text(v, "头像已更新")).await;
+    let sender = &find_node(&view, &|n| n["content"] == "头像已更新").unwrap()["sender"];
+    let completion = &keyed(&view, "composer_input").unwrap()["completions"][0]["items"][0];
+    for node in [sender, completion] {
+        assert_eq!(node["avatar_shape"], "squircle");
+        assert_eq!(node["avatar_seed"], avatar["seed"]);
+        assert_eq!(node["avatar_variant"], "pixel");
+    }
+    turn.complete();
+    group.wait_main_stopped(|v| has_text(v, "头像已更新")).await;
+    group.finish().await;
+}
+
+#[tokio::test]
 async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
@@ -2762,7 +2924,10 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         let chip = keyed(filters, &format!("filter-member-{member_id}#{slot}")).unwrap();
         assert_eq!(chip["action_id"], "filter_member");
         assert!(has_text(chip, &format!("执行者-{slot}")));
-        assert!(has_text(chip, "生成中"));
+        assert!(chip["tooltip"].as_str().unwrap().contains("生成中"));
+        let avatar = find_node(chip, &|n| n["kind"] == "avatar").unwrap();
+        assert_eq!(avatar["seed"], format!("member:{member_id}"));
+        assert!(keyed(chip, &format!("slot-badge-{member_id}#{slot}")).is_some());
         assert_eq!(
             chip["payload"],
             json!({"group_id": group_id, "topic_id": topic_id, "member_id": member_id, "instance_slot": slot})
@@ -2802,7 +2967,11 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert!(keyed(&focused, &status_key).is_none());
     let updated = group
         .wait_view(RightPanel, |view| {
-            keyed(view, &status_key).is_some_and(|row| has_text(row, "待审批"))
+            keyed(view, &status_key).is_some_and(|row| {
+                row["tooltip"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("待审批"))
+            })
         })
         .await;
     group.click_from("members", HeaderTools, None).await;

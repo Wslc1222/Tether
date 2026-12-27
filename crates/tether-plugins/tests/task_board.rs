@@ -776,7 +776,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     let action = |id, payload: Value| {
         json!({
             "event": "ui.action",
-            "params": { "action_id": id, "source": "slot", "slot": "main_view", "payload": payload }
+            "params": { "action_id": id, "origin": "desktop", "source": "slot", "slot": "main_view", "payload": payload }
         })
     };
     let drop = |task, status, before: Option<&str>| {
@@ -1036,7 +1036,7 @@ fn task_board_focus_follows_visible_selection_and_workspace_filter() {
     let workspace = |id| json!({"id":id,"name":id,"path":temp.path(),"access_mode":"read_only"});
     let action = |id, payload| {
         json!({"event":"ui.action","params":{
-            "action_id":id,"source":"slot","slot":"main_view","payload":payload
+            "action_id":id,"origin":"desktop","source":"slot","slot":"main_view","payload":payload
         }})
     };
     let select = |id| action("select_task", json!({"task_id":id}));

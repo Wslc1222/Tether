@@ -414,6 +414,99 @@ sidebar_mode='none'
     assert!(host.stop_all().await.is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_avatar_images_require_a_current_reference_and_safe_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(root, "target", "slots=['settings_section']");
+    let dir = root.join("target");
+    let rt = runtime();
+    let ws = rt
+        .add_workspace(&dir, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let host = discover(rt, root, [root]);
+    host.start_enabled_plugins().await;
+    call(
+        &host,
+        "bridge",
+        "plugins.set_context",
+        json!({"active_workspace_id":ws.id}),
+    )
+    .await;
+    let paths = ["node", "sender", "editor", "composer"].map(|id| root.join(format!("{id}.png")));
+    for file in &paths {
+        fs::write(file, b"GIF89a").unwrap();
+    }
+    let link = dir.join("escape.gif");
+    let outside = root.join("outside.gif");
+    fs::write(&outside, b"GIF89a").unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    std::os::unix::fs::symlink(root, dir.join("escape-dir")).unwrap();
+    let nested = dir.join("escape-dir/outside.gif");
+    let invalid = root.join("not-an-image.png");
+    let large = root.join("large.gif");
+    fs::write(&invalid, b"text").unwrap();
+    fs::write(&large, b"GIF89a").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len((10 << 20) + 1)
+        .unwrap();
+    let tree = json!({"kind":"column","children":[
+        {"kind":"avatar","name":"头像","src":paths[0]},
+        {"kind":"chat_message","role":"assistant","sender":{"name":"发送者","avatar_src":paths[1]}},
+        {"kind":"textarea","action_id":"edit","value":"","completions":[{"trigger":"@",
+            "items":[{"label":"成员","value":"one","avatar_src":paths[2]}]}]},
+        {"kind":"chat_composer","input_key":"draft","action_id":"send","value":"","completions":[
+            {"trigger":"@","items":[{"label":"成员","value":"two","avatar_src":paths[3]}]}]},
+        {"kind":"avatar","name":"链接","src":link},
+        {"kind":"avatar","name":"越界","src":"../outside.gif"},
+        {"kind":"avatar","name":"目录链接","src":nested},
+        {"kind":"avatar","name":"文本","src":invalid},
+        {"kind":"avatar","name":"过大","src":large}
+    ]});
+    let render = |tree: Value| {
+        call(
+            &host,
+            "target",
+            "ui.render",
+            json!({"slot":"settings_section","root":tree}),
+        )
+    };
+    let read = |path: &Path| {
+        call(
+            &host,
+            "bridge",
+            "plugins.read_local_image",
+            json!({"plugin_id":"target","path":path}),
+        )
+    };
+    assert_eq!(read(&paths[0]).await["error"]["code"], "forbidden");
+    let result = render(tree).await;
+    assert_eq!(result["ok"], true, "{result}");
+    for path in &paths {
+        let reply = read(path).await;
+        assert_eq!(reply["result"]["mime_type"], "image/gif", "{reply}");
+    }
+    for path in [
+        &link,
+        &nested,
+        &outside,
+        &large,
+        Path::new("escape.gif"),
+        Path::new("../outside.gif"),
+    ] {
+        assert_eq!(read(path).await["error"]["code"], "forbidden");
+    }
+    assert_eq!(read(&invalid).await["error"]["code"], "invalid_params");
+    render(json!({"kind":"text","value":"已移除"})).await;
+    assert_eq!(read(&paths[0]).await["error"]["code"], "forbidden");
+    assert!(host.stop_all().await.is_empty());
+}
+
 #[tokio::test]
 async fn action_origin_controls_panel_dialog_and_large_image_delivery() {
     let tmp = tempfile::tempdir().unwrap();
@@ -433,7 +526,9 @@ for line in sys.stdin:
     if f.get('event')=='host.shutdown': break
     if f.get('event')!='ui.action': continue
     p=f['params']
-    if p['action_id']=='toggle':
+    if p['action_id']=='inspect':
+        result=p
+    elif p['action_id']=='toggle':
         before=request('app.get_state')
         opening=not before['right_panel']['open']
         request('ui.set_right_panel',open=opening,mode='docked')
@@ -477,6 +572,54 @@ for line in sys.stdin:
         )
         .unwrap()
     };
+    // 不提供 surface_id 仍是远端。伪造请求和载荷来源不能改变设备标记。
+    let changes = host.subscribe();
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.dispatch_action",
+        json!({
+            "plugin_id":"target", "action_id":"inspect", "source":"desktop", "slot":"right_panel",
+            "origin":"desktop", "payload":{"origin":"desktop", "value":42}
+        }),
+    )
+    .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        result(changes).await,
+        json!({
+            "action_id":"inspect", "source":"desktop", "slot":"right_panel",
+            "origin":"remote", "payload":{"origin":"remote","value":42}
+        })
+    );
+
+    // 同一插件交错接收不同设备的事件，标量载荷不改变形态。
+    let changes = host.subscribe();
+    host.dispatch_action_from(
+        "target",
+        "inspect",
+        json!("value"),
+        "slot",
+        Some(PluginSlot::RightPanel),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result(changes).await,
+        json!({
+            "action_id":"inspect", "source":"slot", "slot":"right_panel",
+            "origin":"desktop", "payload":"value"
+        })
+    );
+    let changes = host.subscribe();
+    action("inspect", "a", json!({"id":7})).await;
+    assert_eq!(
+        result(changes).await,
+        json!({
+            "action_id":"inspect", "source":"slot", "slot":null,
+            "origin":"remote", "payload":{"id":7}
+        })
+    );
     for (surface, opening) in [("a", true), ("b", true), ("a", false)] {
         let changes = host.subscribe();
         action("toggle", surface, Value::Null).await;

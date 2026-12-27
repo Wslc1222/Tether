@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 
 use gpui_kit::{
-    base::h_flex,
+    base::{h_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
         Icon, Sizable,
@@ -10,10 +10,64 @@ use gpui_kit::{
 };
 use serde_json::{json, Value};
 use tether_core::UserQuestionResponse;
-use tether_plugins::ui::{ChatAction, ChatComposer, ChatControl, UiNode};
+use tether_plugins::ui::{
+    AvatarShape, ChatAction, ChatComposer, ChatControl, CompletionItem, UiNode,
+};
 
 use super::{AppIcon, Palette, PluginInputKind, PluginRenderer, PluginWidgets};
 use crate::ui::chat::composer::{self, QuestionCard, QuestionDraft, QueueRow};
+
+pub(super) fn completion_avatar(
+    item: &CompletionItem,
+    workspace: Option<&Path>,
+    cx: &App,
+) -> Option<AnyElement> {
+    use crate::ui::avatar;
+    let tint = super::tone_color(item.tone.as_deref(), cx);
+    if item.avatar_src.is_none()
+        && item.avatar_seed.is_none()
+        && item.avatar_shape.is_none()
+        && item.avatar_variant.is_none()
+    {
+        return tint.map(|color| {
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(color)
+                .into_any_element()
+        });
+    }
+    let color = tint.unwrap_or(Palette::current(cx).accent);
+    let radius = avatar::radius(item.avatar_shape.unwrap_or(AvatarShape::Circle), 22);
+    let initials = avatar::initials(&item.label, true);
+    Some(
+        div()
+            .debug_selector(|| "completion-avatar".into())
+            .size(px(22.))
+            .flex_shrink_0()
+            .child(avatar::portrait(
+                item.avatar_src.as_deref(),
+                workspace,
+                item.avatar_seed.as_deref(),
+                item.avatar_variant,
+                radius,
+                move || {
+                    h_flex()
+                        .size_full()
+                        .justify_center()
+                        .rounded(radius)
+                        .bg(color.opacity(0.18))
+                        .text_color(color)
+                        .text_size(px(10.))
+                        .font_semibold()
+                        .child(initials.clone())
+                        .into_any_element()
+                },
+            ))
+            .into_any_element(),
+    )
+}
 
 pub(super) struct PluginQuestion {
     draft: Entity<QuestionDraft>,

@@ -1154,6 +1154,7 @@ impl PluginHost {
         Ok(())
     }
 
+    /// 仅供桌面宿主派发动作。source 描述控件，不决定设备来源。
     pub async fn dispatch_action_from(
         &self,
         plugin_id: &str,
@@ -1164,9 +1165,11 @@ impl PluginHost {
     ) -> Result<(), PluginHostError> {
         self.dispatch_action(
             plugin_id,
-            json!({"action_id":action_id.into(),"payload":payload,
-            "source":source.into(),"slot":slot}),
-            remote::ActionOrigin::Desktop,
+            action_id.into(),
+            payload,
+            source.into(),
+            slot,
+            None,
         )
         .await
     }
@@ -1174,9 +1177,25 @@ impl PluginHost {
     async fn dispatch_action(
         &self,
         plugin_id: &str,
-        params: Value,
-        origin: remote::ActionOrigin,
+        action_id: String,
+        mut payload: Value,
+        source: String,
+        slot: Option<PluginSlot>,
+        surface: Option<remote::Surface>,
     ) -> Result<(), PluginHostError> {
+        // 从本次派发的可信视口生成事件和回程路由，不读取客户端声明或上一次动作。
+        let (origin, route) = match surface {
+            Some(key) => {
+                if let Some(claim) = payload.get_mut("origin") {
+                    *claim = json!("remote");
+                }
+                ("remote", remote::ActionOrigin::Remote(key))
+            }
+            None => ("desktop", remote::ActionOrigin::Desktop),
+        };
+        let mut params =
+            json!({"action_id":action_id, "source":source, "slot":slot, "origin":origin});
+        params["payload"] = payload;
         self.ensure_started(plugin_id).await?;
         let plugin = self.plugin(plugin_id)?;
         let mut data = plugin.view.data.lock().unwrap();
@@ -1187,7 +1206,7 @@ impl PluginHost {
         if !rpc.try_notify("ui.action", params) {
             return Err(PluginHostError::QueueFull(plugin_id.into()));
         }
-        data.last_action_origin = origin;
+        data.last_action_origin = route;
         Ok(())
     }
 

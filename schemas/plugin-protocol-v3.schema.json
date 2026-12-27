@@ -1687,11 +1687,12 @@
             "type": "object",
             "properties": {
               "action_id": {"type": "string"},
+              "origin": {"enum": ["desktop", "remote"], "description": "由宿主根据当前动作的派发通道写入。仅 desktop 可作为桌面本机操作来源。source 和 payload 不可信。"},
               "payload": {"description": "插件定义的动作数据。拖放、图片提交等宿主载荷见 UiActionPayload。", "examples": [{"drag": {"task": "t1"}, "drop": {"lane": "done"}}, {"value": "", "trigger": "submit", "images": [{"media_type": "image/png", "data_base64": "AA=="}]}, {"inputs": {"draft": ""}, "input_images": {"draft": [{"media_type": "image/png", "data_base64": "AA=="}]}}]},
               "source": {"type": "string"},
               "slot": {"anyOf": [{"$ref": "#/$defs/Slot"}, {"type": "null"}]}
             },
-            "required": ["action_id", "payload", "source", "slot"]
+            "required": ["action_id", "payload", "source", "slot", "origin"]
           }
         }
       }
@@ -2993,7 +2994,11 @@
           "properties": {
             "kind": {"const": "avatar"},
             "name": {"type": "string"},
-            "size": {"type": ["string", "null"]},
+            "size": {"anyOf": [{"$ref": "#/$defs/AvatarSize"}, {"type": "null"}]},
+            "shape": {"anyOf": [{"$ref": "#/$defs/AvatarShape"}, {"type": "null"}]},
+            "src": {"type": ["string", "null"]},
+            "seed": {"type": ["string", "null"]},
+            "variant": {"anyOf": [{"$ref": "#/$defs/AvatarVariant"}, {"type": "null"}]},
             "tone": {"type": ["string", "null"], "description": "头像配色，可用 accent、success、bot、info、warning、danger、muted。"},
             "overlap": {"type": ["boolean", "null"], "description": "在横向排列中向前叠放头像并绘制分隔环，通常从第二个头像开始启用。"},
             "key": {"type": ["string", "null"]}
@@ -3552,10 +3557,17 @@
       "required": ["kind", "input_key", "value", "action_id"],
       "additionalProperties": false
     },
+    "AvatarSize": {"oneOf": [{"enum": ["xs", "sm", "md", "lg"]}, {"type": "integer", "minimum": 18, "maximum": 96}]},
+    "AvatarShape": {"enum": ["circle", "squircle"]},
+    "AvatarVariant": {"enum": ["face", "bauhaus", "pixel"]},
     "ChatMessageTone": {"type": "string", "enum": ["muted", "accent", "success", "warning", "danger", "info", "bot"]},
     "ChatMessageSender": {
       "type": "object",
       "properties": {
+        "avatar_shape": {"anyOf": [{"$ref": "#/$defs/AvatarShape"}, {"type": "null"}]},
+        "avatar_src": {"type": ["string", "null"]},
+        "avatar_seed": {"type": ["string", "null"]},
+        "avatar_variant": {"anyOf": [{"$ref": "#/$defs/AvatarVariant"}, {"type": "null"}]},
         "name": {"type": "string"},
         "avatar_tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
         "icon": {"type": ["string", "null"]},
@@ -3715,6 +3727,10 @@
     "CompletionItem": {
       "type": "object",
       "properties": {
+        "avatar_shape": {"anyOf": [{"$ref": "#/$defs/AvatarShape"}, {"type": "null"}]},
+        "avatar_src": {"type": ["string", "null"]},
+        "avatar_seed": {"type": ["string", "null"]},
+        "avatar_variant": {"anyOf": [{"$ref": "#/$defs/AvatarVariant"}, {"type": "null"}]},
         "value": {"type": "string"},
         "label": {"type": "string"},
         "detail": {"type": ["string", "null"]},
@@ -4228,7 +4244,7 @@
       "required": ["updated_at_ms"]
     },
     "UiActionPayload": {
-      "description": "协议内建载荷示例。普通 ui.action 仍可透传任意 JSON，包括同名字段。",
+      "description": "协议内建载荷示例。普通 ui.action 可透传任意 JSON。远端对象载荷已有的顶层 origin 会被宿主覆盖为 remote。",
       "anyOf": [
         {
           "type": "object",

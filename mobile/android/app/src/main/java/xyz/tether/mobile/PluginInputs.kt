@@ -1,5 +1,6 @@
 package xyz.tether.mobile
 
+import androidx.collection.LruCache
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -20,6 +21,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.*
 
 import android.graphics.BitmapFactory
@@ -92,21 +95,46 @@ private fun decodeImage(data: String): android.graphics.Bitmap? {
     return BitmapFactory.decodeByteArray(bytes,0,bytes.size,options)
 }
 
-private suspend fun MobilePlugins.localImage(key: PluginImageKey): android.graphics.Bitmap? {
-    images.get(key)?.let { return it }
-    // Compose 主线程持有请求表，多个缩略图共用同一次 RPC 和解码。
-    val result = imageRequests.getOrPut(key) {
-        scope.async(start = CoroutineStart.LAZY) {
-            val bitmap = runCatching {
-                val data = call("read_local_image",key.plugin) { put("path",key.path) }.jsonObject
-                withContext(Dispatchers.IO) { decodeImage(data.str("data_base64")) }
-            }.getOrNull()
-            if (bitmap != null) images.put(key,bitmap)
-            imageRequests.remove(key)
-            bitmap
+// 同一路径允许原地换图。到期时间从解码结束开始计算，所有同键订阅者共享一次刷新。
+internal const val PLUGIN_IMAGE_TTL_MS = 30_000L
+
+internal class PluginImageCache<T : Any>(
+    private val scope: CoroutineScope,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000L },
+    byteCount: (T) -> Int,
+) {
+    private data class Entry<T>(val image: T, val expiresAt: Long)
+    private val cache = object : LruCache<PluginImageKey, Entry<T>>(24 * 1024 * 1024) {
+        override fun sizeOf(key: PluginImageKey, value: Entry<T>) = byteCount(value.image)
+    }
+    private val requests = mutableMapOf<PluginImageKey, Deferred<Entry<T>?>>()
+
+    private fun fresh(key: PluginImageKey) = cache.get(key)?.takeIf { now() < it.expiresAt }
+
+    fun current(key: PluginImageKey) = fresh(key)?.image
+
+    fun watch(key: PluginImageKey, load: suspend () -> T?) = flow {
+        while (true) {
+            // 请求表由 Compose 主线程持有。共享任务属于宿主，不随单个头像离开而取消。
+            val entry = fresh(key) ?: requests.getOrPut(key) {
+                scope.async(start = CoroutineStart.LAZY) {
+                    val result = load()?.let { Entry(it, now() + PLUGIN_IMAGE_TTL_MS) }
+                    if (result != null) cache.put(key, result)
+                    requests.remove(key)
+                    result
+                }
+            }.await()
+            emit(entry?.image)
+            delay(if (entry == null) PLUGIN_IMAGE_TTL_MS else (entry.expiresAt - now()).coerceAtLeast(1))
         }
     }
-    return result.await()
+}
+
+internal fun MobilePlugins.localImage(key: PluginImageKey) = images.watch(key) {
+    runCatching {
+        val data = call("read_local_image", key.plugin) { put("path", key.path) }.jsonObject
+        withContext(Dispatchers.IO) { decodeImage(data.str("data_base64")) }
+    }.getOrNull()
 }
 
 @Composable
@@ -115,7 +143,7 @@ internal fun PluginUi.PluginImage(n: JsonObject) {
     val encoded = n.str("data_base64",n.str("data_url").substringAfter(','))
     val bitmap by produceState<android.graphics.Bitmap?>(null,cacheKey,encoded) {
         value = null
-        value = if (encoded.isEmpty()) host.localImage(cacheKey)
+        value = if (encoded.isEmpty()) host.localImage(cacheKey).first()
             else withContext(Dispatchers.IO) { runCatching { decodeImage(encoded) }.getOrNull() }
     }
     bitmap?.let { Image(it.asImageBitmap(),n.str("alt"),Modifier.sizeIn(maxWidth = 280.dp,maxHeight = 200.dp)) }
@@ -364,12 +392,20 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 192.dp),state = list) {
                     items(items.size) { i ->
                         val item = items[i]
-                        Text(item.str("label")+" "+item.str("badge")+" "+item.str("detail"),
+                        Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                                 .background(if (i == selected) palette.button else palette.insetBg)
                                 .clickable(role = Role.Button) { accept(item) }.padding(14.dp, 12.dp),
-                            color = if (i == selected) palette.accentFg else palette.textPrimary,
-                            style = MaterialTheme.typography.labelLarge)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (item.any { (field, value) -> field.startsWith("avatar_") && value != JsonNull }) {
+                                PluginAvatar(item, item.str("label"), 22, tone(item.str("tone", "accent")), "avatar_")
+                            }
+                            Text(item.str("label")+" "+item.str("badge")+" "+item.str("detail"),
+                                color = if (i == selected) palette.accentFg else palette.textPrimary,
+                                style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
             }

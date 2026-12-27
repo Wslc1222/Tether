@@ -907,7 +907,7 @@ fn main_header_frames_accept_render_patch_visibility_and_actions() {
         RpcFrame::event(
             "ui.action",
             json!({
-                "slot":"main_header","source":"slot","action_id":"quota","payload":null
+                "slot":"main_header","source":"slot","origin":"desktop","action_id":"quota","payload":null
             }),
         ),
     ] {
@@ -915,6 +915,15 @@ fn main_header_frames_accept_render_patch_visibility_and_actions() {
         frames.validate(&wire).unwrap();
         wire["params"]["slot"] = json!("header_tools");
         frames.validate(&wire).unwrap();
+        if wire["event"] == "ui.action" {
+            wire["params"]["origin"] = json!("remote");
+            frames.validate(&wire).unwrap();
+            wire["params"]["origin"] = json!("slot");
+            assert!(!frames.is_valid(&wire));
+            wire["params"].as_object_mut().unwrap().remove("origin");
+            assert!(!frames.is_valid(&wire));
+            wire["params"]["origin"] = json!("desktop");
+        }
         wire["params"]["slot"] = json!("main_toolbar");
         assert!(!frames.is_valid(&wire));
     }
@@ -1439,14 +1448,18 @@ fn frame_schema_validates_box_avatar_and_textarea_completions() {
     let frames = jsonschema::draft202012::new(&schema).unwrap();
     let nodes = [
         json!({"kind":"box", "children":[], "surface":"primary", "fit_content":true, "accent_bar":true}),
-        json!({"kind":"avatar", "name":"成员", "tone":"bot", "overlap":true}),
+        json!({"kind":"avatar", "name":"成员", "tone":"bot", "overlap":true,
+            "size":34,"shape":"squircle","src":"avatar.png","seed":"规划者","variant":"bauhaus"}),
         json!({"kind":"textarea", "value":"", "action_id":"edit", "borderless":true, "completions":[
             {"trigger":"@", "title":"成员", "items":[
-                {"value":"lead", "label":"负责人", "detail":"协调任务", "badge":"Lead", "tone":"accent"},
+                {"value":"lead", "label":"负责人", "detail":"协调任务", "badge":"Lead", "tone":"accent",
+                 "avatar_shape":"circle","avatar_src":"lead.png","avatar_seed":"lead","avatar_variant":"pixel"},
                 {"value":"reviewer", "label":"审查员"}
             ]},
             {"trigger":"/", "items":[{"value":"help", "label":"帮助"}]}
         ]}),
+        json!({"kind":"chat_message","role":"assistant","sender":{"name":"成员","icon":"bot",
+            "avatar_shape":"squircle","avatar_src":"/tmp/member.png","avatar_seed":"🚀协作","avatar_variant":"face"}}),
     ];
     let minimal_nodes = [
         json!({"kind":"box", "children":[]}),
@@ -1461,10 +1474,44 @@ fn frame_schema_validates_box_avatar_and_textarea_completions() {
         assert_eq!(serde_json::to_value(parsed).unwrap(), *node);
     }
 
+    for size in [
+        json!("xs"),
+        json!("sm"),
+        json!("md"),
+        json!("lg"),
+        json!(18),
+        json!(96),
+        Value::Null,
+    ] {
+        let node = json!({"kind":"avatar","name":"成员","size":size,"key":null,"overlap":null,
+            "tone":null,"shape":null,"src":null,"seed":null,"variant":null});
+        frames
+            .validate(&json!({"event":"ui.render", "params":{"slot":"main_view", "root":node}}))
+            .unwrap();
+        let parsed: UiNode = serde_json::from_value(node).unwrap();
+        let serialized = serde_json::to_value(parsed).unwrap();
+        assert_eq!(serialized["size"], size);
+        if size.is_null() {
+            assert_eq!(serialized, minimal_nodes[1]);
+        }
+    }
+
     for (index, field, value) in [
         (0, "/fit_content", json!("true")),
         (0, "/accent_bar", json!(1)),
         (1, "/tone", json!(true)),
+        (1, "/size", json!(17)),
+        (1, "/size", json!(97)),
+        (1, "/size", json!(22.5)),
+        (1, "/size", json!("22")),
+        (1, "/size", json!("xl")),
+        (1, "/size", json!(false)),
+        (1, "/size", json!({"xs":null})),
+        (1, "/shape", json!("square")),
+        (1, "/variant", json!("random")),
+        (2, "/completions/0/items/0/avatar_variant", json!("random")),
+        (3, "/sender/avatar_shape", json!("square")),
+        (3, "/sender/avatar_src", json!(false)),
         (2, "/borderless", json!("true")),
         (2, "/completions", json!({})),
         (2, "/completions/0", json!({"trigger":"@"})),

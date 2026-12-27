@@ -8,9 +8,11 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
+import avatars
 import mcp
 import ui
 from orchestrator import STREAM_FLUSH_INTERVAL, Orchestrator
@@ -88,6 +90,7 @@ class AgentGroupPlugin:
         self.archive = HistoryView()
         self.relay_page = 0
         self.canvas_page = 0
+        self.canvas_names = True
         self.decision_picks = {}
         self.surfaces = {}  # 按物理槽位记录入口，兼容桌面与远端分别挂载。
         self.panel_tab = "members"
@@ -153,6 +156,7 @@ class AgentGroupPlugin:
             raise SystemExit("需要 Tether 插件协议 v3")
         self.store = Store(params["data_dir"])
         self.store.recover()
+        self.clean_avatars()
         self.update_settings(params.get("settings", {}))
         snapshot = params["snapshot"]
         self.sessions = {item["id"]: item for item in snapshot["sessions"]}
@@ -710,7 +714,7 @@ class AgentGroupPlugin:
                 root = ui.build_view_options(
                     group, members, member_states, events, self.view_mode, self.member_filter, surface=slot,
                     threshold=rules["context_warn_percent"], archive=archive_body, runners=self.runners,
-                    relay_page=self.relay_page, canvas_page=self.canvas_page,
+                    relay_page=self.relay_page, canvas_page=self.canvas_page, show_names=self.canvas_names,
                 )
             else:
                 root = ui.build_right_panel(
@@ -945,7 +949,7 @@ class AgentGroupPlugin:
         if tab == "settings":
             group = self.store.get_group(self.group_id) if self.group_id else None
             if group:
-                self.panel_group_settings = {"workspace_id": group["workspace_id"]}
+                self.panel_group_settings = {"workspace_id": group["workspace_id"], "avatar": group["avatar"]}
         self.panel_revision += 1
 
     @staticmethod
@@ -954,11 +958,13 @@ class AgentGroupPlugin:
         default = runner.get("default_model")
         return models[0] if models and default not in models else default
 
-    def blank_member_form(self):
+    def blank_member_form(self, scope="member"):
         available = [runner for runner in self.runners.values() if runner["available"]]
         runner = next((item for item in available if item.get("detected_models")), available[0] if available else {})
         model = self.default_member_model(runner)
+        new_id = uuid.uuid4().hex
         return {
+            "new_id": new_id, "avatar": avatars.default(scope, new_id),
             "runner_id": runner.get("id"), "model": model,
             "thinking_level": ui.member_max_thinking_level(runner, model, None),
             "service_tier": None, "role_prompt": "",
@@ -998,10 +1004,69 @@ class AgentGroupPlugin:
             self.modal_template_form = {**template, "display_name": template["name"]}
         elif member is not None:
             self.modal_template_form = {key: member[key] for key in MEMBER_CONFIG_FIELDS}
-            self.modal_template_form["display_name"] = member["display_name"]
+            self.modal_template_form.update(display_name=member["display_name"], avatar=member["avatar"])
         else:
-            self.modal_template_form = self.blank_member_form()
+            self.modal_template_form = self.blank_member_form("template")
         self.modal_revision += 1
+
+    def clean_avatars(self):
+        try:
+            self.store.clean_avatars((self.panel_member_form, self.modal_template_form, self.panel_group_settings))
+        except OSError:
+            self.log("warning", "部分未使用的头像暂时无法清理")
+
+    def edit_avatar(self, action, slot, payload, origin):
+        def target():
+            if slot == "modal" and self.modal_kind == "templates":
+                return self.modal_template_form, self.modal_revision
+            if slot == "right_panel" and self.surfaces.get(slot) == "members":
+                form = self.panel_group_settings if self.panel_tab == "settings" else self.panel_member_form
+                return form, self.panel_revision
+            return None, None
+
+        form, revision = target()
+        if not form or payload.get("revision", revision) != revision:
+            return
+        avatar = form["avatar"]
+        # source 是控件来源，不能用客户端可指定的 slot 或 payload 判断设备。
+        if action == "avatar_pick" and origin != "desktop":
+            self.toast("请在桌面端选择本机图片", "warning")
+            return
+        form.pop("avatar_pick", None)
+        if action == "avatar_pick":
+            token = form["avatar_pick"] = object()
+            group_id = self.group_id
+
+            def picked(ok, result, error):
+                current, rev = target()
+                if (current is not form or rev != revision or self.group_id != group_id
+                        or form.get("avatar_pick") is not token):
+                    return
+                del form["avatar_pick"]
+                if not ok:
+                    self.toast(error.get("message", "无法选择头像图片"), "warning")
+                    return
+                if not result.get("paths"):
+                    return
+                try:
+                    src = self.store.import_avatar(result["paths"][0])
+                except (ValueError, OSError) as exc:
+                    self.toast(str(exc) if isinstance(exc, ValueError) else "无法读取或保存头像图片", "warning")
+                    return
+                form["avatar"] = {**avatar, "src": src}
+                self.group_changed()
+
+            self.rpc("ui.pick_path", {"files": True, "multiple": False, "prompt": "选择头像图片"}, picked)
+            return
+        if action == "avatar_variant":
+            if payload["value"] not in tuple(avatars.VARIANTS):
+                return
+            form["avatar"] = {"variant": payload["value"], "seed": avatar["seed"]}
+        elif action == "avatar_roll":
+            form["avatar"] = {"variant": avatar["variant"], "seed": uuid.uuid4().hex}
+        elif action == "avatar_restore":
+            form["avatar"] = {"variant": avatar["variant"], "seed": avatar["seed"]}
+        self.group_changed()
 
     def save_member(self, group_id, inputs):
         form = self.panel_member_form
@@ -1014,7 +1079,12 @@ class AgentGroupPlugin:
 
         changes = {key: form[key] for key in MEMBER_CONFIG_FIELDS}
         changes.update(display_name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
-        self.apply_member_changes(group_id, current, changes, from_panel=True)
+        if current and all(current[k] == v for k, v in changes.items()) and form["avatar"] != current["avatar"]:
+            self.store.update_member(member_id, avatar=form["avatar"])
+        else:
+            self.apply_member_changes(group_id, current, changes, from_panel=True,
+                                      avatar=form["avatar"], new_id=form.get("new_id"))
+        self.clean_avatars()
         if self.panel_member_form is form:
             self.panel_member_form = None
 
@@ -1053,7 +1123,7 @@ class AgentGroupPlugin:
 
         return changes
 
-    def apply_member_changes(self, group_id, current, patch, *, from_panel=False, strict_idle=False):
+    def apply_member_changes(self, group_id, current, patch, *, from_panel=False, strict_idle=False, avatar=None, new_id=None):
         changes = self.validate_member_selection(current, patch, from_panel=from_panel)
         sessions_reset = False
         if current:
@@ -1095,7 +1165,7 @@ class AgentGroupPlugin:
                     if (session_id := execution["session_id"]) in self.sessions:
                         session_updates.append(session_id)
 
-            member = self.store.update_member(member_id, delegation_updates=delegation_updates, **changes)
+            member = self.store.update_member(member_id, delegation_updates=delegation_updates, avatar=avatar, **changes)
             changed_fields = sorted(key for key in changes if member[key] != current[key])
             if not from_panel and not changed_fields:
                 return {"member": member, "changed_fields": [], "sessions_reset": False}
@@ -1115,7 +1185,7 @@ class AgentGroupPlugin:
                     self.panel_member_form = None
                     self.panel_revision += 1
         else:
-            member = self.store.add_member(group_id, **changes)
+            member = self.store.add_member(group_id, avatar=avatar, new_id=new_id, **changes)
             changed_fields = sorted(changes)
         self.sync_session_tags()
         self.group_changed(group_id)
@@ -1150,7 +1220,10 @@ class AgentGroupPlugin:
             if number < minimum or (maximum is not None and number > maximum):
                 raise ValueError(label)
             rules[key] = number
-        self.store.update_group(group_id, name=inputs["gs_name"], workspace_id=workspace_id, rules=rules)
+        self.store.update_group(group_id, name=inputs["gs_name"], workspace_id=workspace_id, rules=rules,
+                                avatar=settings.get("avatar"))
+        settings.pop("avatar_pick", None)
+        self.clean_avatars()
         self.sync_session_tags()
         mcp.register_resources(self)
         self.toast("群设置已保存", "success")
@@ -1274,6 +1347,9 @@ class AgentGroupPlugin:
         slot = params.get("slot")
         payload = params.get("payload") or {}
         if action == "close_right_panel" and slot == "right_panel":
+            for draft in (self.panel_member_form, self.panel_group_settings):
+                if draft:
+                    draft.pop("avatar_pick", None)
             self.rpc("ui.set_right_panel", {"open": False})
         elif action == "members":
             target_group_id = self.group_id
@@ -1349,6 +1425,8 @@ class AgentGroupPlugin:
         elif action == "switch_panel_tab" and slot == "right_panel":
             self.switch_panel_tab(payload["value"])
             self.group_changed()
+        elif action in ("avatar_variant", "avatar_roll", "avatar_restore", "avatar_pick"):
+            self.edit_avatar(action, slot, payload, params.get("origin"))
         elif action.startswith("mf_"):
             if slot == "modal" and self.modal_kind == "templates":
                 form = self.modal_template_form
@@ -1397,6 +1475,7 @@ class AgentGroupPlugin:
                 else:
                     def delete(_values):
                         self.store.delete_member_template(template["id"])
+                        self.clean_avatars()
                         self.group_changed()
 
                     self.show_dialog({
@@ -1422,9 +1501,10 @@ class AgentGroupPlugin:
                         raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
                 changes.update(name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
                 if template_id:
-                    self.store.update_member_template(template_id, **changes)
+                    self.store.update_member_template(template_id, avatar=form["avatar"], **changes)
                 else:
-                    self.store.create_member_template(**changes)
+                    self.store.create_member_template(avatar=form["avatar"], new_id=form.get("new_id"), **changes)
+                self.clean_avatars()
                 self.modal_template_form = None
             self.group_changed()
         elif self.group_id and payload.get("group_id", self.group_id) == self.group_id:
@@ -1470,6 +1550,10 @@ class AgentGroupPlugin:
                 return
             elif action == "more_archives":
                 self.archive.topic_limit += TOPICS_PAGE_SIZE
+                self.dirty_slots.update(("right_panel", "command_tab"))
+                return
+            elif action == "toggle_canvas_names" and slot in ("right_panel", "command_tab"):
+                self.canvas_names = not self.canvas_names
                 self.dirty_slots.update(("right_panel", "command_tab"))
                 return
             elif action == "canvas_page" and slot == "popover":
@@ -1554,6 +1638,7 @@ class AgentGroupPlugin:
                             ):
                                 raise ValueError("该成员已移除，或仍有会话在运行或等待处理")
                             self.store.remove_member(member["id"])
+                            self.clean_avatars()
                             self.orchestrator.member_changed(member["id"], group_id)
                             self.sync_session_tags()
                             self.group_changed(group_id)
@@ -1573,7 +1658,8 @@ class AgentGroupPlugin:
                 template = self.store.get_member_template(payload["template_id"])
                 if template is None:
                     raise ValueError("该模版已删除")
-                form.update({key: template[key] for key in MEMBER_CONFIG_FIELDS}, display_name=template["name"])
+                form.update({key: template[key] for key in MEMBER_CONFIG_FIELDS}, display_name=template["name"],
+                            avatar=template["avatar"])
                 form.pop("multi_limit", None)
                 self.panel_revision += 1
             elif action in ("open_history", "restore_archive"):
@@ -1813,6 +1899,10 @@ class AgentGroupPlugin:
                         self.surfaces.setdefault(slot, "members" if slot == "right_panel" else "view_options")
                     else:
                         self.surfaces.pop(slot, None)
+                        if slot == "right_panel":
+                            for draft in (self.panel_member_form, self.panel_group_settings):
+                                if draft:
+                                    draft.pop("avatar_pick", None)
                     self.dirty_slots.update(("header_tools", slot))
                 elif params["slot"] == "modal" and not params["visible"]:
                     self.reset_modal()

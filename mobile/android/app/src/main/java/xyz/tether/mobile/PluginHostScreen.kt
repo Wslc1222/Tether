@@ -4,7 +4,6 @@ package xyz.tether.mobile
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.ui.unit.Dp
-import android.util.LruCache
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -43,10 +42,7 @@ internal class MobilePlugins(
     val editors = PluginEditors()
     private val slots = mutableMapOf<PluginSlot, PluginUi>()
     var workspaceId by mutableStateOf<String?>(null)
-    val imageRequests = mutableMapOf<PluginImageKey,Deferred<Bitmap?>>()
-    val images = object : LruCache<PluginImageKey,Bitmap>(24 * 1024 * 1024) {
-        override fun sizeOf(key: PluginImageKey, value: Bitmap) = value.byteCount
-    }
+    val images = PluginImageCache<Bitmap>(scope) { it.byteCount }
 
     fun leave() = windows.leave()
 

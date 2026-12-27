@@ -2066,6 +2066,7 @@ class Orchestrator:
                 for item in executions:
                     self._pending_queue_resumes.pop(item["session_id"], None)
                 self.store.remove_member(member_id)
+                self.app.clean_avatars()
                 self.member_changed(member_id, group_id)
                 self.app.sync_session_tags()
                 self.app.group_changed(group_id)

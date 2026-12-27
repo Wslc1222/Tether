@@ -1,15 +1,23 @@
 """群聊的 GPUI 声明式界面，由 Tether 宿主渲染。"""
 
+import re
 from collections import Counter
 from datetime import datetime
-from math import hypot
+from heapq import heappop, heappush
+from itertools import pairwise
+from math import ceil, cos, dist, hypot, pi, sin
+from zlib import crc32
+
+import avatars
 
 from store import execution_key, execution_name, same_member_selection
-from zlib import crc32
 
 
 COMPOSER_KEY = "composer_input"
 CANVAS_PAGE_SIZE = 8
+CANVAS_NAME_WIDTH = 76
+CANVAS_NAME_HEIGHT = 18
+CANVAS_NAME_GAP = 5
 CARD_STYLE = {
     "bg": "$surface.elevated", "border_color": "$border.highlight", "border_width": 1,
     "radius": 12, "inner_highlight": True, "elevation": "card",
@@ -89,6 +97,37 @@ def _identity(member, sender_type="member"):
     return "muted", "成员", "message-square-code"
 
 
+def _portrait(item, name, size, tone, *, scope="member", overlap=False):
+    config = item.get("avatar") or avatars.default(scope, item.get("id", name))
+    return {"kind": "avatar", "name": name, "shape": "squircle", "size": size, "tone": tone,
+            **config, **({"overlap": True} if overlap else {})}
+
+
+def _sender_avatar(member, fallback_id):
+    config = member.get("avatar") or avatars.default("member", fallback_id)
+    return {"avatar_shape": "squircle", **{f"avatar_{key}": value for key, value in config.items()}}
+
+
+def _avatar_editor(form, revision):
+    payload = {"revision": revision}
+    options = [{"value": value, "label": label} for value, label in avatars.VARIANTS.items()]
+    config = form["avatar"]
+    controls = [
+        _row([
+            {"kind": "select", "key": "avatar-style", "action_id": "avatar_variant",
+             "options": options, "selected": config["variant"]},
+            _button("⚄", "avatar_roll", tooltip="随机换一个", payload=payload, size="sm", tone="ghost"),
+        ], gap="xs", wrap=False),
+        _button("选择本机图片", "avatar_pick", payload=payload, icon="image", icon_only=False, size="xs", tone="secondary"),
+    ]
+    if config.get("src"):
+        controls.append(_button("恢复随机头像", "avatar_restore", payload=payload, size="xs", tone="ghost"))
+    return _row([
+        _portrait(form, "头像预览", 64, "accent"),
+        {"kind": "column", "grow": True, "gap": "xs", "children": controls},
+    ], key="avatar-editor", wrap=False)
+
+
 def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, template_count, query=""):
     grouped = {}
     needle = query.strip().casefold()
@@ -142,8 +181,8 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
                 **({"surface": "accent", "tone": "accent"} if selected else {}),
                 "action_id": "select_group", "payload": {"group_id": group_id},
                 "children": [
-                    {"kind": "avatar", "name": group["name"], "size": "sm",
-                     "tone": IDENTITY_TONES[crc32(group_id.encode()) % len(IDENTITY_TONES)]},
+                    _portrait(group, group["name"], 32, IDENTITY_TONES[crc32(group_id.encode()) % len(IDENTITY_TONES)],
+                              scope="group"),
                     {"kind": "column", "grow": True, "gap": "xs", "children": [
                         _row([
                             {"kind": "box", "grow": True, "children": [_text(group["name"], "label", truncate=True)]},
@@ -192,7 +231,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
         if message["content"].strip():
             card["content"] = _display_content(message)
         if message["sender_name"] == "群聊看门狗":
-            card.update(appearance="warning", sender={"name": "群聊看门狗", "icon": "circle-alert"})
+            card.update(appearance="warning", sender={"name": "群聊看门狗", "icon": "circle-alert", "avatar_shape": "squircle"})
         return card
 
     group_payload = {"group_id": message["group_id"]}
@@ -247,6 +286,8 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     card.update(role="assistant", card_tone=tone, sender={
         "name": sender, "avatar_tone": tone, "icon": icon, "model": model, "badges": badges,
         "subtitle": " · ".join(filter(None, metadata)) or None,
+        **(_sender_avatar(member, message.get("sender_id") or sender) if sender_type == "member"
+           else {"avatar_shape": "squircle"}),
     })
     if session_id and (request_id := message.get("request_id")):
         card["source_turn"] = {"session_id": session_id, "request_id": request_id}
@@ -599,7 +640,128 @@ def _meter(percent, threshold, *, compact=False):
     }]}
 
 
-def _canvas_links(positions, events, members, states, selected, width, height, node_width, node_height, gap):
+def _segment_hits_box(a, b, box):
+    """分离轴测试：矩形的两条坐标轴和线段法线。擦边也视为相交。"""
+    x, y = a
+    u, v = b
+    left, top, right, bottom = box
+    if max(x, u) < left or min(x, u) > right or max(y, v) < top or min(y, v) > bottom:
+        return False
+    dx, dy = u - x, v - y
+    distance = abs(dx * (top + bottom - 2 * y) - dy * (left + right - 2 * x))
+    return distance <= abs(dx) * (bottom - top) + abs(dy) * (right - left)
+
+
+def _canvas_route(start, end, obstacles, width, height, size, names):
+    half = size / 2
+
+    def endpoint(x, y, cx, cy):
+        # 沿切线裁掉头像、选中外环及下方短名，预留箭尖间隙。
+        dx, dy = cx - x, cy - y
+        scale = (half + 6) / max(abs(dx), abs(dy))
+        if names and dy > 0:
+            below = (half + CANVAS_NAME_GAP + CANVAS_NAME_HEIGHT + 6) / dy
+            beside = (CANVAS_NAME_WIDTH / 2 + 3) / abs(dx) if dx else float("inf")
+            scale = max(scale, min(below, beside))
+        return x + dx * scale, y + dy * scale
+
+    x, y = start
+    tx, ty = end
+    dx, dy = tx - x, ty - y
+    distance = hypot(dx, dy)
+    best = None
+    shortest = float("inf")
+
+    def consider(points):
+        nonlocal best, shortest
+        # 间距较小时控制点可能已落入头像内，不能让端点回折或箭头倒指。
+        for (ox, oy), (ax, ay), (bx, by) in ((start, points[0], points[1]), (end, points[-1], points[-2])):
+            if (ax - ox) * (bx - ax) + (ay - oy) * (by - ay) <= 0:
+                return
+        length = sum(dist(a, b) for a, b in pairwise(points))
+        if length >= shortest or any(not (3 <= u <= width - 3 and 3 <= v <= height - 3) for u, v in points):
+            return
+        if any(_segment_hits_box(a, b, box) for a, b in pairwise(points) for box in obstacles):
+            return
+        best, shortest = points, length
+
+    consider([endpoint(*start, *end), endpoint(*end, *start)])
+    bend = min(.16 * distance, 42)
+    for amount in (bend, -bend, 56, -56, 92, -92, 112, -112):
+        cx = (x + tx) / 2 - dy / distance * amount
+        cy = (y + ty) / 2 + dx / distance * amount
+        ax, ay = endpoint(x, y, cx, cy)
+        bx, by = endpoint(tx, ty, cx, cy)
+        consider([[(1 - t)**2 * ax + 2 * t * (1 - t) * cx + t**2 * bx,
+                   (1 - t)**2 * ay + 2 * t * (1 - t) * cy + t**2 * by]
+                  for t in (0, .2, .4, .6, .8, 1)])
+
+    # 沿各障碍的上下沿、左右沿与画布四边找通道，折角处用两段线柔化转向。
+    for axis, extent in enumerate((width, height)):
+        if start[1 - axis] == end[1 - axis]:
+            continue
+        lanes = {4, extent - 4}
+        for box in obstacles:
+            lanes.update((box[axis] - 2, box[axis + 2] + 2))
+        for lane in sorted(lanes):
+            if not 3 <= lane <= extent - 3:
+                continue
+            p, q = ((lane, y), (lane, ty)) if axis == 0 else ((x, lane), (tx, lane))
+            if p == start or q == end:
+                continue
+            a, b = endpoint(*start, *p), endpoint(*end, *q)
+            if (lane - a[axis]) * (lane - start[axis]) <= 0 or (lane - b[axis]) * (lane - end[axis]) <= 0:
+                continue
+            consider(_smooth_route([a, p, q, b]))
+
+    if best is None:
+        # 中心节点到续排区有时要穿过多个通道。沿障碍外角建立可见路径，
+        # 用到终点的直线距离作下界，按总路程从短到长扩展。
+        corners = {(u, v) for left, top, right, bottom in obstacles
+                   for u in (left - 2, right + 2) for v in (top - 2, bottom + 2)
+                   if 3 <= u <= width - 3 and 3 <= v <= height - 3}
+        corners.add(end)
+        costs = {start: 0}
+        pending = [(distance, 0, [start])]
+        while pending:
+            _, cost, path = heappop(pending)
+            point = path[-1]
+            if cost > costs[point]:
+                continue
+            if point == end:
+                path[0] = endpoint(*start, *path[1])
+                path[-1] = endpoint(*end, *path[-2])
+                consider(_smooth_route(path))
+                consider(path)
+                break
+            for nxt in corners:
+                if point == start and nxt == end:
+                    continue
+                total = cost + dist(point, nxt)
+                if total >= costs.get(nxt, float("inf")):
+                    continue
+                if any(_segment_hits_box(point, nxt, box) for box in obstacles):
+                    continue
+                costs[nxt] = total
+                heappush(pending, (total + dist(nxt, end), total, [*path, nxt]))
+    return best
+
+
+def _smooth_route(points):
+    route = [points[0]]
+    for a, p, b in zip(points, points[1:], points[2:]):
+        x, y = p
+        before, after = dist(a, p), dist(b, p)
+        radius = min(8, before / 3, after / 3)
+        if not radius:
+            continue
+        u, v = (a[0] - x) * radius / before, (a[1] - y) * radius / before
+        s, t = (b[0] - x) * radius / after, (b[1] - y) * radius / after
+        route.extend([[x + u, y + v], [x + (u + s) / 4, y + (v + t) / 4], [x + s, y + t]])
+    return [*route, points[-1]]
+
+
+def _canvas_links(positions, events, members, states, selected, width, height, size, names):
     """按成员 ID 和并发槽位归并接力。卡片收起槽位时连到所属成员。"""
     aliases = {}
     edges = {}
@@ -629,142 +791,156 @@ def _canvas_links(positions, events, members, states, selected, width, height, n
             if source in positions and target in positions:
                 edges[source, target] = event["id"]
 
-    commands = []
+    if not events and members:
+        anchor = next((m for m in members if m["is_lead"]), members[0])
+        for member in members:
+            if member != anchor:
+                edges[anchor["id"], member["id"]] = None
+
+    # 整个节点（含可见短名）四周各留 4px 给描边及箭头。
+    rx = (max(size, CANVAS_NAME_WIDTH) if names else size) / 2 + 4
+    top = size / 2 + 4
+    bottom = top + (CANVAS_NAME_GAP + CANVAS_NAME_HEIGHT if names else 0)
+    boxes = {key: (x - rx, y - top, x + rx, y + bottom) for key, (x, y) in positions.items()}
+    related = {selected}
+    layers = [[]]
+    point_count = 0
     for (source, target), event_id in edges.items():
         direct = selected in (source, target)
+        if direct:
+            related.update((source, target))
         state = states.get(target, {})
         recent = event_id is not None and event_id == events[-1]["id"]
         color = "$border.hairline"
-        if state.get("status_hint") == "排队中":
+        if state.get("status") in ("queued", "waiting"):
             color = "$status.warning"
-        elif direct or recent or state.get("status") in ("running", "waiting"):
+        elif direct or recent or state.get("status") == "running":
             color = "$accent"
-        x, y = positions[source]
-        tx, ty = positions[target]
-        dx, dy = tx - x, ty - y
-        if abs(dy) > node_height + gap:
-            # 跨行先进入两行之间的留白，再沿左右 8px 安全边距绕行。
-            # 两端离左右等距时把往返线分到两侧。
-            direction = 1 if dy > 0 else -1
-            side = 1 if x + tx > width or (x + tx == width and dy > 0) else -1
-            rail = width - 4 if side > 0 else 4
-            x += side * node_width * .3
-            tx += side * node_width * .3
-            exit_y = y + direction * (node_height + gap) / 2
-            entry_y = ty - direction * (node_height + gap) / 2
-            y += direction * (node_height / 2 + 1)
-            ty -= direction * (node_height / 2 + 1)
-            points = [
-                [x, y], [x, exit_y], [rail - side * 5, exit_y], [rail, exit_y + direction * 5],
-                [rail, entry_y - direction * 5], [rail - side * 5, entry_y], [tx, entry_y], [tx, ty],
-            ]
-            ux, uy = 0, direction
-        else:
-            # 将箭尖停在目标矩形外，反向边采用相反的弯曲方向。
-            distance = hypot(dx, dy)
-            ux, uy = dx / distance, dy / distance
-            inset = 0.5 / max(abs(ux) / node_width, abs(uy) / node_height) + 1
-            x, y = x + ux * inset, y + uy * inset
-            tx, ty = tx - ux * inset, ty - uy * inset
-            bend = min(12, (distance - 2 * inset) * 0.12)
-            points = [
-                [x + (tx - x) * t - uy * bend * 4 * t * (1 - t),
-                 y + (ty - y) * t + ux * bend * 4 * t * (1 - t)]
-                for t in (0, .25, .5, .75, 1)
-            ]
+        obstacles = [box for key, box in boxes.items() if key not in (source, target)]
+        route = _canvas_route(positions[source], positions[target], obstacles, width, height, size, names)
+        if route is None:
+            continue
+        # 按实际点数分层，保证折线和对应箭头同层。
+        cost = len(route) + (3 if event_id is not None else 0)
+        if point_count + cost > 256:
+            layers.append([])
+            point_count = 0
+        point_count += cost
+        commands = layers[-1]
         opacity = .2 if selected and not direct else 1 if direct else .8
-        commands.append({"kind": "polyline", "points": points, "stroke": color,
+        commands.append({"kind": "polyline", "points": route, "stroke": color,
                          "stroke_width": 2 if direct else 1.5, "opacity": opacity})
-        commands.append({"kind": "polygon", "fill": color, "opacity": opacity, "points": [
-            [tx, ty], [tx - ux * 5 - uy * 3, ty - uy * 5 + ux * 3],
-            [tx - ux * 5 + uy * 3, ty - uy * 5 - ux * 3],
-        ]})
-    # 跨行线最多 8 点，箭头 3 点。每层 23 组，符合 Vector 总计 256 点的上限。
+        if event_id is not None:
+            tx, ty = route[-1]
+            dx, dy = tx - route[-2][0], ty - route[-2][1]
+            length = hypot(dx, dy)
+            ux, uy = dx / length, dy / length
+            commands.append({"kind": "polygon", "fill": color, "opacity": opacity, "points": [
+                [tx, ty], [tx - ux * 5 - uy * 3, ty - uy * 5 + ux * 3],
+                [tx - ux * 5 + uy * 3, ty - uy * 5 - ux * 3],
+            ]})
     return [{"kind": "vector", "key": f"canvas-links-{i}", "width": width, "height": height,
-             "commands": commands[i:i + 46], "node_style": {"position": "absolute", "top": 0, "left": 0}}
-            for i in range(0, max(1, len(commands)), 46)]
+             "commands": commands, "node_style": {"position": "absolute", "top": 0, "left": 0}}
+            for i, commands in enumerate(layers)], related
 
 
-def _canvas(group, members, states, events, selected, surface):
+def _canvas(group, members, states, events, selected, surface, show_names):
     compact = surface == "popover"
-    width, columns, node_height, gap = {
-        "popover": (316, 2, 44, 14), "right_panel": (360, 3, 50, 22), "command_tab": (720, 4, 60, 38),
+    names = show_names and not compact
+    width, base_height, size, capacity = {
+        "popover": (316, 262, 44, 7), "right_panel": (360, 376, 44, 8), "command_tab": (720, 440, 48, 12),
     }[surface]
-    lead = group["lead_member_id"]
-    if not lead:
-        columns = 2 if compact or surface == "right_panel" else 4
-    if not compact and len(members) <= 4 and all(m["max_concurrency"] == 1 for m in members):
-        columns = min(columns, 2)
-    node_width = (width - 16 - (columns - 1) * 16) // columns
-    levels = [[], [], []]
-    for member in members:
-        layer = 0 if member["is_lead"] else 2 if lead and _identity(member)[0] == "success" else 1
-        levels[layer].append((member, None))
-    rows = []
-    for level in levels:
-        for i in range(0, len(level), columns):
-            row = level[i:i + columns]
-            rows.append(row)
-            if not compact:
-                slots = [(m, s) for m, _ in row if m["max_concurrency"] > 1
-                         for s in range(1, m["max_concurrency"] + 1)
-                         if execution_key(m["id"], s) in states]
-                rows.extend(slots[j:j + columns] for j in range(0, len(slots), columns))
-    height = 16 + max(1, len(rows)) * (node_height + gap) - gap
+    entries = []
+    for member in sorted(members, key=lambda m: not m["is_lead"]):
+        slots = [] if compact or member["max_concurrency"] == 1 else [
+            (member, slot) for slot in range(1, member["max_concurrency"] + 1)
+            if execution_key(member["id"], slot) in states
+        ]
+        if entries and len(slots) > 1:
+            entries.append(slots.pop(0))
+        entries.append((member, None))
+        entries.extend(slots)
+
+    # 以 Lead（无 Lead 时第一位成员）为圆心。超出一圈的并发槽位在下方续排。
+    columns = width // 90
+    orbit = min(capacity, len(entries) - 1)
+    height = base_height + 90 * ceil((len(entries) - 1 - orbit) / columns)
     positions = {}
+    for i, (member, slot) in enumerate(entries):
+        if i == 0:
+            x, y = width / 2, base_height * .49
+        elif i <= orbit:
+            angle = pi + (i - 1) * 2 * pi / orbit
+            x, y = width * (.5 + .36 * cos(angle)), base_height * (.49 + .36 * sin(angle))
+        else:
+            row, col = divmod(i - orbit - 1, columns)
+            x, y = (col + .5) * width / columns, base_height + row * 90 + 35
+        positions[execution_key(member["id"], slot)] = (round(x), round(y))
+    if selected not in positions:
+        selected = None
+    links, related = _canvas_links(positions, events, members, states, selected, width, height, size, names)
     nodes = []
     group_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
-    for row_index, row in enumerate(rows):
-        for index, (member, slot) in enumerate(row):
-            mid = member["id"]
-            key = execution_key(mid, slot)
-            name = execution_name(member, slot)
-            state = states.get(key, {})
-            status = state.get("status", "idle")
-            hint = state.get("status_hint") or "待命"
-            tone = {"running": "info", "waiting": "warning", "queued": "warning", "failed": "danger"}.get(status, "muted")
-            percent = state.get("context_percent")
-            label = f"{percent:.0f}%" if percent is not None else hint
-            left = (width - len(row) * (node_width + 16) + 16) // 2 + index * (node_width + 16)
-            top = 8 + row_index * (node_height + gap)
-            positions[key] = (left + node_width / 2, top + node_height / 2)
-            target = {**group_payload, "member_id": mid}
+    for member, slot in entries:
+        mid = member["id"]
+        key = execution_key(mid, slot)
+        x, y = positions[key]
+        name = execution_name(member, slot)
+        tint, role, _ = _identity(member)
+        state = states.get(key, {})
+        status = state.get("status", "idle")
+        hint = state.get("status_hint") or "待命"
+        percent = state.get("context_percent")
+        usage = "暂无" if percent is None else f"{percent:.0f}%"
+        target = {**group_payload, "member_id": mid}
+        if slot:
+            target["instance_slot"] = slot
+            role = f"槽位 {slot}"
+        action = "filter_member"
+        if not events:
+            action = "mention_member"
+        elif compact and member["is_lead"]:
+            action = "set_view_mode"
+            target["value"] = "all" if key == selected else "main"
+        tooltip = f"{name} · {role} · {hint} · 上下文 {usage}"
+        if not events:
+            tooltip += f" · 点击提及 @{name}"
+        style = {"position": "absolute", "left": x - size // 2, "top": y - size // 2,
+                 "width": size, "height": size, "radius": 12, "overflow": "visible",
+                 "flex_shrink": 0, "hover": {"opacity": 1, "elevation": "raised"}}
+        children = [_portrait(member, name, size, tint)]
+        if selected and key not in related:
+            style["opacity"] = .24
+        if key == selected:
+            children.append({"kind": "box", "key": f"canvas-ring-{key}", "children": [],
+                             "node_style": {"position": "absolute", "top": -5, "left": -5,
+                                            "width": size + 10, "min_width": size + 10, "height": size + 10,
+                                            "border_width": 2, "border_color": "$accent", "radius": 17}})
+        if slot:
+            children.append({"kind": "box", "key": f"slot-badge-{key}", "align": "center", "justify": "center",
+                             "node_style": {"position": "absolute", "top": -5, "right": -5,
+                                            "width": 17, "height": 17, "radius": 6, "bg": "$accent"},
+                             "children": [_text(str(slot), "caption", "on_primary")]})
+        tone = {"running": "info", "waiting": "warning", "queued": "warning", "failed": "danger"}.get(status)
+        if tone:
+            children.append({"kind": "box", "align": "center", "justify": "center",
+                             "node_style": {"position": "absolute", "right": -3, "bottom": -3,
+                                            "width": 14, "height": 14, "radius": 7, "bg": "$surface.inset"},
+                             "children": [{"kind": "dot", "tone": tone, "size": 10, "pulse": status == "running"}]})
+        if names:
+            short = re.sub(r"执行者$", "", member["display_name"])
+            short = re.sub(r"原型设计者-neon$", " Neon", short, flags=re.I)
+            short = re.sub(r"原型设计者$", "设计", short).replace("方案审核者", "审核者") or member["display_name"]
             if slot:
-                target["instance_slot"] = slot
-            action = "filter_member"
-            if not events:
-                action = "mention_member"
-            elif member["is_lead"] and not slot:
-                action = "set_view_mode"
-                target["value"] = "all" if key == selected else "main"
-            short_name = name
-            if slot:
-                base = member["display_name"]
-                short_name = f"{_preview(base, 6 if base.isascii() else 3)}-{slot}"
-            tooltip = f"{'提及' if not events else '查看'} {name} · {hint}"
-            dimmed = selected is not None and key != selected
-            nodes.append({
-                "kind": "box", "key": f"filter-member-{key}", "action_id": action, "payload": target,
-                "direction": "row", "gap": "xs", "align": "center",
-                "tooltip": f"{tooltip} · {label}" if percent is not None else tooltip,
-                "node_style": {**CARD_STYLE, "position": "absolute", "left": left, "top": top,
-                               "width": node_width, "height": node_height, "padding": [2, 6],
-                               "hover": {"border_color": "$accent"},
-                               **({"bg": "$surface.island", "border_color": "$border.hairline",
-                                   "text_color": "$text.secondary", "elevation": "none",
-                                   "inner_highlight": False} if dimmed else {}),
-                               **({"bg": "$tint.selected", "border_color": "$accent"} if key == selected else {})},
-                "children": [
-                    {"kind": "avatar", "name": name, "size": "xs",
-                     "tone": "muted" if dimmed else _identity(member)[0]},
-                    {"kind": "column", "grow": True, "gap": "none", "children": [
-                        _text(short_name, "label", truncate=True),
-                        _row([{"kind": "dot", "tone": tone, "pulse": status == "running", "size": 5},
-                              _text(label, "caption", "muted", truncate=True)], gap="xs", wrap=False),
-                    ]},
-                ],
-            })
-    links = _canvas_links(positions, events, members, states, selected, width, height, node_width, node_height, gap)
+                short = f"{_preview(short, 6 if short.isascii() else 3)}-{slot}"
+            children.append({"kind": "box", "key": f"canvas-name-{key}", "align": "center", "justify": "center",
+                             "node_style": {"position": "absolute", "top": size + CANVAS_NAME_GAP,
+                                            "left": (size - CANVAS_NAME_WIDTH) // 2,
+                                            "width": CANVAS_NAME_WIDTH, "min_width": CANVAS_NAME_WIDTH,
+                                            "height": CANVAS_NAME_HEIGHT, "radius": 5, "bg": "$surface.inset"},
+                             "children": [_text(short, "caption", align="center", truncate=True)]})
+        nodes.append({"kind": "box", "key": f"filter-member-{key}", "action_id": action, "payload": target,
+                      "tooltip": tooltip, "node_style": style, "children": children})
     # 矢量、空白点击层、成员依次叠放。复位动作不挂在任何可点击节点的祖先上。
     reset = {"kind": "box", "key": "canvas-background", "action_id": "set_view_mode",
              "payload": {**group_payload, "value": "all"}, "children": [],
@@ -906,7 +1082,7 @@ def build_archive_list(group, history, archives, senders, archive_count):
 
 
 def build_view_options(group, members, states, events, view_mode, member_filter, *, surface,
-                       threshold, archive, relay_page, canvas_page=0, runners=None):
+                       threshold, archive, relay_page, canvas_page=0, runners=None, show_names=True):
     compact = surface == "popover"
     tab = surface == "command_tab"
     controls = []
@@ -940,7 +1116,7 @@ def build_view_options(group, members, states, events, view_mode, member_filter,
                     _button("下一页", "canvas_page", key="canvas-next", icon="arrow-right", size="xs",
                             tone="ghost", disabled=page == pages - 1, payload={**payload, "page": page + 1}),
                 ], gap="none", justify="center", wrap=False))
-        controls.append(_canvas(group, displayed, states, events, selected_key, surface))
+        controls.append(_canvas(group, displayed, states, events, selected_key, surface, show_names))
     else:
         controls.append(_text("在群聊成员与设置中添加成员", "caption", "muted"))
     if compact:
@@ -951,6 +1127,8 @@ def build_view_options(group, members, states, events, view_mode, member_filter,
     if view_mode != "all" or member_filter:
         heading.append(_button("复位", "set_view_mode", payload=reset, icon="rotate-cw", icon_only=False,
                                size="xs", tone="ghost"))
+    heading.append(_button("隐藏短名" if show_names else "显示短名", "toggle_canvas_names", payload=payload,
+                           size="xs", tone="ghost"))
     heading.append(_button("收回面板" if tab else "在标签页展开", "expand_surface",
                            payload={**payload, "entry_id": "view_options"},
                            icon="panel-right" if tab else "maximize-2", size="xs", tone="ghost"))
@@ -989,7 +1167,7 @@ def build_view_options(group, members, states, events, view_mode, member_filter,
         ) if aggregate else bool(state.get("session_id"))
         detail = [
             _row([
-                {"kind": "avatar", "name": name, "size": "xs", "tone": tone},
+                _portrait(member, name, 28, tone),
                 {"kind": "box", "grow": True, "children": [_text(name, "label", truncate=True)]},
                 {"kind": "badge", "label": f"槽位 {slot}" if slot else role, "tone": tone},
                 _button("返回摘要", "set_view_mode", payload=reset, icon="close", icon_only=False,
@@ -1146,8 +1324,7 @@ def build_header_tools(group, members, *, active, view_active, members_active, v
     overview = []
     if members:
         overview.append(_row([
-            {"kind": "avatar", "name": member["display_name"], "size": "xs", "tone": _identity(member)[0],
-             **({"overlap": True} if index else {})}
+            _portrait(member, member["display_name"], 18, _identity(member)[0], overlap=index > 0)
             for index, member in enumerate(members[:3])
         ], gap="none", wrap=False))
     overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
@@ -1257,7 +1434,7 @@ def build_main_view(
             empty = [_text(f"{name} 暂无本话题消息", "title", align="center")]
         elif members:
             empty = [
-                {"kind": "avatar", "name": group["name"], "size": "lg", "tone": "accent"},
+                _portrait(group, group["name"], 64, "accent", scope="group"),
                 _text(group["name"], "title", align="center"),
             ]
             if group.get("description"):
@@ -1275,7 +1452,7 @@ def build_main_view(
                     "fit_content": True, "padding_x": "sm", "padding_y": "xs", "border": False,
                     "node_style": {"bg": "$tint.soft", "hover": {"bg": "$tint.selected"}},
                     "children": [
-                        {"kind": "avatar", "name": name, "size": "xs", "tone": tone},
+                        _portrait(member, name, 20, tone),
                         _text(f"@{name}", "label", tone), _text(f"· {detail}", "caption", "muted"),
                     ],
                 })
@@ -1285,6 +1462,7 @@ def build_main_view(
             ])
         else:
             empty = [
+                _portrait(group, group["name"], 64, "accent", scope="group"),
                 _text("还没有消息", "title", align="center"),
                 _text("在右侧面板添加成员后，即可发起协作。", "caption", "muted", align="center"),
             ]
@@ -1368,6 +1546,7 @@ def build_main_view(
         for member in members:
             model = member_states.get(member["id"], {}).get("model") or member.get("model")
             item = {"value": member["display_name"], "label": member["display_name"], "tone": _identity(member)[0]}
+            item.update(_sender_avatar(member, member["id"]))
             details = [model] if model else []
             maximum = member.get("max_concurrency", 1)
             if maximum > 1:
@@ -1385,8 +1564,9 @@ def build_main_view(
                     name = execution_name(instance, slot)
                     state = member_states.get(execution_key(instance["id"], slot), {})
                     items.append({"value": name, "label": name, "tone": _identity(instance)[0],
-                                  "detail": state.get("status_hint") or "已有会话"})
-        items.append({"value": "all", "label": "全体成员", "detail": f"依次通知 {len(members)} 位成员"})
+                                  "detail": state.get("status_hint") or "已有会话", **_sender_avatar(member, member["id"])})
+        items.append({"value": "all", "label": "全体成员", "detail": f"依次通知 {len(members)} 位成员",
+                      **_sender_avatar(group, group["id"])})
         composer["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
     children = []
@@ -1549,12 +1729,17 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
             "kind": "column", "key": "member-template-picker", "gap": "xs", "children": [
                 _row([_text("从模版选择", "label"), manage], justify="between") if templates else manage,
                 _row([
-                    _button(item["name"], "apply_member_template", tone="secondary", size="xs",
-                            key=f"apply-template-{item['id']}", payload={**payload, "template_id": item["id"]})
+                    {"kind": "box", "key": f"apply-template-{item['id']}", "action_id": "apply_member_template",
+                     "payload": {**payload, "template_id": item["id"]}, "direction": "row", "align": "center",
+                     "gap": "xs", "padding": "xs", "radius": "md", "fit_content": True,
+                     "node_style": {"bg": "$tint.soft", "hover": {"bg": "$tint.selected"}},
+                     "children": [_portrait(item, item["name"], 18, "accent", scope="template"),
+                                  _text(item["name"], "caption", truncate=True)]}
                     for item in templates
                 ], gap="xs"),
             ],
         })
+    fields.append(_avatar_editor(form, revision))
     # Input 用 action_id 切换编辑对象，普通重渲染继续保留宿主输入缓存。
     fields.append(_field(name_label, {
         "kind": "input", "key": "mf_display_name", "label": name_label,
@@ -1623,6 +1808,9 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
     can_save = not missing_maximum and (same_config or not missing_service_tier and (
         bool(runner_id) if template else available and (same_runner_model or not missing_model)
     ))
+    if not template and same_config and form["avatar"] != saved["avatar"]:
+        # 老成员可能未指定最大思考档位，纯展示变更不要求补齐执行配置。
+        can_save = True
     footer = _row([
         *actions,
         _button("取消", cancel_action, payload=payload, tone="ghost"),
@@ -1642,6 +1830,7 @@ def _build_group_settings(group, workspaces, draft, revision, archive_count):
         workspace_options.insert(0, {"value": workspace_id, "label": "当前工作区已移除"})
     basic = [
         _text("基本信息与工作区", "label"),
+        _avatar_editor(draft, revision),
         _field("群名", {"kind": "input", "key": "gs_name", "label": "群名", "value": group["name"],
                         "action_id": f"gs_text_{revision}"}),
         _field("绑定工作区", {
@@ -1785,7 +1974,7 @@ def build_right_panel(
             ], justify="between", wrap=False))
 
         heading = [
-            {"kind": "avatar", "name": name, "size": "xs", "tone": tone},
+            _portrait(member, name, 28, tone),
             {"kind": "box", "grow": True, "children": [_text(name, "label", truncate=True)]},
             {"kind": "badge", "label": role, "tone": tone},
             _button("@", "mention_member", payload=payload, tooltip=f"提及 @{name}", tone="ghost", size="xs"),
@@ -1856,7 +2045,8 @@ def build_templates_modal(templates, runners, form, revision):
         cards.append({
             "kind": "box", "node_style": CARD_STYLE, "key": f"panel-template-{template_id}", "surface": "surface", "border": True,
             "radius": "lg", "padding": "sm", "gap": "xs", "children": [
-                _text(template["name"], "label", truncate=True),
+                _row([_portrait(template, template["name"], 28, "accent", scope="template"),
+                      _text(template["name"], "label", truncate=True)], wrap=False),
                 _text(" · ".join(details), "mono", "muted", max_lines=2),
                 _row(tags, gap="xs"),
                 *([_text(_preview(template["role_prompt"]), "caption", "muted", max_lines=2)]

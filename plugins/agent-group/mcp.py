@@ -441,7 +441,19 @@ def register_resources(app):
     app.rpc("mcp.register_resources", {"resources": resources})
 
 
+def _without_avatars(result):
+    # 展示配置（尤其 Mac 本机图片路径）不属于模型可编排的成员执行配置。
+    for key in ("member", "group"):
+        if key in result:
+            result[key].pop("avatar", None)
+    for key in ("members", "groups"):
+        for record in result.get(key, ()):
+            record.pop("avatar", None)
+    return result
+
+
 def _tool_result(result):
+    _without_avatars(result)
     return {
         "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
         "structured_content": result,
@@ -1129,7 +1141,7 @@ def call_tool(app, params, reply=None):
 def read_resource(app, params):
     uri = params["uri"]
     if uri == GROUPS_URI:
-        result = {"groups": app.store.list_groups()}
+        result = _without_avatars({"groups": app.store.list_groups()})
     elif uri.startswith(GROUP_URI_PREFIX) and uri.endswith("/summary"):
         group_id = uri[len(GROUP_URI_PREFIX):-len("/summary")]
         group = app.store.get_group(group_id)

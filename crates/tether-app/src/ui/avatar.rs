@@ -1,0 +1,470 @@
+//! 桌面插件共享头像。矢量坐标和取样顺序与 agent-group-v2/js/avatars.js 一致。
+use std::{
+    fmt::Write,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::SystemTime,
+};
+
+use gpui_kit::*;
+use tether_plugins::ui::{AvatarShape, AvatarVariant};
+
+use super::markdown::RenderCache;
+
+pub(super) fn radius(shape: AvatarShape, size: u8) -> Pixels {
+    if shape == AvatarShape::Circle {
+        return px(f32::from(size) / 2.);
+    }
+    px(match size {
+        18 => 5.,
+        22 => 6.,
+        28 => 8.,
+        34 => 10.,
+        44 => 12.,
+        64 => 16.,
+        _ => (f32::from(size) * 0.26).round(),
+    })
+}
+
+pub(super) fn initials(name: &str, small: bool) -> String {
+    let mut words = name.split_whitespace();
+    let mut first_word = words.next().unwrap_or_default().chars();
+    let first = first_word.next();
+    let second = words
+        .next()
+        .and_then(|word| word.chars().next())
+        .or_else(|| first_word.next());
+    first
+        .into_iter()
+        .chain(second.filter(|ch| !small || (first.is_some_and(|c| c.is_ascii()) && ch.is_ascii())))
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+fn fnv1a(seed: &str) -> u32 {
+    seed.bytes().fold(0x811c9dc5, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x01000193)
+    })
+}
+
+struct Mulberry32(u32);
+
+impl Mulberry32 {
+    fn next(&mut self) -> u32 {
+        self.0 = self.0.wrapping_add(0x6d2b79f5);
+        let h = self.0;
+        let mut t = (h ^ (h >> 15)).wrapping_mul(1 | h);
+        t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t));
+        t ^ (t >> 14)
+    }
+
+    fn pick(&mut self, n: u32) -> usize {
+        ((u64::from(self.next()) * u64::from(n)) >> 32) as usize
+    }
+}
+
+const COLORS: [(&str, &str); 12] = [
+    ("#b9afff", "#8877ee"),
+    ("#ffbc90", "#ff855e"),
+    ("#85dfc7", "#3ebca5"),
+    ("#ffacc8", "#f771a3"),
+    ("#ffda78", "#f5a93b"),
+    ("#99caff", "#5c99ee"),
+    ("#bfdf88", "#8fc053"),
+    ("#ffa99d", "#fa736a"),
+    ("#8bdce8", "#42b6ce"),
+    ("#e6b0f4", "#c87ee0"),
+    ("#c1caff", "#8698f6"),
+    ("#f6c9a8", "#da937e"),
+];
+const BAUHAUS: [[&str; 4]; 6] = [
+    ["#484ac7", "#ff9c69", "#ffda84", "#242546"],
+    ["#126d66", "#ffc451", "#ff917b", "#143744"],
+    ["#e76449", "#112c50", "#89c5fa", "#ffc449"],
+    ["#8b65cb", "#f9afc6", "#f29445", "#342443"],
+    ["#1143a2", "#54c7bb", "#fec25d", "#163357"],
+    ["#262342", "#ef6d92", "#b79def", "#466edb"],
+];
+const INK: &str = "#242039";
+
+fn rect(x: i32, y: i32, w: i32, h: i32, r: i32, color: &str) -> String {
+    format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" fill="{color}"/>"#)
+}
+
+fn dot(x: i32, y: i32, r: f32, color: &str) -> String {
+    format!(r#"<circle cx="{x}" cy="{y}" r="{r}" fill="{color}"/>"#)
+}
+
+fn shape(d: &str, color: &str) -> String {
+    format!(r#"<path d="{d}" fill="{color}"/>"#)
+}
+
+fn line(d: &str, w: u8) -> String {
+    format!(
+        r#"<path d="{d}" stroke="{INK}" fill="none" stroke-linecap="round" stroke-width="{w}"/>"#
+    )
+}
+
+fn art(seed: &str, variant: AvatarVariant) -> String {
+    let mut rng = Mulberry32(fnv1a(seed));
+    // 包豪斯也必须先消费一次基础配色。
+    let (base, accent) = COLORS[rng.pick(12)];
+    let mut svg = rect(
+        0,
+        0,
+        64,
+        64,
+        0,
+        if variant == AvatarVariant::Bauhaus {
+            "#fff1d8"
+        } else {
+            base
+        },
+    );
+    match variant {
+        AvatarVariant::Pixel => {
+            for y in 0..5 {
+                for x in 0..3 {
+                    let v = rng.pick(10);
+                    if v < 4 {
+                        continue;
+                    }
+                    let color = if v == 9 { "#fff" } else { INK };
+                    svg += &rect(7 + x * 10, 7 + y * 10, 10, 10, 2, color);
+                    if x != 2 {
+                        svg += &rect(7 + (4 - x) * 10, 7 + y * 10, 10, 10, 2, color);
+                    }
+                }
+            }
+        }
+        AvatarVariant::Bauhaus => {
+            let [a, b, c, d] = BAUHAUS[rng.pick(6)];
+            for (x, y, color, other) in [(0, 0, a, c), (32, 0, b, d), (0, 32, d, b), (32, 32, c, a)]
+            {
+                let angle = 90 * rng.pick(4);
+                let tile = match rng.pick(6) {
+                    0 => shape("M0 0H32A32 32 0 0 1 0 32Z", color),
+                    1 => rect(0, 0, 32, 32, 0, color) + &dot(16, 16, 10., other),
+                    2 => dot(16, 16, 16., color),
+                    3 => shape("M0 0H32V32Z", color) + &shape("M0 0V32H32Z", other),
+                    4 => rect(0, 0, 16, 32, 0, color) + &shape("M16 0A16 16 0 0 1 16 32Z", other),
+                    _ => {
+                        rect(0, 0, 32, 32, 0, color)
+                            + &shape("M0 32A32 32 0 0 1 32 0V14A18 18 0 0 0 14 32Z", other)
+                    }
+                };
+                write!(
+                    svg,
+                    r#"<g transform="translate({x} {y}) rotate({angle} 16 16)">{tile}</g>"#
+                )
+                .unwrap();
+            }
+        }
+        AvatarVariant::Face => {
+            let decor = match rng.pick(8) {
+                0 => dot(6, 2, 21., accent) + &dot(59, 65, 19., accent),
+                1 => shape("M0 0H64V12L44 22L31 10L19 21L0 13Z", accent),
+                2 => dot(17, 5, 14., accent) + &dot(43, 0, 17., accent) + &dot(64, 8, 14., accent),
+                3 => shape("M0 0H44L0 25ZM64 64H21L64 41Z", accent),
+                4 => dot(32, 57, 39., accent),
+                5 => rect(0, 0, 64, 13, 0, accent) + &dot(52, 13, 6., "#fff7df"),
+                6 => dot(7, 7, 12., accent) + &dot(57, 7, 12., accent),
+                _ => dot(60, 6, 24., accent),
+            };
+            let angle = rng.pick(23) as i32 - 11;
+            let shift = rng.pick(7) as i32 - 3;
+            let gap = 10 + rng.pick(5);
+            let eye = match rng.pick(7) {
+                0 => format!(
+                    r#"<rect x="-3.5" y="-6" width="7" height="12" rx="3.5" fill="{INK}"/>"#
+                ),
+                1 => dot(0, 0, 4.5, INK),
+                2 => line("M-5 1A5 5 0 0 1 5 1", 4),
+                3 => line("M-5 0H5", 4),
+                4 => dot(0, 0, 8., "#fff") + &dot(2, 1, 4.5, INK),
+                5 => dot(0, 0, 6., INK) + &dot(-2, -2, 2., "white"),
+                _ => line("M-4 -4L4 0L-4 4", 4),
+            };
+            let right = if rng.pick(6) == 0 {
+                line("M-5 0H5", 4)
+            } else {
+                eye.clone()
+            };
+            let mouth = match rng.pick(6) {
+                0 => line("M24 43A9 9 0 0 0 40 43", 4),
+                1 => line("M28 45H36", 4),
+                2 => shape("M23 42H41A9 9 0 0 1 23 42Z", INK),
+                3 => dot(32, 45, 4.5, INK),
+                4 => line("M26 46A9 9 0 0 0 38 42", 4),
+                _ => line("M24 43a4 4 0 0 0 8 0a4 4 0 0 0 8 0", 3),
+            };
+            let blush = if rng.pick(3) == 0 {
+                dot(11, 41, 4., "#ff8881") + &dot(53, 41, 4., "#ff8881")
+            } else {
+                String::new()
+            };
+            write!(
+                svg,
+                r#"{decor}<g transform="translate({shift} 0) rotate({angle} 32 32)">
+    <g transform="translate({} 31)">{eye}</g>
+    <g transform="translate({} 31) scale(-1 1)">{right}</g>
+    {mouth}{blush}</g>"#,
+                32 - gap,
+                32 + gap
+            )
+            .unwrap();
+        }
+    }
+    svg
+}
+
+fn generated_image(seed: &str, variant: AvatarVariant) -> Image {
+    let art = art(seed, variant);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">{art}</svg>"#
+    );
+    Image::from_bytes(ImageFormat::Svg, svg.into_bytes())
+}
+
+// GPUI 的普通路径资源只按路径缓存。把文件版本放入资源键，换图后连解码失败也能重试。
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+enum Portrait {
+    Generated(AvatarVariant, Arc<str>),
+    File(PathBuf, SystemTime, u64),
+}
+
+impl Asset for Portrait {
+    type Source = Self;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(source: Self, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        let task: Pin<Box<dyn Future<Output = Self::Output> + Send>> = match source {
+            Self::File(path, ..) => Box::pin(ImageAssetLoader::load(path.into(), cx)),
+            Self::Generated(variant, seed) => {
+                let renderer = cx.svg_renderer();
+                Box::pin(async move {
+                    generated_image(&seed, variant)
+                        .to_image_data(renderer)
+                        .map_err(Into::into)
+                })
+            }
+        };
+        task
+    }
+}
+
+struct AvatarCache(RenderCache<Portrait, ()>);
+impl Global for AvatarCache {}
+impl Default for AvatarCache {
+    fn default() -> Self {
+        Self(RenderCache::new(256, 32 * 1024 * 1024))
+    }
+}
+
+impl Portrait {
+    fn file(src: &Path, workspace: Option<&Path>) -> Option<Self> {
+        let path = if src.is_absolute() {
+            src.to_owned()
+        } else {
+            workspace?.join(src)
+        };
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 10 << 20 {
+            return None;
+        }
+        Some(Self::File(path, meta.modified().ok()?, meta.len()))
+    }
+
+    fn image(self, radius: Pixels) -> Img {
+        let source = ImageSource::Custom(Arc::new(move |window, cx| {
+            let cache = &mut cx.default_global::<AvatarCache>().0;
+            if cache.get_mut(&self).is_none() {
+                let bytes = match &self {
+                    Self::Generated(_, seed) => 64 * 64 * 4 + seed.len(),
+                    Self::File(_, _, len) => *len as usize,
+                };
+                // 淘汰时同时释放图集和 GPUI 解码缓存，避免只清理键而仍持有图像。
+                for (old, ()) in cache.insert(self.clone(), (), bytes) {
+                    if let Some(Ok(image)) = window.get_asset::<Portrait>(&old, cx) {
+                        cx.drop_image(image, Some(window));
+                    }
+                    cx.remove_asset::<Portrait>(&old);
+                }
+            }
+            window.use_asset::<Portrait>(&self, cx)
+        }));
+        img(source)
+            .size_full()
+            .aspect_square()
+            .rounded(radius)
+            .object_fit(ObjectFit::Cover)
+    }
+}
+
+pub(super) fn portrait(
+    src: Option<&Path>,
+    workspace: Option<&Path>,
+    seed: Option<&str>,
+    variant: Option<AvatarVariant>,
+    radius: Pixels,
+    fallback: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let generated = seed.map(|seed| Portrait::Generated(variant.unwrap_or_default(), seed.into()));
+    let backup = move || match &generated {
+        Some(art) => div()
+            .debug_selector(|| "avatar-generated".into())
+            .size_full()
+            .child(art.clone().image(radius))
+            .into_any_element(),
+        None => fallback(),
+    };
+    match src.and_then(|path| Portrait::file(path, workspace)) {
+        Some(file) => file.image(radius).with_fallback(backup).into_any_element(),
+        None => backup(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{art, fnv1a, generated_image, portrait, AvatarVariant, Mulberry32, Portrait};
+    use gpui_kit::{
+        div, px, size, Context, DevicePixels, IntoElement, ParentElement, Render, Styled,
+        SvgRenderer, SvgSize, TestAppContext, VisualTestContext, Window,
+    };
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::SystemTime,
+    };
+
+    #[test]
+    fn prototype_vectors_match_utf8_picks_art_and_raster_sizes() {
+        let renderer = SvgRenderer::new(Arc::new(crate::icons::AppAssets));
+        // 哈希取自原型 art() 的完整返回值（不含 svg 外框），可捕获任一象限取样顺序或路径偏差。
+        for (seed, hash, words, checksums, base, angle, rects) in [
+            (
+                "member:lead",
+                0x0856dce5,
+                [0x4027308d, 0x25f8735e, 0x6d643c05],
+                [0xb2c4ce88, 0x397fe64d, 0xae5a3e33],
+                "#ffacc8",
+                -2,
+                13,
+            ),
+            (
+                "规划者",
+                0x7d926b9c,
+                [0xadc7d4dc, 0x4d6b849e, 0x4a9411c6],
+                [0x4059c47f, 0xcda36219, 0x0ca64338],
+                "#8bdce8",
+                -5,
+                14,
+            ),
+            (
+                "🚀协作",
+                0xa21bd74a,
+                [0xb9722797, 0xf888efd1, 0x247a0485],
+                [0x42706e72, 0xd60b3f66, 0x6c065d38],
+                "#8bdce8",
+                -8,
+                16,
+            ),
+        ] {
+            assert_eq!(fnv1a(seed), hash);
+            let mut rng = Mulberry32(hash);
+            assert_eq!(std::array::from_fn(|_| rng.next()), words);
+            for (variant, checksum) in [
+                AvatarVariant::Face,
+                AvatarVariant::Bauhaus,
+                AvatarVariant::Pixel,
+            ]
+            .into_iter()
+            .zip(checksums)
+            {
+                let body = art(seed, variant);
+                assert_eq!(fnv1a(&body), checksum, "{seed} {variant:?}");
+                match variant {
+                    AvatarVariant::Face => {
+                        assert!(body.contains(base));
+                        assert!(body.contains(&format!("rotate({angle} 32 32)")));
+                        assert_eq!(body.contains("#ff8881"), seed == "规划者");
+                    }
+                    AvatarVariant::Bauhaus => assert_eq!(body.matches("rotate(").count(), 4),
+                    AvatarVariant::Pixel => assert_eq!(body.matches("<rect").count(), rects),
+                }
+                let image = generated_image(seed, variant);
+                let parsed = renderer.parse_svg(image.bytes()).unwrap();
+                for side in [18, 34, 44, 64] {
+                    let dimensions = size(DevicePixels(side), DevicePixels(side));
+                    let frame = renderer
+                        .render_parsed(&parsed, SvgSize::ExactSize(dimensions))
+                        .unwrap();
+                    assert_eq!(frame.size(0), dimensions);
+                    let (pixels, _) = frame.as_bytes(0).unwrap().as_chunks::<4>();
+                    assert!(pixels.iter().any(|pixel| pixel[3] != 0));
+                }
+            }
+        }
+    }
+
+    struct Preview(PathBuf);
+
+    impl Render for Preview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(34.)).child(portrait(
+                Some(Path::new("member.svg")),
+                Some(&self.0),
+                Some("member:lead"),
+                None,
+                px(10.),
+                || panic!("应优先降级到种子"),
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn broken_avatar_falls_back_and_same_path_reloads_after_replacement(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(super::AvatarCache(super::RenderCache::new(2, usize::MAX))));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.svg");
+        let window = cx.open_window(size(px(80.), px(80.)), |_, _| {
+            Preview(dir.path().to_owned())
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let draw = |v: &mut VisualTestContext| {
+            v.update(|window, cx| window.draw(cx).clear(cx));
+            v.run_until_parked();
+            v.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(&mut visual);
+        assert!(visual.debug_bounds("avatar-generated").is_some());
+        std::fs::write(&path, b"broken").unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("avatar-generated").is_some());
+        let seed = Portrait::Generated(AvatarVariant::Face, "member:lead".into());
+        visual.update(|_, cx| assert!(cx.has_asset::<Portrait>(&seed)));
+
+        // 两张图长度相同，仅修改时间和内容不同。
+        let mut frames = Vec::new();
+        for (index, color) in ["#ffffff", "#000000"].into_iter().enumerate() {
+            std::fs::write(&path,format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="24"><rect width="16" height="24" fill="{color}"/></svg>"#)).unwrap();
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 + index as u64),
+                )
+                .unwrap();
+            draw(&mut visual);
+            assert!(visual.debug_bounds("avatar-generated").is_none());
+            let key = Portrait::file(&path, None).unwrap();
+            frames.push(visual.update(|w, cx| {
+                assert!(cx.has_asset::<Portrait>(&key));
+                w.get_asset::<Portrait>(&key, cx).unwrap().unwrap()
+            }));
+        }
+        assert_ne!(frames[0].as_bytes(0), frames[1].as_bytes(0));
+        visual.update(|_, cx| assert!(!cx.has_asset::<Portrait>(&seed), "淘汰后应释放解码缓存"));
+    }
+}

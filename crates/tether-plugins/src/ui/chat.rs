@@ -1,4 +1,4 @@
-use super::{CompletionTrigger, UiNode};
+use super::{AvatarShape, AvatarVariant, CompletionTrigger, UiNode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tether_core::UserQuestion;
@@ -216,6 +216,14 @@ pub struct ChatMessageSender {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_tone: Option<ChatMessageTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_shape: Option<AvatarShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_src: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_variant: Option<AvatarVariant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

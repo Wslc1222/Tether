@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui_kit::{component::Icon, *};
+use gpui_kit::{base::h_flex, component::Icon, *};
 use tether_core::{SessionEventKind, SessionStatus};
 use tether_plugins::ui::{ChatMessage, ChatMessageAppearance, Tone};
 
@@ -99,18 +99,31 @@ impl PluginRenderer<'_, '_> {
         if let Some(sender) = node.sender.as_ref().filter(|_| !continuation) {
             message.outside_avatar =
                 outside_avatar && node.role == tether_plugins::ui::ChatMessageRole::Assistant;
-            let icon = sender.icon.as_deref().and_then(plugin_icon).map(|icon| {
-                Icon::new(icon)
-                    .size(px(if message.outside_avatar { 19. } else { 13. }))
-                    .into_any_element()
-            });
-            message.avatar = icon.or_else(|| {
-                sender
-                    .name
-                    .chars()
-                    .next()
-                    .map(|initial| initial.to_string().into_any_element())
-            });
+            message.avatar_shape = sender.avatar_shape.unwrap_or(message.avatar_shape);
+            let icon = sender.icon.as_deref().and_then(plugin_icon);
+            let icon_size = px(if message.outside_avatar { 19. } else { 13. });
+            let initial = sender.name.chars().next();
+            if icon.is_some()
+                || initial.is_some()
+                || sender.avatar_src.is_some()
+                || sender.avatar_seed.is_some()
+            {
+                message.avatar = Some(crate::ui::avatar::portrait(
+                    sender.avatar_src.as_deref(),
+                    workspace,
+                    sender.avatar_seed.as_deref(),
+                    sender.avatar_variant,
+                    message.avatar_radius(),
+                    move || {
+                        h_flex()
+                            .size_full()
+                            .justify_center()
+                            .children(icon.map(|icon| Icon::new(icon).size(icon_size)))
+                            .children(initial.filter(|_| icon.is_none()).map(|c| c.to_string()))
+                            .into_any_element()
+                    },
+                ));
+            }
             message.header = Some(
                 sender_header(
                     &sender.name,

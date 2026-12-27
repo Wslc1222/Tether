@@ -2809,7 +2809,8 @@ sidebar_mode = "none"
         {"kind":"chat_composer", "key":"composer", "input_key":"draft", "action_id":"edit", "value":"", "allow_images":true,
          "rows":3, "submit_on_enter":true, "emit_on_change":false,
          "completions":[{"trigger":"@", "items":[
-             {"value":"alpha_file", "label":"源码"},
+             {"value":"alpha_file", "label":"源码", "avatar_seed":"member:lead",
+              "avatar_shape":"squircle", "avatar_variant":"pixel"},
              {"value":"billing", "label":"Alpha Billing"},
              {"value":"report", "label":"报表", "detail":"Alpha Portal"},
              {"value":"orphan", "label":"其他"}
@@ -2953,6 +2954,13 @@ for line in sys.stdin:
         assert!(visual.debug_bounds(row).is_some());
     }
     assert!(visual.debug_bounds("plugin-completion:orphan").is_none());
+    let avatar = visual.debug_bounds("completion-avatar").unwrap();
+    assert_eq!(avatar.size, size(px(22.), px(22.)));
+    assert_eq!(visual.debug_bounds("avatar-generated"), Some(avatar));
+    assert!(visual
+        .debug_bounds("plugin-completion:alpha_file")
+        .unwrap()
+        .contains(&avatar.center()));
     wait_for_plugin_text(&mut visual, "Alpha Portal");
     visual.simulate_keystrokes("down down up enter");
     draw(&mut visual);
@@ -3205,7 +3213,7 @@ for line in sys.stdin:
     assert_eq!(
         action,
         json!({
-            "action_id": "open", "source": "session_tag", "slot": null, "payload": {"target": "group"}
+            "action_id": "open", "source": "session_tag", "origin": "desktop", "slot": null, "payload": {"target": "group"}
         })
     );
     handle
@@ -4652,7 +4660,7 @@ sidebar_mode = "plugin"
                     "kind": "row", "gap": "none", "wrap": false,
                     "children": [
                         {"kind": "avatar", "name": "Avery", "tone": "info"},
-                        {"kind": "avatar", "name": "Blaire", "tone": "bot", "overlap": true},
+                        {"kind": "avatar", "name": "Blaire", "tone": "bot", "size":28, "shape":"squircle", "overlap": true},
                         {"kind": "avatar", "name": "Casey", "tone": "success"}
                     ]
                 },
@@ -4812,12 +4820,17 @@ sidebar_mode = "plugin"
                     .unwrap()
             });
             let [first, middle, last] = avatars.map(|quad| quad.bounds);
+            // GPUI 将圆角背景分成矩形中心和四个角分别绘制。
+            assert!(quads.iter().any(|quad| {
+                quad.bounds == middle && quad.corner_radii.top_left == px(8.).scale(scale)
+            }));
             assert!(first.left() < middle.left() && middle.left() < first.right());
             assert!(middle.left() < last.left() && last.left() >= middle.right());
             assert!(quads.iter().any(|quad| {
                 let bounds = quad.bounds;
                 quad.background == palette.canvas_bg.into()
                     && bounds.center() == middle.center()
+                    && quad.corner_radii.top_left == px(9.5).scale(scale)
                     && bounds.size.width > middle.size.width
                     && bounds.size.width <= middle.size.width + px(4.).scale(scale)
             }));
@@ -5730,7 +5743,7 @@ for line in sys.stdin:
     ]
     .map(|(model, thinking_level, service_tier)| {
         json!({
-            "action_id":"pick","source":"slot","slot":"right_panel","payload":{
+            "action_id":"pick","source":"slot","origin":"desktop","slot":"right_panel","payload":{
                 "member_id":"member-1","runner_id":"test-runner","model":model,
                 "thinking_level":thinking_level,"service_tier":service_tier
             }
@@ -6449,7 +6462,9 @@ target="main_view"
             node["kind"] = json!("chat_message");
             node["role"] = json!("assistant");
             node["card_tone"] = json!("info");
-            node["sender"] = json!({"name":"成员"});
+            if node.get("sender").is_none() {
+                node["sender"] = json!({"name":"成员"});
+            }
             node["timestamp"] = json!("11:49");
             node["tags"] = json!([{"kind":"text","value":"消息标签"}]);
             node["source_turn"] = json!({"session_id": session.id, "request_id": request});
@@ -6478,7 +6493,17 @@ target="main_view"
             );
         };
     render(&mut visual, "old", json!({}), false, false);
+    assert!(visual.debug_bounds("avatar-generated").is_none());
     wait_for_plugin_text(&mut visual, "消息标签");
+    render(
+        &mut visual,
+        "old",
+        json!({"sender":{"name":"成员","icon":"bot","avatar_seed":"规划者","avatar_shape":"circle"}}),
+        false,
+        false,
+    );
+    let avatar = visual.debug_bounds("chat-avatar").unwrap();
+    assert_eq!(visual.debug_bounds("avatar-generated"), Some(avatar));
     render(&mut visual, "old", json!({"content":"  \n "}), false, false);
     render(
         &mut visual,
@@ -9526,7 +9551,7 @@ for line in sys.stdin:
     });
     assert_eq!(
         serde_json::from_str::<Value>(&fs::read_to_string(&received).unwrap()).unwrap(),
-        json!({"source":"notification","slot":null,"payload":[1],"action_id":"open"})
+        json!({"source":"notification","origin":"desktop","slot":null,"payload":[1],"action_id":"open"})
     );
 
     let appended = |id: &str, kind| {

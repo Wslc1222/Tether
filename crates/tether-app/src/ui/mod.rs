@@ -1,3 +1,4 @@
+mod avatar;
 #[cfg(any(target_os = "macos", test))]
 mod bot_web;
 mod bridge;

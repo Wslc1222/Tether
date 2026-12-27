@@ -1,6 +1,7 @@
 """智能体群聊插件的存储、编排及宿主协议回归测试。"""
 
 import base64
+import hashlib
 import io
 import json
 import re
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import avatars
 import mcp
 import ui
 from main import DEFAULT_SETTINGS, AgentGroupPlugin
@@ -41,6 +43,94 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.group = self.store.create_group("协作组", "workspace", "项目简介")
         self.group_id = self.group["id"]
+
+    def test_avatar_migration_is_repeatable_and_ids_survive_rename_and_corruption(self):
+        mid = self.store.add_member(self.group_id, "成员", "runner")["id"]
+        tid = self.store.create_member_template("模版", "runner")["id"]
+        directory = Path(self.directory) / "old-avatars"
+        directory.mkdir()
+        tables = ("groups", "group_members", "member_templates")
+        with closing(sqlite3.connect(directory / "groups.db")) as legacy:
+            self.store.connection.backup(legacy)
+            for table in tables:
+                legacy.execute(f"ALTER TABLE {table} DROP COLUMN avatar_json")
+        for index in range(3):
+            with closing(Store(directory)) as store:
+                group = store.get_group(self.group_id)
+                self.assertEqual(group["avatar"], {"variant": "bauhaus", "seed": f"group:{self.group_id}"})
+                self.assertEqual(store.list_groups()[0]["avatar"], group["avatar"])
+                self.assertEqual(store.get_member(mid)["avatar"], {"variant": "face", "seed": f"member:{mid}"})
+                self.assertEqual(store.get_member_template(tid)["avatar"]["seed"], f"template:{tid}")
+                if not index:
+                    store.update_group(self.group_id, name="改名")
+                    store.update_member(mid, display_name="新名字")
+                    store.create_topic(self.group_id)
+                with store.connection:
+                    for table in tables:
+                        broken = "{" if not index else json.dumps({"file": "a" * 64 + ".png", "seed": "bad", "variant": "pixel"})
+                        store.connection.execute(f"UPDATE {table} SET avatar_json=?", (broken,))
+
+    def test_avatar_import_rejects_unavailable_large_and_invalid_inputs(self):
+        source = Path(self.directory) / "photo.png"
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            self.store.import_avatar(source)
+        source.write_bytes(b"\x89PNG\r\n\x1a\nnot-a-real-png")
+        with patch("avatars.SIPS", "/missing/sips"), self.assertRaisesRegex(ValueError, "sips"):
+            self.store.import_avatar(source)
+        if Path(avatars.SIPS).exists():
+            with self.assertRaisesRegex(ValueError, "解码"):
+                self.store.import_avatar(source)
+        with source.open("ab") as file:
+            file.truncate(10 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "10 MiB"):
+            self.store.import_avatar(source)
+        self.assertFalse(list((Path(self.directory) / "avatars").glob("*.png")))
+
+    @unittest.skipUnless(Path(avatars.SIPS).exists(), "需要 macOS sips")
+    def test_sips_import_is_static_content_addressed_and_only_unreferenced_files_are_removed(self):
+        import struct
+        import zlib
+
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+        source = Path(self.directory) / "private-photo.png"
+        # 横图两边红色、中间绿色，裁剪后仅保留绿色区域。
+        row = b"\0" + b"\xff\0\0" * 16 + b"\0\xff\0" * 32 + b"\xff\0\0" * 16
+        source.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 32, 8, 2, 0, 0, 0))
+                           + chunk(b"tEXt", b"Author\0private metadata")
+                           + chunk(b"IDAT", zlib.compress(row * 32)) + chunk(b"IEND", b""))
+        managed = Path(self.store.import_avatar(source))
+        png = managed.read_bytes()
+        self.assertEqual(png[16:24], struct.pack(">II", 256, 256))
+        # 对比纯绿方图转码，防止只缩放横图、把两侧红边压进头像。
+        square = source.with_name("green.png")
+        square.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress((b"\0" + b"\0\xff\0" * 32) * 32)) + chunk(b"IEND", b""))
+        self.assertEqual(self.store.import_avatar(square), str(managed))
+        self.assertEqual(managed.name, hashlib.sha256(png).hexdigest() + ".png")
+        self.assertEqual(managed.parent, Path(self.directory).resolve() / "avatars")
+        for tag in (b"private metadata", b"eXIf", b"acTL", b"fcTL"):
+            self.assertNotIn(tag, png)
+        self.assertEqual(self.store.import_avatar(source), str(managed))
+        avatar = dict(self.group["avatar"], src=str(managed))
+        self.store.update_group(self.group_id, avatar=avatar)
+        mid = self.store.add_member(self.group_id, "成员", "runner", avatar=avatar)["id"]
+        tid = self.store.create_member_template("模版", "runner", avatar=avatar)["id"]
+        self.assertNotIn(str(source), self.store.connection.execute("SELECT avatar_json FROM groups").fetchone()[0])
+        self.store.clean_avatars([])
+        self.store.update_group(self.group_id, avatar=self.group["avatar"])
+        self.store.clean_avatars([])
+        self.assertTrue(managed.is_file())
+        self.store.remove_member(mid)
+        self.store.clean_avatars([])
+        self.assertEqual(self.store.get_member_template(tid)["avatar"], avatar)
+        self.store.delete_member_template(tid)
+        self.store.clean_avatars([{"avatar": avatar}])
+        self.assertTrue(managed.is_file())
+        self.store.clean_avatars([])
+        self.assertFalse(managed.exists())
+        self.assertTrue(source.is_file())
 
     def test_migrate_legacy_topic_order_without_changing_history_or_group_selection(self):
         directory = Path(self.directory) / "old-topics"
@@ -2880,6 +2970,197 @@ class ProtocolTests(unittest.TestCase):
         self.slot_visible("header_tools", True)
         self.assertIn("header_tools", self.render())
 
+    def test_avatar_edit_while_running_keeps_identity_draft_streaming_and_mcp_isolated(self):
+        store = self.plugin.store
+        gid = store.create_group("开发群", "ws")["id"]
+        mid = store.add_member(gid, "开发", "runner", role_prompt="实现功能", model="model", thinking_level="high")["id"]
+        store.update_member(mid, session_id="running")
+        store.update_member(mid, prompt_seeded=1, identity_prompt_hash="stable")
+        self.plugin.sessions["running"] = {"id": "running", "status": "running", "workspace_id": "ws"}
+        self.plugin.select_group(gid)
+        roots = self.render()
+        find_ui(roots["left_sidebar"], kind="avatar", size=32, variant="bauhaus")
+        find_ui(roots["header_tools"], kind="avatar", size=18, seed=f"member:{mid}")
+        find_ui(roots["main_view"], kind="avatar", size=64, seed=f"group:{gid}")
+        find_ui(roots["main_view"], kind="avatar", size=20, seed=f"member:{mid}")
+        find_ui(roots["right_panel"], kind="avatar", size=28, seed=f"member:{mid}")
+        self.click(roots["right_panel"], "edit_member", slot="right_panel")
+        form = self.render()["right_panel"]
+        before = {key: find_ui(form, key=key) for key in ("mf_display_name", "mf_role_prompt")}
+        self.click(form, "avatar_variant", slot="right_panel", value="pixel")
+        self.click(form, "avatar_roll", slot="right_panel")
+        updated = self.render()["right_panel"]
+        self.assertEqual({key: find_ui(updated, key=key) for key in before}, before)
+        preview = find_ui(updated, kind="avatar", size=64, variant="pixel")
+        self.assertNotEqual(preview["seed"], f"member:{mid}")
+        self.click(updated, "save_member", slot="right_panel",
+                   inputs={"mf_display_name": "开发", "mf_role_prompt": "实现功能"})
+        member = store.get_member(mid)
+        self.assertEqual(member["avatar"]["seed"], preview["seed"])
+        self.assertEqual((member["session_id"], member["prompt_seeded"], member["identity_prompt_hash"]),
+                         ("running", 1, "stable"))
+        self.assertEqual(store.member_for_session("running")["id"], mid)
+        msg = store.append_message(gid, "member", "开发", "正在", sender_id=mid, status="streaming", session_id="running")
+        main = self.render()["main_view"]
+        sender = find_ui(main, key=f"msg-{msg['id']}")["sender"]
+        self.assertEqual(sender["avatar_seed"], preview["seed"])
+        self.assertEqual(sender["avatar_shape"], "squircle")
+        item = find_ui(main, kind="chat_composer")["completions"][0]["items"][0]
+        self.assertEqual((item["avatar_shape"], item["avatar_seed"]), ("squircle", preview["seed"]))
+        store.append_message_delta(msg["id"], "处理")
+        self.plugin.message_changed(gid, msg["id"])
+        self.plugin.flush_render()
+        frame = next(f for f in self.frames() if f.get("method") == "ui.render_patch")
+        self.assertEqual(frame["params"]["node"]["sender"]["avatar_seed"], preview["seed"])
+        self.reply(frame, {})
+        self.assertNotIn("avatar", mcp.MEMBER_FIELDS)
+        with self.assertRaises(ValueError):
+            mcp.call_tool(self.plugin, {"tool_name":"update_member", "caller":"bot",
+                                       "arguments":{"group_id":gid, "member_id":mid, "avatar":{"variant":"face"}}})
+        public, _ = self.mcp_call("get_group", group_id=gid)
+        self.assertNotIn("avatar", public["members"][0])
+        self.assertNotIn("avatar", public["group"])
+        store.remove_member(mid)
+        self.plugin.group_changed()
+        historical = find_ui(self.render()["main_view"], key=f"msg-{msg['id']}")["sender"]
+        self.assertEqual(historical["avatar_seed"], f"member:{mid}")
+
+    def test_avatar_pick_is_desktop_only_and_cannot_overwrite_another_form(self):
+        store = self.plugin.store
+        gid = store.create_group("甲", "ws")["id"]
+        other = store.create_group("乙", "ws")["id"]
+        self.plugin.select_group(gid)
+        self.render()
+        self.plugin.open_member_form()
+        def pick(origin):
+            self.plugin.handle_frame({"event":"ui.action","params":{
+                "slot":"right_panel","source":"slot","origin":origin,"action_id":"avatar_pick",
+                "payload":{"origin":"desktop", "revision":self.plugin.panel_revision},
+            }})
+            frame, = self.frames()
+            return frame
+        for origin in ("remote", None):
+            toast = pick(origin)
+            self.assertEqual(toast["event"], "app.toast")
+            self.assertEqual(toast["params"]["message"], "请在桌面端选择本机图片")
+        with patch.object(store, "import_avatar", return_value="/managed/file.png") as convert:
+            request = pick("desktop")
+            self.assertEqual(request["method"], "ui.pick_path")
+            self.assertEqual(request["params"], {"prompt":"选择头像图片", "files":True, "multiple":False})
+            self.action("cancel_member_form", slot="right_panel")
+            self.plugin.open_member_form()
+            self.reply(request, {"paths":["/private/photo.png"]})
+            convert.assert_not_called()
+            request = pick("desktop")
+            self.plugin.select_group(other)
+            self.plugin.open_member_form()
+            self.reply(request, {"paths":["/private/photo.png"]})
+            convert.assert_not_called()
+            self.render()
+            request = pick("desktop")
+            self.reply(request, {"paths":["/private/photo.png"]})
+            form = self.render()["right_panel"]
+            find_ui(form, kind="avatar", src="/managed/file.png")
+            self.assertNotIn("/private/photo.png", json.dumps(form))
+            self.click(form, "avatar_restore", slot="right_panel")
+            self.assertNotIn("src", self.plugin.panel_member_form["avatar"])
+
+    def test_avatar_canvas_lead_slot_names_paging_and_group_settings(self):
+        store = self.plugin.store
+        gid = store.create_group("开发群", "ws")["id"]
+        lead = store.add_member(gid, "规划者", "runner", is_lead=True)
+        worker = store.add_member(gid, "开发", "runner", max_concurrency=2)
+        for n in (1, 2):
+            store.get_or_create_instance(worker["id"], n)
+        for n in range(6):
+            store.add_member(gid, f"成员{n}", "runner")
+        self.plugin.select_group(gid)
+        card = self.open_filters()
+        self.assertEqual(len(card["children"]), 1)
+        self.assertFalse(any(n["kind"] == "text" for n in walk_ui(card)))
+        self.assertEqual(sum(n["kind"] == "avatar" and n["size"] == 44 for n in walk_ui(card)), 8)
+        node = find_ui(card, key=f"filter-member-{lead['id']}")
+        self.assertIn("点击提及 @规划者", node["tooltip"])
+        store.add_member(gid, "第九位", "runner")
+        store.append_message(gid, "member", "开发", "@规划者", sender_id=worker["id"], mentions=["规划者"])
+        self.plugin.group_changed()
+        self.surface("view_options", "panel")
+        self.surface("view_options", "tab")
+        roots = self.render()
+        find_ui(roots["popover"], key="canvas-next")
+        for slot, size in (("right_panel", 44), ("command_tab", 48)):
+            stage = find_ui(roots[slot], key="collaboration-canvas")
+            find_ui(stage, kind="avatar", size=size, shape="squircle")
+            for n in (1, 2):
+                find_ui(stage, key=f"slot-badge-{worker['id']}#{n}")
+            key = f"filter-member-{lead['id']}"
+            self.click(find_ui(stage, key=key), "filter_member", slot=slot)
+            selected = self.render()[slot]
+            find_ui(find_ui(selected, key="canvas-detail"), value="规划者")
+            self.click(find_ui(selected, key="canvas-background"), "set_view_mode", slot=slot)
+            self.assertIsNone(self.plugin.member_filter)
+        self.click(roots["right_panel"], "toggle_canvas_names", slot="right_panel")
+        roots = self.render()
+        for slot in ("right_panel", "command_tab"):
+            stage = find_ui(roots[slot], key="collaboration-canvas")
+            self.assertFalse(any(n.get("key", "").startswith("canvas-name-") for n in walk_ui(stage)))
+            find_ui(stage, key=f"slot-badge-{worker['id']}#1")
+        self.surface("members", "panel")
+        self.action("switch_panel_tab", slot="right_panel", value="settings")
+        panel = self.render()["right_panel"]
+        original = find_ui(panel, key="gs_name")
+        self.click(panel, "avatar_roll", slot="right_panel")
+        updated = self.render()["right_panel"]
+        self.assertEqual(original, find_ui(updated, key="gs_name"))
+        seed = find_ui(updated, size=64, kind="avatar")["seed"]
+        self.click(updated, "save_group_settings", slot="right_panel", inputs={
+            "gs_name":"新群名","gs_context_warn_percent":"70","gs_watchdog_idle_seconds":"180"})
+        self.assertEqual(store.get_group(gid)["avatar"]["seed"], seed)
+
+    def test_upward_canvas_arrow_stops_below_name_and_follows_name_toggle(self):
+        store = self.plugin.store
+        gid = store.create_group("画布", "ws")["id"]
+        lead = store.add_member(gid, "规划者", "runner", is_lead=True)
+        workers = [store.add_member(gid, f"成员{i}", "runner") for i in range(4)]
+        store.append_message(gid, "member", "成员3", "@规划者", sender_id=workers[-1]["id"], mentions=["规划者"])
+        self.plugin.select_group(gid)
+        self.surface("view_options", "panel")
+        self.surface("view_options", "tab")
+        for names in (True, False):
+            roots = self.render()
+            for slot in ("right_panel", "command_tab"):
+                stage = find_ui(roots[slot], key="collaboration-canvas")
+                lead_box = find_ui(stage, key=f"filter-member-{lead['id']}")["node_style"]
+                arrow, = [cmd for cmd in find_ui(stage, kind="vector")["commands"] if cmd["kind"] == "polygon"]
+                tip = arrow["points"][0]
+                clearance = tip[1] - lead_box["top"] - lead_box["height"]
+                self.assertAlmostEqual(clearance, 29 if names else 6)
+                if names:
+                    label = find_ui(stage, key=f"canvas-name-{lead['id']}")["node_style"]
+                    self.assertGreater(tip[1], lead_box["top"] + label["top"] + label["height"])
+            if names:
+                self.click(roots["command_tab"], "toggle_canvas_names", slot="command_tab")
+
+    def test_template_avatar_replaces_only_the_preview_before_save(self):
+        store = self.plugin.store
+        template = store.create_member_template("审核", "runner", model="model", thinking_level="high")
+        self.action("open_member_templates", slot="left_sidebar")
+        self.reply(next(f for f in self.frames() if f.get("method") == "ui.set_modal"), {})
+        modal = self.render()["modal"]
+        find_ui(modal, kind="avatar", size=28, shape="squircle", seed=f"template:{template['id']}")
+        self.click(modal, "edit_member_template", slot="modal")
+        edit = self.render()["modal"]
+        self.click(edit, "avatar_variant", slot="modal", value="bauhaus")
+        self.click(edit, "avatar_roll", slot="modal")
+        updated = self.render()["modal"]
+        for key in ("mf_display_name", "mf_role_prompt"):
+            self.assertEqual(find_ui(updated, key=key), find_ui(edit, key=key))
+        self.assertEqual(store.get_member_template(template["id"]), template)
+        seed = find_ui(updated, kind="avatar", size=64, variant="bauhaus")["seed"]
+        self.click(updated, "save_member_template", slot="modal",
+                   inputs={"mf_display_name": "审核", "mf_role_prompt": "检查回归"})
+        self.assertEqual(store.get_member_template(template["id"])["avatar"], {"variant":"bauhaus","seed":seed})
+
     def test_canvas_geometry_with_and_without_lead_and_expanded_slots(self):
         store = self.plugin.store
         self.surface("view_options", "card")
@@ -2931,16 +3212,86 @@ class ProtocolTests(unittest.TestCase):
                             for x1, y1, x2, y2 in rects:
                                 self.assertTrue(right <= x1 or bottom <= y1 or x >= x2 or y >= y2)
                             rects.append((x, y, right, bottom))
-                        if lead:
-                            self.assertEqual(rects[0][0] + rects[0][2], width)
-                            self.assertLess(rects[0][1], rects[1][1])
-                            self.assertLess(rects[1][1], rects[-1][1])
-                        else:
-                            self.assertEqual(rects[0][1], rects[1][1])
+                        self.assertEqual(rects[0][0] + rects[0][2], width)
+                        self.assertEqual(rects[0][1], rects[1][1])
+                        self.assertLess(rects[1][0], rects[0][0])
+                        for node in nodes:
+                            size = 48 if surface == "command_tab" else 44
+                            self.assertEqual((node["node_style"]["width"], node["node_style"]["height"]), (size, size))
+                            find_ui(node, kind="avatar", size=size, shape="squircle", variant="face")
+                            self.assertIn("上下文", node["tooltip"])
+                            if surface == "popover":
+                                self.assertFalse(any(n["kind"] == "text" for n in walk_ui(node)))
                         commands = find_ui(stage, kind="vector")["commands"]
                         self.assertIn("$accent", {c.get("stroke") for c in commands})
                         self.assertIn("$border.hairline", {c.get("stroke") for c in commands})
                         self.assertTrue(any(c["kind"] == "polygon" for c in commands))
+
+    def test_dense_canvas_all_directed_edges_clear_avatars_and_names(self):
+        # 独立用参数区间裁剪检验每段，包含平行、端点及只擦过矩形边界的情形。
+        def intersects(a, b, box):
+            enter, leave = 0, 1
+            for axis in (0, 1):
+                lo, hi = box[axis], box[axis + 2]
+                delta = b[axis] - a[axis]
+                if delta == 0:
+                    if not lo <= a[axis] <= hi:
+                        return False
+                    continue
+                t0, t1 = sorted(((lo - a[axis]) / delta, (hi - a[axis]) / delta))
+                enter, leave = max(enter, t0), min(leave, t1)
+                if enter > leave:
+                    return False
+            return True
+
+        group = {"id": "dense", "topic_id": "topic"}
+        for surface, count in (("right_panel", 11), ("command_tab", 13)):
+            members = [{"id": f"m{i}", "display_name": f"成员{i}", "is_lead": i == 0,
+                        "max_concurrency": 2 if i == 1 else 1} for i in range(count - 2)]
+            slots = {"m1#1": {}, "m1#2": {}}
+            names = {m["id"]: m["display_name"] for m in members}
+            names.update({"m1#1": "成员1-1", "m1#2": "成员1-2"})
+            # 槽位归属边首先建立，随后由同方向的接力事件补上箭头。
+            pairs = [("m1", key) for key in slots]
+            pairs.extend((a, b) for a in names for b in names if a != b and not (a == "m1" and b in slots))
+            events = []
+            for index, (source, target) in enumerate(pairs):
+                mid, _, slot = source.partition("#")
+                events.append({"id": index, "sender_type": "member", "sender_id": mid,
+                               "instance_slot": int(slot) if slot else None,
+                               "mentions": [names[target]], "reply_member": None})
+            for show_names in (True, False):
+                with self.subTest(surface=surface, show_names=show_names):
+                    root = ui._canvas(group, members, slots, events, None, surface, show_names)
+                    stage = find_ui(root, key="collaboration-canvas")
+                    obstacles = {}
+                    for key in names:
+                        node = find_ui(stage, key=f"filter-member-{key}")
+                        style = node["node_style"]
+                        x, y = style["left"], style["top"]
+                        left, right = x, x + style["width"]
+                        bottom = y + style["height"]
+                        if show_names:
+                            label = find_ui(node, key=f"canvas-name-{key}")["node_style"]
+                            left, right = x + label["left"], x + label["left"] + label["width"]
+                            bottom = y + label["top"] + label["height"]
+                        obstacles[key] = (left - 4, y - 4, right + 4, bottom + 4)
+                    layers = [node["commands"] for node in stage["children"] if node["kind"] == "vector"]
+                    self.assertGreater(len(layers), 1)
+                    routes = []
+                    for layer in layers:
+                        self.assertLessEqual(sum(len(cmd["points"]) for cmd in layer), 256)
+                        for line, arrow in zip(layer[::2], layer[1::2], strict=True):
+                            self.assertEqual((line["kind"], arrow["kind"]), ("polyline", "polygon"))
+                            points = line["points"]
+                            self.assertEqual(tuple(points[-1]), tuple(arrow["points"][0]))
+                            routes.append(points)
+                    self.assertEqual(len(routes), count * (count - 1))
+                    for (source, target), points in zip(pairs, routes, strict=True):
+                        for key, box in obstacles.items():
+                            if key not in (source, target):
+                                self.assertFalse(any(intersects(a, b, box) for a, b in zip(points, points[1:])),
+                                                 f"{source} → {target} 穿过 {key}: {points}")
 
     def test_canvas_cross_layer_links_bypass_middle_row(self):
         store = self.plugin.store
@@ -2991,7 +3342,7 @@ class ProtocolTests(unittest.TestCase):
         key = f"filter-member-{seen[-1]}"
         self.click(find_ui(second, key=key), "filter_member", slot="popover")
         selected = self.render()["popover"]
-        self.assertEqual(find_ui(selected, key=key)["node_style"]["border_color"], "$accent")
+        self.assertEqual(find_ui(selected, key=f"canvas-ring-{seen[-1]}")["node_style"]["border_color"], "$accent")
         self.click(find_ui(selected, key="canvas-prev"), "canvas_page", slot="popover")
         find_ui(self.render()["popover"], value="1/2")
         self.assertEqual(self.plugin.member_filter, (seen[-1], None))
@@ -3024,10 +3375,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((meter["value"], meter["color"]), (.84, "$status.warning"))
         dimmed = find_ui(panel, key=f"filter-member-{lead['id']}")["node_style"]
         self.assertNotIn("opacity", dimmed)
-        self.assertIn(dimmed["bg"], ("$surface.island", "$surface.elevated"))
-        self.assertEqual(dimmed["border_color"], "$border.hairline")
-        self.assertEqual(dimmed["text_color"], "$text.secondary")
-        self.assertEqual(find_ui(panel, key=worker_key)["node_style"]["border_color"], "$accent")
+        ring = find_ui(panel, key=f"canvas-ring-{worker['id']}")
+        self.assertEqual(ring["node_style"]["border_color"], "$accent")
         self.click(detail, "show_member", slot="right_panel")
         close, = self.frames()
         self.assertEqual(close["params"], {"entry_id": "view_options", "mode": "panel", "open": False})
@@ -3679,7 +4028,8 @@ class ProtocolTests(unittest.TestCase):
         }})
         roots = self.render()
         empty = find_ui(roots["main_view"], key="chat-empty")
-        self.assertEqual([node["value"] for node in empty["children"]],
+        find_ui(empty, kind="avatar", size=64, shape="squircle", variant="bauhaus")
+        self.assertEqual([node["value"] for node in empty["children"] if node["kind"] == "text"],
                          ["还没有消息", "在右侧面板添加成员后，即可发起协作。"])
         self.assertFalse(any(node.get("action_id") == "add_member" for node in walk_ui(roots["main_view"])))
         members = roots["right_panel"]
@@ -3818,6 +4168,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.frames()[0]["params"]["message"], "模版 开发 已存在")
         self.click(form, "save_member_template", slot="modal", inputs={**inputs, "mf_display_name": "开发通用"})
         copied = store.list_member_templates()[1]
+        self.assertEqual(copied["avatar"], member["avatar"])
         for key in ("runner_id", "model", "thinking_level", "service_tier", "role_prompt",
                     "is_lead", "permission_mode", "can_edit_files", "max_concurrency"):
             self.assertEqual(copied[key], member[key], key)
@@ -3876,6 +4227,7 @@ class ProtocolTests(unittest.TestCase):
             self.click(choice, "apply_member_template", slot="right_panel")
             form = find_ui(self.render()["right_panel"], key="panel-member-form")
             self.assertEqual(self.plugin.panel_revision, before + offset)
+            self.assertEqual(find_ui(form, kind="avatar", size=64)["seed"], template["avatar"]["seed"])
             name = find_ui(form, key="mf_display_name")
             role = find_ui(form, key="mf_role_prompt")
             self.assertEqual((name["value"], name["action_id"]), (template["name"], f"mf_text_{before + offset}"))
@@ -3898,6 +4250,7 @@ class ProtocolTests(unittest.TestCase):
         member, = store.list_members(group_id)
         self.assertEqual((member["display_name"], member["role_prompt"], member["max_concurrency"]), ("开发", "新角色", 4))
         self.assertEqual(member["service_tier"], "priority")
+        self.assertEqual(member["avatar"], usable["avatar"])
         self.click(self.render()["right_panel"], "edit_member", slot="right_panel")
         form = find_ui(self.render()["right_panel"], key="panel-member-form")
         self.assertFalse(any(node.get("key") == "member-template-picker" for node in walk_ui(form)))
@@ -4620,8 +4973,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn({"label": "生成中", "tone": "info", "dot": True}, card_a["sender"]["badges"])
         self.assertIn({"label": "待审批", "tone": "warning", "dot": True}, card_b["sender"]["badges"])
         filters = self.open_filters()
-        find_ui(find_ui(filters, key=f"filter-member-{b}"), value="待审批")
-        find_ui(find_ui(filters, key=f"filter-member-{c}"), value="排队中")
+        self.assertIn("待审批", find_ui(filters, key=f"filter-member-{b}")["tooltip"])
+        self.assertIn("排队中", find_ui(filters, key=f"filter-member-{c}")["tooltip"])
         self.assertIn("$status.warning", {cmd.get("stroke") for cmd in find_ui(filters, kind="vector")["commands"]})
         for member_id, tone in ((a, "info"), (b, "warning")):
             status = find_ui(filters, key=f"filter-member-{member_id}")
@@ -6123,7 +6476,9 @@ class ProtocolTests(unittest.TestCase):
         ]:
             with self.subTest(arguments=arguments), self.assertRaisesRegex(error, message):
                 mcp.call_tool(self.plugin, {"tool_name": "update_member", "arguments": arguments})
-        self.assertEqual(store.get_member(member["id"]), result["member"])
+        stored = store.get_member(member["id"])
+        stored.pop("avatar")
+        self.assertEqual(stored, result["member"])
         store.update_group(group_id, archived=True)
         with self.assertRaisesRegex(ValueError, "已归档群聊不能修改成员配置"):
             mcp.call_tool(self.plugin, {"tool_name": "update_member", "arguments": dict(args, is_lead=True)})
@@ -7629,7 +7984,7 @@ class ProtocolTests(unittest.TestCase):
         detail = find_ui(roots["right_panel"], key="canvas-detail")
         self.assertEqual(find_ui(detail, action_id="open_session")["payload"]["session_id"], "s-w1")
         self.assertEqual(find_ui(detail, action_id="stop_member")["payload"]["instance_slot"], 1)
-        self.assertEqual(selected["node_style"]["bg"], "$tint.selected")
+        self.assertEqual(find_ui(selected, key=f"canvas-ring-{slot_key}")["node_style"]["border_color"], "$accent")
         self.click(detail, "mention_member", slot="right_panel")
         self.assertEqual(self.plugin.composer_draft, "@执行者-1 ")
         self.action(find_ui(focused, kind="chat_composer")["action_id"], value="")

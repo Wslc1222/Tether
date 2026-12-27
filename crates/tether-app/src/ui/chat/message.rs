@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use tether_core::{is_local_prompt_sender, SessionEvent, SessionEventKind, SessionOrigin};
 use tether_plugins::ui::{
-    ChatContentFormat, ChatMessageAppearance, ChatMessageBadge, ChatMessageRole, Tone,
+    AvatarShape, ChatContentFormat, ChatMessageAppearance, ChatMessageBadge, ChatMessageRole, Tone,
 };
 
 use crate::{
@@ -44,6 +44,7 @@ pub(in crate::ui) struct Message<'a> {
     pub appearance: ChatMessageAppearance,
     pub avatar: Option<AnyElement>,
     pub outside_avatar: bool,
+    pub avatar_shape: AvatarShape,
     pub header: Option<AnyElement>,
     pub header_action: Option<Button>,
     pub accent: Option<Hsla>,
@@ -78,6 +79,7 @@ impl<'a> Message<'a> {
             appearance: ChatMessageAppearance::Plain,
             avatar: None,
             outside_avatar: false,
+            avatar_shape: AvatarShape::Squircle,
             header: None,
             header_action: None,
             accent: None,
@@ -105,7 +107,12 @@ impl<'a> Message<'a> {
         }
     }
 
+    pub fn avatar_radius(&self) -> Pixels {
+        crate::ui::avatar::radius(self.avatar_shape, if self.outside_avatar { 34 } else { 22 })
+    }
+
     pub fn render(self, cx: &Context<TetherWindow>) -> Div {
+        let avatar_radius = self.avatar_radius();
         let palette = Palette::current(cx);
         let user_bubble =
             self.role == ChatMessageRole::User && self.appearance == ChatMessageAppearance::Plain;
@@ -209,7 +216,7 @@ impl<'a> Message<'a> {
                         .size(size)
                         .flex_shrink_0()
                         .justify_center()
-                        .rounded(px(if self.outside_avatar { 10. } else { 6. }))
+                        .rounded(avatar_radius)
                         .when(self.outside_avatar, |avatar| {
                             avatar.absolute().top_0().left(px(-46.))
                         })

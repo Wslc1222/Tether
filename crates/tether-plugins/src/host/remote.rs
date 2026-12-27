@@ -281,9 +281,11 @@ impl PluginHost {
                 let p: Params = parse(params)?;
                 self.dispatch_action(
                     &p.plugin_id,
-                    json!({"action_id":p.action_id,"payload":p.payload,
-                    "source":p.source.unwrap_or_else(||"slot".into()),"slot":p.slot}),
-                    ActionOrigin::Remote(surface(p.surface_id)),
+                    p.action_id,
+                    p.payload,
+                    p.source.unwrap_or_else(|| "slot".into()),
+                    p.slot,
+                    Some(surface(p.surface_id)),
                 )
                 .await
                 .map_err(webview_rpc_error)?;

@@ -3,6 +3,7 @@ package xyz.tether.mobile
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -10,9 +11,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import android.widget.Toast
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
@@ -26,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.selection.selectable
@@ -105,9 +113,19 @@ internal val JsonObject.isPluginCard: Boolean
     get() = str("kind") == "card" || str("surface") == "surface" && str("direction") != "row"
 
 private fun JsonObject.containerShape(): RoundedCornerShape {
+    obj("node_style")?.number("radius")?.let { return RoundedCornerShape(it.dp) }
     val radius = str("radius", if (isPluginCard || str("surface") == "lane") "xl" else "md")
     return if (radius == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(radius))
 }
+
+internal fun Modifier.pluginClip(shape: Shape, overflow: String?) =
+    if (overflow == "visible") this else clip(shape)
+
+internal fun Modifier.pluginOpacity(value: Float, overflow: String?) =
+    // Modifier.alpha 在半透明时会裁剪到图层边界，外伸的角标和文字也应随节点淡出。
+    if (overflow == "visible") graphicsLayer(alpha = value, clip = false,
+        compositingStrategy = CompositingStrategy.ModulateAlpha)
+    else alpha(value)
 
 internal val LocalPluginBottomOverlayInset = compositionLocalOf { 0.dp }
 
@@ -132,6 +150,46 @@ internal fun PluginUi.Nodes(nodes: List<JsonObject>) {
     nodes.forEachIndexed { i,n -> key(n.str("key",i.toString())) { Node(n) } }
 }
 
+// 坐标是物理左上角相对容器的逻辑距离。两端都指定、尺寸省略时拉伸该轴。
+internal data class PluginAxis(val start: Int?, val end: Int?, val extent: Int?, val parent: Int) {
+    val fixed = extent ?: if (start != null && end != null) (parent - start - end).coerceAtLeast(0) else null
+    fun offset(measured: Int) = start ?: if (end != null) parent - end - measured else 0
+}
+
+@Composable
+private fun PluginUi.PluginLayers(
+    children: List<JsonObject>, hasLayers: Boolean,
+    content: @Composable (List<JsonObject>) -> Unit,
+) {
+    if (!hasLayers) {
+        content(children)
+        return
+    }
+    val (layers, flow) = children.partition { it.obj("node_style")?.str("position") == "absolute" }
+    // 先测量正常流，再按声明顺序叠放绝对定位的子节点。连线和点击区不占用行列间距。
+    Layout(content = {
+        Box(propagateMinConstraints = true) { content(flow) }
+        Nodes(layers)
+    }) { measurables, constraints ->
+        val base = measurables.first().measure(constraints)
+        val overlays = layers.mapIndexed { index, node ->
+            val style = node.getValue("node_style").jsonObject
+            fun px(field: String) = style.number(field)?.dp?.roundToPx()
+            val x = PluginAxis(px("left"), px("right"), px("width"), base.width)
+            val y = PluginAxis(px("top"), px("bottom"), px("height"), base.height)
+            val child = measurables[index + 1].measure(Constraints(
+                minWidth = x.fixed ?: 0, maxWidth = x.fixed ?: base.width,
+                minHeight = y.fixed ?: 0, maxHeight = y.fixed ?: base.height,
+            ))
+            Triple(child, x.offset(child.width), y.offset(child.height))
+        }
+        layout(base.width, base.height) {
+            base.place(0, 0)
+            overlays.forEach { (child, x, y) -> child.place(x, y) }
+        }
+    }
+}
+
 @Composable
 internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
     if (!n.flag("visible",true)) return
@@ -143,49 +201,84 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
     val children = n.nodes("children").filter { it.flag("visible", true) && it.str("kind") != "context_actions" }
     val icon = n.str("icon")
     val card = n.isPluginCard
+    val style = n.obj("node_style")
+    val overflow = style?.str("overflow")
+    val positioned = style?.str("position") == "absolute"
+    val hasLayers = children.any { it.obj("node_style")?.str("position") == "absolute" }
+    val fixedBounds = kind == "vector" || positioned || hasLayers
+    val width = style?.number("width") ?: if (fixedBounds) n.number("width") else null
+    val height = style?.number("height") ?: if (fixedBounds) n.number("height") else null
     var m = modifier
-    if (n.flag("full_width")) m = m.fillMaxWidth()
+    style?.number("opacity")?.let { m = m.pluginOpacity(it, overflow) }
+    // 当容器比屏幕宽时保留整张画布的逻辑宽度，避免只压缩矢量层导致连线与点击区错位。
+    if (hasLayers && width != null && overflow.isNullOrEmpty()) {
+        m = m.pluginHorizontalScroll()
+    }
+    if (width != null) m = m.width(width.dp)
+    else if (n.flag("full_width")) m = m.fillMaxWidth()
+    if (overflow == "hidden") m = m.clipToBounds()
+    if (height != null) m = m.height(height.dp)
     if (n.num("max_width") > 0) m = m.widthIn(max = n.num("max_width").dp)
-    if (n.num("width") > 0) {
+    if (width == null && n.num("width") > 0) {
         // 桌面工具组的固定宽度可能放不下移动端的触控区。
         val buttonWidth = (children.count { it.str("kind") == "button" } * 56 - 8).coerceAtLeast(0)
         m = m.width(maxOf(n.num("width"), buttonWidth).dp)
     }
-    if (!card && n.num("height") > 0) m = m.heightIn(min = n.num("height").dp)
+    if (height == null && !card && n.num("height") > 0) m = m.heightIn(min = n.num("height").dp)
     if (n.num("max_height") > 0) m = m.heightIn(max = n.num("max_height").dp)
     if (n.flag("pulse")) {
         val alpha by rememberInfiniteTransition().animateFloat(.42f,1f,infiniteRepeatable(tween(750),RepeatMode.Reverse))
-        m = m.alpha(alpha)
+        m = m.pluginOpacity(alpha, overflow)
     }
     val container = kind == "box" || kind == "card"
     val actionRow = n.str("action_id").isNotBlank() &&
         (kind == "row" || container && n.str("direction") in listOf("row", "horizontal"))
-    val drop = if (container) drag?.drop(slot,n) else null
-    if (drop != null) {
-        val shape = n.containerShape()
-        m = m.clip(shape).border(2.dp, palette.button, shape).clickable {
-            drag = null
-            send(n.str("drop_action_id"),drop)
-        }
-    } else if (container && n.str("drag_type").isNotBlank() && "drag_payload" in n) {
-        m = m.clip(n.containerShape()).combinedClickable(onClick = { fire(n) },onLongClick = { drag = PluginDrag(slot,n) })
-    } else if (actionRow || n.str("action_id").isNotEmpty() && (kind == "badge" || container || kind == "link")) {
-        val shape = if (kind == "badge" || kind == "link") RoundedCornerShape(6.dp) else n.containerShape()
-        m = m.clip(shape).clickable(role = Role.Button) { fire(n) }
+    val tooltip = n.str("tooltip")
+    if (tooltip.isNotBlank() && n.str("action_id").isNotBlank()) {
+        m = m.semantics { contentDescription = tooltip }
     }
-    if (actionRow) m = m.heightIn(min = if (slot.slot == "main_header") 34.dp else 42.dp)
-    Box(m, contentAlignment = if (actionRow) Alignment.CenterStart else Alignment.TopStart) {
+    val drop = if (container) drag?.drop(slot,n) else null
+    val draggable = container && n.str("drag_type").isNotBlank() && "drag_payload" in n
+    val clickable = actionRow || n.str("action_id").isNotEmpty() && (kind == "badge" || container || kind == "link")
+    var feedback: Modifier? = null
+    if (drop != null || draggable || clickable) {
+        val shape = if (kind == "badge" || kind == "link") RoundedCornerShape(6.dp) else n.containerShape()
+        m = m.pluginClip(shape, overflow)
+        // 允许外伸时，只有独立的点击反馈层需要圆角遮罩，子节点与命中区域互不影响。
+        val source = if (overflow == "visible") remember { MutableInteractionSource() } else null
+        val indication = if (source == null) LocalIndication.current else null
+        if (source != null) feedback = Modifier.clip(shape).indication(source, LocalIndication.current)
+        m = when {
+            drop != null -> m.border(2.dp, palette.button, shape).clickable(source, indication) {
+                drag = null
+                send(n.str("drop_action_id"), drop)
+            }
+            draggable -> m.combinedClickable(source, indication, onClick = { fire(n) },
+                onLongClick = { drag = PluginDrag(slot, n) })
+            tooltip.isBlank() -> m.clickable(source, indication, role = Role.Button) { fire(n) }
+            else -> {
+                val context = LocalContext.current
+                m.combinedClickable(source, indication, role = Role.Button, onClick = { fire(n) },
+                    onLongClickLabel = "查看提示", onLongClick = { Toast.makeText(context, tooltip, Toast.LENGTH_LONG).show() })
+            }
+        }
+    }
+    if (actionRow && !positioned && height == null) m = m.heightIn(min = if (slot.slot == "main_header") 34.dp else 42.dp)
+    Box(m, contentAlignment = if (actionRow) Alignment.CenterStart else Alignment.TopStart,
+        propagateMinConstraints = fixedBounds || width != null || height != null) {
         when(kind) {
-            "box","card","section","column","row","collapsible","scroll" -> Container(n, children, card, color)
-            "grid" -> {
+            "box","card","section","column","row","collapsible","scroll" -> PluginLayers(children, hasLayers) {
+                Container(n, it, card, color)
+            }
+            "grid" -> PluginLayers(children, hasLayers) { flow ->
                 val count = n.num("columns",1).coerceAtLeast(1)
                 val gap = Arrangement.spacedBy(maxOf(8.dp, spacing(n.str("gap","sm"))))
-                if (count > 2 && !children.all { it.str("kind") == "progress" }) {
+                if (count > 2 && !flow.all { it.str("kind") == "progress" }) {
                     Row(Modifier.pluginHorizontalScroll(), horizontalArrangement = gap) {
-                        children.forEach { Node(it, Modifier.width(280.dp)) }
+                        flow.forEach { Node(it, Modifier.width(280.dp)) }
                     }
                 } else Column(Modifier.fillMaxWidth(), verticalArrangement = gap) {
-                    children.chunked(count).forEach { group ->
+                    flow.chunked(count).forEach { group ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = gap) {
                             group.forEach { Node(it, Modifier.weight(1f)) }
                             repeat(count - group.size) { Spacer(Modifier.weight(1f)) }
@@ -234,20 +327,8 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 if (caption.isNotBlank()) Text(caption, color = color, style = MaterialTheme.typography.labelSmall)
             }
             "dot" -> Box(Modifier.size(n.num("size",8).dp).background(color, RoundedCornerShape(50)))
-            "avatar" -> {
-                val size = when (n.str("size")) {
-                    "xs" -> if (slot.slot == "main_header") 18 else 22
-                    "sm" -> 28
-                    else -> n.num("size", 32)
-                }
-                val shape = RoundedCornerShape(50)
-                Box(Modifier.size(size.dp).background(palette.surfaceBg, shape)
-                    .background(palette.softBackground(color),shape),
-                    contentAlignment = Alignment.Center) {
-                    if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size((size * .7f).dp))
-                    else Text(n.str("name").take(1), color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                }
-            }
+            "vector" -> PluginVector(n)
+            "avatar" -> PluginAvatar(n, n.str("name"), avatarSize(n.str("size"), slot.slot == "main_header"), color)
             "icon" -> PluginIcon(n.str("name"), color, Modifier.size(n.num("size",18).dp))
             "alert","empty_state","stat" -> Column(Modifier.padding(8.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -334,6 +415,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "diff_editor" -> MeasuredPluginViewport { width -> DiffEditor(n, width) }
             else -> Text("暂不支持的组件 · $kind",color = palette.textSecondary)
         }
+        feedback?.let { Box(Modifier.matchParentSize().then(it)) }
     }
 }
 
@@ -392,7 +474,8 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     val row = kind == "row" || n.str("direction") in listOf("row","horizontal")
     val lane = n.str("surface") == "lane"
     val shape = n.containerShape()
-    val surface = when {
+    val style = n.obj("node_style")
+    val surface = palette.pluginColor(style?.get("bg")) ?: when {
         lane -> palette.sidebarBg
         card || n.str("surface") == "surface" -> palette.surfaceBg
         n.str("surface") in listOf("", "none", "transparent") -> Color.Transparent
@@ -400,8 +483,13 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     }
     var frame: Modifier = if (card || lane) Modifier.fillMaxWidth() else Modifier
     val border = n.pluginBorder
-    if (surface != Color.Transparent || border) frame = frame.clip(shape).background(surface)
-    if (border && n.flag("border")) frame = frame.border(1.dp,palette.hairline,shape)
+    if (surface != Color.Transparent || border) {
+        frame = frame.pluginClip(shape, style?.str("overflow")).background(surface, shape)
+    }
+    val borderWidth = style?.number("border_width")
+    if (borderWidth != null && borderWidth > 0f) {
+        frame = frame.border(borderWidth.dp, palette.pluginColor(style["border_color"]) ?: palette.hairline, shape)
+    } else if (border && n.flag("border")) frame = frame.border(1.dp,palette.hairline,shape)
     else if (border) frame = frame.background(palette.insetBg.copy(.32f), shape)
     if (n.flag("accent_bar")) frame = frame.drawBehind { drawRect(color,size = size.copy(width = 3.dp.toPx())) }
     val header = slot.slot == "main_header"
@@ -473,7 +561,8 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
         }
         val collapsible = kind == "collapsible"
         var open by remember(n.str("key")) { mutableStateOf(n.flag("default_open")) }
-        Column(frame, verticalArrangement = gap,
+        Column(frame, verticalArrangement = if (n.str("justify") == "center")
+            Arrangement.spacedBy(spacing, Alignment.CenterVertically) else gap,
             horizontalAlignment = if (n.str("align") == "center") Alignment.CenterHorizontally else Alignment.Start) {
             if (collapsible || n.str("title").isNotEmpty()) {
                 val title = if (collapsible) Modifier.fillMaxWidth().clip(shape).clickable { open = !open }.heightIn(min = 40.dp).padding(vertical = 4.dp) else Modifier
@@ -532,6 +621,7 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
             val arrangement = when {
                 avatars -> Arrangement.spacedBy(if (header) (-6).dp else (-4).dp)
                 n.str("justify") == "between" -> Arrangement.SpaceBetween
+                n.str("justify") == "center" -> Arrangement.spacedBy(spacing, Alignment.CenterHorizontally)
                 n.str("justify") == "end" -> Arrangement.spacedBy(spacing, Alignment.End)
                 else -> gap
             }

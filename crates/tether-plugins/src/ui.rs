@@ -293,6 +293,59 @@ pub struct ListItem {
     pub payload: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarShape {
+    Circle,
+    Squircle,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarVariant {
+    #[default]
+    Face,
+    Bauhaus,
+    Pixel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AvatarSize {
+    Xs,
+    Sm,
+    Md,
+    Lg,
+    #[serde(untagged)]
+    Pixels(u8),
+}
+
+impl<'de> Deserialize<'de> for AvatarSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // 只接受标量，避免枚举默认反序列化同时接受 {"xs": null}。
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Size {
+            Named(String),
+            Pixels(u8),
+        }
+        match Size::deserialize(deserializer)? {
+            Size::Pixels(n @ 18..=96) => Ok(Self::Pixels(n)),
+            Size::Pixels(_) => Err(serde::de::Error::custom("头像尺寸必须为 18 到 96 的整数")),
+            Size::Named(name) => match name.as_str() {
+                "xs" => Ok(Self::Xs),
+                "sm" => Ok(Self::Sm),
+                "md" => Ok(Self::Md),
+                "lg" => Ok(Self::Lg),
+                _ => Err(serde::de::Error::unknown_variant(
+                    &name,
+                    &["xs", "sm", "md", "lg"],
+                )),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletionTrigger {
@@ -313,6 +366,14 @@ pub struct CompletionItem {
     pub badge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_shape: Option<AvatarShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_src: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_variant: Option<AvatarVariant>,
 }
 
 /// 插件输入框和核心提示 RPC 共用的图片参数。
@@ -1280,7 +1341,15 @@ pub enum UiNode {
         key: Option<String>,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        size: Option<String>,
+        size: Option<AvatarSize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape: Option<AvatarShape>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src: Option<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<AvatarVariant>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

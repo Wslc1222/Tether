@@ -180,9 +180,8 @@ internal fun PluginUi.Message(n: JsonObject) {
             verticalArrangement = Arrangement.spacedBy(5.dp)) {
             n.obj("sender")?.let { sender ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Node(sender.merge {
-                        put("kind","avatar"); put("size",22); put("tone",sender.str("avatar_tone","accent"))
-                    })
+                    PluginAvatar(sender, sender.str("name"), 22, tone(sender.str("avatar_tone", "accent")),
+                        prefix = "avatar_", defaultShape = "squircle")
                     Text(sender.str("name"), Modifier.widthIn(max = 130.dp), color = palette.textPrimary,
                         style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     sender.nodes("badges").forEach { Node(it.merge { put("kind","badge") }) }

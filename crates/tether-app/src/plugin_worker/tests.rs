@@ -149,7 +149,7 @@ for raw in sys.stdin:
         render(Path('version.txt').read_text())
     elif event == 'ui.action':
         render(msg['action_id'] + ': ' + msg['payload']['value'])
-        print(json.dumps(dict(id='toast-1',method='app.toast',params={'message':msg['source']+':'+msg['slot']})),flush=True)
+        print(json.dumps(dict(id='toast-1',method='app.toast',params={'message':msg['origin']+':'+msg['source']+':'+msg['slot']})),flush=True)
     elif event == 'core.session_event' and msg['event']['kind']['type'] == 'prompt':
         render(msg['event']['kind']['text'])
     elif event == 'host.shutdown':
@@ -202,7 +202,7 @@ for raw in sys.stdin:
     let call = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
     assert_eq!(call.plugin, ID);
     assert_eq!(call.method, "app.toast");
-    assert_eq!(call.params["message"], "status_item:right_panel");
+    assert_eq!(call.params["message"], "desktop:status_item:right_panel");
     call.reply.send(Ok(json!({}))).unwrap();
 
     runtime.register_runner(Arc::new(TestRunner));

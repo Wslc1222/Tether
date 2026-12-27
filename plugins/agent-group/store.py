@@ -13,6 +13,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import avatars
+
 
 DEFAULT_TOPIC_TITLE = "新话题"
 EMPTY_TOPIC_PREDICATE = """
@@ -246,7 +248,7 @@ def message_text(message: dict[str, Any]) -> str:
     ) if part)
 
 
-def _record(row: sqlite3.Row) -> dict[str, Any]:
+def _record(row: sqlite3.Row, directory=None) -> dict[str, Any]:
     record = {
         key: row[key] for key in row.keys()
         if key not in {"alias", "max_hops", "hops_used", "recent_speakers_json", "tab_order"}
@@ -255,6 +257,9 @@ def _record(row: sqlite3.Row) -> dict[str, Any]:
         if column in record:
             raw = record.pop(column)
             record[name] = json.loads(raw) if raw is not None else None
+    if "avatar_json" in record:
+        scope = "member" if "display_name" in record else "template" if "runner_id" in record else "group"
+        record["avatar"] = avatars.decode(record.pop("avatar_json"), directory, scope, record["id"])
     if "allow_freeform" in record:
         record["allow_freeform"] = bool(record["allow_freeform"])
     return record
@@ -317,6 +322,9 @@ class Store:
             END
         """)
         for table, column, column_type in (
+            ("groups", "avatar_json", "TEXT"),
+            ("group_members", "avatar_json", "TEXT"),
+            ("member_templates", "avatar_json", "TEXT"),
             ("group_messages", "thinking_level", "TEXT"),
             ("group_messages", "instance_slot", "INTEGER"),
             ("group_messages", "images_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -410,13 +418,36 @@ class Store:
 
     def _one(self, sql: str, params: tuple) -> dict[str, Any] | None:
         row = self.connection.execute(sql, params).fetchone()
-        return _record(row) if row is not None else None
+        return _record(row, self._data_dir) if row is not None else None
 
     def _many(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        return [_record(row) for row in self.connection.execute(sql, params)]
+        return [_record(row, self._data_dir) for row in self.connection.execute(sql, params)]
+
+    def _data_path(self, name):
+        if self._data_dir is None:
+            self._temporary_data = TemporaryDirectory(prefix="tether-agent-group-")
+            self._data_dir = Path(self._temporary_data.name)
+        return self._data_dir / name
+
+    def import_avatar(self, source):
+        return avatars.import_image(source, self._data_path("avatars"))
+
+    def clean_avatars(self, drafts):
+        if self._data_dir is None:
+            return
+        directory = self._data_dir / "avatars"
+        if not directory.is_dir():
+            return
+        keep = {form["avatar"].get("src") for form in drafts if form and "avatar" in form}
+        for table in ("groups", "group_members", "member_templates"):
+            for row in self.connection.execute(f"SELECT avatar_json FROM {table} WHERE avatar_json IS NOT NULL"):
+                keep.add(avatars.decode(row[0], self._data_dir, "member", "").get("src"))
+        for file in directory.glob("*.png"):
+            if str(file) not in keep and avatars.MANAGED_NAME.fullmatch(file.name):
+                file.unlink(missing_ok=True)
 
     def _update(
-        self, table: str, row_id: str | int, changes: dict[str, Any], allowed: set[str],
+        self, table: str, row_id: str | int, changes: dict[str, Any], allowed: set[str], *, avatar=None,
     ) -> None:
         if not changes.keys() <= allowed:
             raise ValueError("包含无法修改的字段")
@@ -425,6 +456,8 @@ class Store:
             if name in JSON_COLUMNS else value
             for name, value in changes.items()
         }
+        if avatar is not None:
+            fields["avatar_json"] = avatars.encode(avatar)
         if table not in {"group_members", "topic_member_sessions"}:
             fields["updated_at_ms"] = now_ms()
         if fields:
@@ -484,7 +517,7 @@ class Store:
 
     def list_groups(self, include_archived: bool = False) -> list[dict[str, Any]]:
         return self._many(
-            """SELECT g.id, g.name, g.workspace_id, g.description, g.lead_member_id,
+            """SELECT g.id, g.name, g.workspace_id, g.description, g.lead_member_id, g.avatar_json,
                       g.active_topic_id, g.archived, g.created_at_ms, g.updated_at_ms, t.summary, t.summary_until_msg_id,
                       (SELECT coalesce(sum(unread_count), 0) FROM group_topics
                         WHERE group_id = g.id AND status = 'active') AS unread_count,
@@ -507,7 +540,7 @@ class Store:
             (include_archived,),
         )
 
-    def update_group(self, group_id: str, *, before_archive=None, **changes: Any) -> dict[str, Any]:
+    def update_group(self, group_id: str, *, before_archive=None, avatar=None, **changes: Any) -> dict[str, Any]:
         group = self.get_group(group_id)
         if group is None:
             raise KeyError(group_id)
@@ -521,7 +554,7 @@ class Store:
             if lead != group["lead_member_id"]:
                 self._set_lead(group_id, lead)
                 self._invalidate_roster(group_id)
-            self._update("groups", group_id, changes, GROUP_FIELDS)
+            self._update("groups", group_id, changes, GROUP_FIELDS, avatar=avatar)
             if changes.get("archived") and not group["archived"]:
                 self._cancel_pending_decisions_locked(group_id)
             if any(field in changes and changes[field] != group[field] for field in ("name", "description")):
@@ -961,29 +994,30 @@ class Store:
         self, name: str, runner_id: str, *, model: str | None = None, thinking_level: str | None = None,
         service_tier: str | None = None, permission_mode=_UNSET_PERMISSION,
         role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = True, max_concurrency: int = 1,
+        avatar=None, new_id=None,
     ) -> dict[str, Any]:
         fields = {"name": name, "runner_id": runner_id, "max_concurrency": max_concurrency, "can_edit_files": can_edit_files}
         if permission_mode is not _UNSET_PERMISSION:
             fields["permission_mode"] = permission_mode
         _validate_member_config(fields, "name", "模版名称")
-        template_id = uuid.uuid4().hex
+        template_id = new_id or uuid.uuid4().hex
         self._check_member_template_name(fields["name"], template_id)
         ts = now_ms()
         with self.connection:
             inserted = self.connection.execute(
                 """INSERT INTO member_templates (id, name, runner_id, model, thinking_level, service_tier, role_prompt,
-                   is_lead, can_edit_files, permission_mode, max_concurrency, sort_order, created_at_ms, updated_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   is_lead, can_edit_files, permission_mode, max_concurrency, avatar_json, sort_order, created_at_ms, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        (SELECT coalesce(max(sort_order), -1) + 1 FROM member_templates), ?, ?)
                    ON CONFLICT(name) DO NOTHING""",
                 (template_id, fields["name"], fields["runner_id"], model, thinking_level, service_tier, role_prompt,
-                 is_lead, fields["can_edit_files"], fields["permission_mode"], max_concurrency, ts, ts),
+                 is_lead, fields["can_edit_files"], fields["permission_mode"], max_concurrency, avatars.encode(avatar) if avatar else None, ts, ts),
             )
             if not inserted.rowcount:
                 raise ValueError(f"模版 {fields['name']} 已存在")
         return self.get_member_template(template_id)
 
-    def update_member_template(self, template_id: str, **changes: Any) -> dict[str, Any]:
+    def update_member_template(self, template_id: str, *, avatar=None, **changes: Any) -> dict[str, Any]:
         if self.get_member_template(template_id) is None:
             raise KeyError(template_id)
         _validate_member_config(changes, "name", "模版名称")
@@ -991,7 +1025,7 @@ class Store:
             self._check_member_template_name(changes["name"], template_id)
         try:
             with self.connection:
-                self._update("member_templates", template_id, changes, TEMPLATE_FIELDS)
+                self._update("member_templates", template_id, changes, TEMPLATE_FIELDS, avatar=avatar)
         except sqlite3.IntegrityError as error:
             if str(error) != "UNIQUE constraint failed: member_templates.name":
                 raise
@@ -1027,19 +1061,19 @@ class Store:
         self, group_id: str, display_name: str, runner_id: str,
         *, role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = True, permission_mode=_UNSET_PERMISSION,
         model: str | None = None, thinking_level: str | None = None, service_tier: str | None = None,
-        color_tone: str = "info", max_concurrency: int = 1,
+        color_tone: str = "info", max_concurrency: int = 1, avatar=None, new_id=None,
     ) -> dict[str, Any]:
         group = self.get_group(group_id)
         if group is None:
             raise KeyError(group_id)
-        member_id = uuid.uuid4().hex
+        member_id = new_id or uuid.uuid4().hex
         fields = {"display_name": display_name, "runner_id": runner_id,
                   "max_concurrency": max_concurrency, "can_edit_files": can_edit_files}
         if permission_mode is not _UNSET_PERMISSION:
             fields["permission_mode"] = permission_mode
         self.validate_member_changes(group_id, member_id, fields)
         fields.update(role_prompt=role_prompt, model=model, thinking_level=thinking_level, service_tier=service_tier,
-                      color_tone=color_tone, is_lead=is_lead)
+                      color_tone=color_tone, is_lead=is_lead, avatar=avatar)
         with self.connection:
             self._insert_member(group_id, member_id, fields)
         return self.get_member(member_id)
@@ -1049,12 +1083,13 @@ class Store:
         self.connection.execute(
             f"""INSERT INTO group_members (id, group_id, {"alias," if alias else ""} display_name, role_prompt,
                can_edit_files, permission_mode, runner_id, model, thinking_level, service_tier, color_tone, max_concurrency,
-               sort_order, created_at_ms)
-               VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+               avatar_json, sort_order, created_at_ms)
+               VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                    (SELECT coalesce(max(sort_order), -1) + 1 FROM group_members WHERE group_id = ?), ?)""",
             (member_id, group_id, *alias, fields["display_name"], fields["role_prompt"], fields["can_edit_files"], fields["permission_mode"],
              fields["runner_id"], fields["model"], fields["thinking_level"], fields["service_tier"],
-             fields.get("color_tone", "info"), fields["max_concurrency"], group_id, now_ms()),
+             fields.get("color_tone", "info"), fields["max_concurrency"],
+             avatars.encode(fields["avatar"]) if fields.get("avatar") else None, group_id, now_ms()),
         )
         if fields["is_lead"]:
             self._set_lead(group_id, member_id)
@@ -1150,7 +1185,7 @@ class Store:
             "SELECT id FROM group_members WHERE group_id = ? ORDER BY sort_order, rowid", (group_id,),
         )]
 
-    def update_member(self, member_id: str, *, delegation_updates=(), **changes: Any) -> dict[str, Any]:
+    def update_member(self, member_id: str, *, delegation_updates=(), avatar=None, **changes: Any) -> dict[str, Any]:
         member = self.get_member(member_id)
         if member is None:
             raise KeyError(member_id)
@@ -1191,7 +1226,8 @@ class Store:
             )
             if self._legacy_alias_column and "display_name" in changes:
                 changes["alias"] = changes["display_name"]
-            self._update("group_members", member_id, changes, (MEMBER_FIELDS - set(EXECUTION_FIELDS)) | {"alias"})
+            self._update("group_members", member_id, changes,
+                         (MEMBER_FIELDS - set(EXECUTION_FIELDS)) | {"alias"}, avatar=avatar)
             if lead_changed:
                 self._set_lead(member["group_id"], member_id if lead else None)
             if lead_changed or changed & {"display_name", "sort_order", "model", "thinking_level"}:
@@ -1268,10 +1304,7 @@ class Store:
     def _persist_images(self, images: list[dict], cleanup: ExitStack) -> list[dict]:
         if not images:
             return []
-        if self._data_dir is None:
-            self._temporary_data = TemporaryDirectory(prefix="tether-agent-group-")
-            self._data_dir = Path(self._temporary_data.name)
-        directory = self._data_dir / "attachments"
+        directory = self._data_path("attachments")
         saved = []
         for image in images:
             media_type = image["media_type"]
