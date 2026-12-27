@@ -4,7 +4,6 @@ import re
 from collections import Counter
 from datetime import datetime
 from heapq import heappop, heappush
-from itertools import pairwise
 from math import ceil, cos, dist, hypot, pi, sin
 from zlib import crc32
 
@@ -678,10 +677,11 @@ def _canvas_route(start, end, obstacles, width, height, size, names):
         for (ox, oy), (ax, ay), (bx, by) in ((start, points[0], points[1]), (end, points[-1], points[-2])):
             if (ax - ox) * (bx - ax) + (ay - oy) * (by - ay) <= 0:
                 return
-        length = sum(dist(a, b) for a, b in pairwise(points))
+        segments = list(zip(points, points[1:]))
+        length = sum(dist(a, b) for a, b in segments)
         if length >= shortest or any(not (3 <= u <= width - 3 and 3 <= v <= height - 3) for u, v in points):
             return
-        if any(_segment_hits_box(a, b, box) for a, b in pairwise(points) for box in obstacles):
+        if any(_segment_hits_box(a, b, box) for a, b in segments for box in obstacles):
             return
         best, shortest = points, length
 
