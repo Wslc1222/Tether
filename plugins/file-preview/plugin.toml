@@ -8,6 +8,8 @@ icon = "file-text"
 subscribe = ["workspaces", "sessions", "focus"]
 slots = ["popover", "right_panel", "command_tab"]
 right_panel_width = 500
+panel_header = false
+popover_header = false
 
 [[entries.header_actions]]
 id = "toggle_preview"
@@ -16,7 +18,7 @@ requires = ["workspace"]
 surfaces = ["card", "panel", "tab"]
 icon = "file-text"
 label = "文件预览"
-mode = "action"
+mode = "popover"
 
 [webview]
 entry = "web/index.html"

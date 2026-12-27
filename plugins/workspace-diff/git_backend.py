@@ -144,6 +144,18 @@ class Repository:
             previous, origin = entries.get(name, ("", ""))
             entries[name] = (previous + xy, old or origin)
 
+        # 对已跟踪文件也应用两侧的预览上限。批量读取 HEAD 大小，不逐文件启动 Git。
+        tracked = [old or name for name, (xy, old) in entries.items() if "?" not in xy]
+        oversized = set()
+        if self.has_head:
+            for start in range(0, len(tracked), 128):
+                tree = git(self.root, "ls-tree", "-lz", "HEAD", "--", *tracked[start:start + 128])
+                for record in tree.decode().split("\0")[:-1]:
+                    meta, path = record.split("\t", 1)
+                    size = meta.split()[-1]
+                    if size.isdigit() and int(size) > MAX_PREVIEW_BYTES:
+                        oversized.add(path)
+
         changes = []
         for name, (xy, old) in sorted(entries.items()):
             path = str(Path(name).relative_to(self.prefix))
@@ -186,7 +198,12 @@ class Repository:
                 if old and old in counts:
                     deleted += counts[old][1]
             old_path = str(Path(old).relative_to(self.prefix)) if old else ""
-            changes.append(Change(path, code, added or 0, deleted, old_path, lines_omitted=added is None))
+            omitted = added is None or (old or name) in oversized
+            if self.has_head and code != "?" and not omitted:
+                target = self.workspace / path
+                omitted = target.is_file() and target.lstat().st_size > MAX_PREVIEW_BYTES
+            changes.append(Change(path, code, 0 if omitted else added, 0 if omitted else deleted,
+                                  old_path, lines_omitted=omitted))
         return changes
 
     def preview(self, change: Change) -> Preview:

@@ -27,7 +27,7 @@ class PreviewTests(unittest.TestCase):
         self.root = Path(temp.name) / "project"
         self.root.mkdir()
 
-    def test_toggle_before_first_focus_uses_view_only_from_app_state(self):
+    def test_toggle_before_first_focus_does_not_assume_workspace(self):
         frames = []
         with patch("main.emit", frames.append):
             plugin = Plugin()
@@ -37,10 +37,7 @@ class PreviewTests(unittest.TestCase):
             request = frames.pop()
             self.assertEqual(request["method"], "app.get_focus_context")
             plugin.handle(dict(event="ui.action", params={"action_id": "toggle_preview"}))
-            state = frames.pop()
-            plugin.handle(dict(id=state["id"], ok=True,
-                               result=dict(active_view="plugin:owner", active_workspace_id="command")))
-            self.assertEqual(frames[-1]["params"], {"open": True, "role": "inspector"})
+            self.assertEqual(frames.pop()["method"], "ui.render")
             self.assertIsNone(plugin.tree_root)
             plugin.handle(dict(event="app.focus_changed", params=dict(view="plugin:owner", workspace_id=None)))
             plugin.handle(dict(id=request["id"], ok=True, result=dict(view="command", workspace_id="command")))
@@ -346,7 +343,9 @@ class PreviewTests(unittest.TestCase):
         self.assertIn('scope = "context"', top)
         self.assertIn('requires = ["workspace"]', top)
         self.assertIn('surfaces = ["card", "panel", "tab"]', top)
-        self.assertNotIn("panel_header = false", top)
+        self.assertIn("panel_header = false", top)
+        self.assertIn("popover_header = false", top)
+        self.assertIn('mode = "popover"', top)
 
     def test_popover_card_empty_and_with_recent_files(self):
         plugin = Plugin()
@@ -354,25 +353,22 @@ class PreviewTests(unittest.TestCase):
         plugin.bucket.tree_workspace_id = "ws"
         empty_card = plugin.build_popover_card()
         self.assertEqual(empty_card["kind"], "column")
-        hero = empty_card["children"][0]
+        head, hero = empty_card["children"]
+        self.assertEqual(head["children"][-1]["action_id"], "card_close")
         self.assertEqual(hero["node_style"]["elevation"], "card")
         self.assertTrue(hero["node_style"]["inner_highlight"])
         self.assertEqual(hero["node_style"]["border_color"], "$border.highlight")
         self.assertEqual(hero["node_style"]["gradient"]["from"], "$surface.island")
         self.assertEqual(hero["node_style"]["gradient"]["to"], "$tint.soft")
-        ws_title = hero["children"][0]["children"][1]
-        self.assertEqual(ws_title["node_style"], {"flex_grow": 1, "min_width": 0})
-        self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(empty_card, ensure_ascii=False))
-
         paths = [self.put(f"f{i}.py", "x" * (i + 10)) for i in range(5)]
         for p in paths:
             plugin.bucket.select(p, "ws")
         plugin.bucket.tabs[paths[3]]["draft"] = "dirty"
         card = plugin.build_popover_card()
-        self.assertEqual(card["children"][0]["children"][0]["children"][1]["value"], "f4.py")
-        badges = card["children"][0]["children"][1]["children"]
-        self.assertEqual([b["label"] for b in badges], ["PY", "14 B"])
-        recent_col = card["children"][1]
+        head, hero, recent_col = card["children"]
+        self.assertIn("f4.py", json.dumps(hero))
+        self.assertEqual([b["label"] for b in hero["children"][1]["children"]], ["PY", "14 B", "1 行"])
+        self.assertEqual([b.get("icon") for b in head["children"][-4:]], ["arrow-left", None, "arrow-right", "close"])
         self.assertEqual(recent_col["key"], "fp-card-recent")
         recent_rows = recent_col["children"][1:]
         self.assertEqual(len(recent_rows), 3)
@@ -380,7 +376,31 @@ class PreviewTests(unittest.TestCase):
         self.assertTrue(recent_rows[0]["popover_trigger"])
         self.assertEqual(recent_rows[0]["payload"]["path"], str(paths[3]))
         self.assertIn("● PY", json.dumps(recent_rows[0], ensure_ascii=False))
-        self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(card, ensure_ascii=False))
+        with patch("main.emit") as emit:
+            plugin.handle(dict(event="ui.action", params=dict(action_id="card_next")))
+            last = emit.call_args.args[0]["params"]["root"]
+        self.assertEqual(last["children"][2]["children"][1]["payload"]["path"], str(paths[0]))
+        self.assertEqual(len(last["children"][2]["children"]), 2)
+
+    def test_card_bounded_read_dirty_and_missing(self):
+        plugin = Plugin()
+        self.assertIn("card_close", json.dumps(plugin.build_popover_card()))
+        path = self.put("big.pdf", "%PDF")
+        plugin.bucket.select(path, None)
+        with patch("main.preview", side_effect=AssertionError), patch.object(Path, "open") as opened:
+            opened.return_value.__enter__.return_value.read.return_value = b"%PDF"
+            plugin.build_popover_card()
+            opened.return_value.__enter__.return_value.read.assert_called_once_with(4097)
+            opened.reset_mock()
+            plugin.bucket.tabs[path]["draft"] = "first line\nsecond line\nthird line"
+            card = json.dumps(plugin.build_popover_card())
+            opened.assert_not_called()
+            self.assertIn("first line", card)
+            self.assertIn("second line", card)
+            self.assertNotIn("third line", card)
+        del plugin.bucket.tabs[path]["draft"]
+        path.unlink()
+        self.assertIn("card_close", json.dumps(plugin.build_popover_card()))
 
     def test_web_interactions(self):
         import subprocess

@@ -1368,7 +1368,7 @@ entry = "index.html"
         evaluate_editor_script(
             &view,
             r#"
-            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='源码编辑').click();
+            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='源码').click();
             window.field=document.querySelector('textarea');
             window.field.value='已同步';
             window.field.dispatchEvent(new Event('input'));
@@ -1412,7 +1412,7 @@ entry = "index.html"
         );
         wait("document.querySelector('article img')?.naturalWidth===12");
         evaluate_editor_script(&view,"window.originalImage=document.querySelector('article img');document.querySelector('#slot').click();'ok'");
-        wait("!document.body.classList.contains('panel') && window.originalImage===document.querySelector('article img')");
+        wait("document.body.classList.contains('is-tab') && window.originalImage===document.querySelector('article img')");
         evaluate_editor_script(
             &view,
             "addEventListener('message',e=>window.childBridge=e.data);'ok'",
@@ -1431,7 +1431,7 @@ entry = "index.html"
             };
             document.querySelector('#slot').click(); 'ok'"#,
         );
-        wait("document.body.classList.contains('panel')");
+        wait("document.body.classList.contains('is-panel')");
         plugins_host.set_slot_visible(id, RightPanel, true).unwrap();
         assert!(executor.block_on(plugins_host.open_file(&pdf, None)));
         wait("document.querySelector('img.pdf-page')?.naturalWidth>0");
@@ -1455,7 +1455,7 @@ entry = "index.html"
             .set_slot_visible(id, RightPanel, false)
             .unwrap();
         plugins_host.set_slot_visible(id, CommandTab, true).unwrap();
-        wait("!document.body.classList.contains('panel')");
+        wait("document.body.classList.contains('is-tab')");
         assert_eq!(
             evaluate_editor_script(
                 &view,
@@ -1476,13 +1476,15 @@ entry = "index.html"
         wait("window.badPages==='422,422,422,422'");
         // 首页面宽只有 0.01 点，位图宽度取整为零。文档可解析，仍能跳至第二页。
         assert!(executor.block_on(plugins_host.open_file(&narrow, None)));
-        wait("document.querySelector('#tools small')?.textContent==='第 1 页无法绘制，共 3 页'");
+        wait("document.querySelector('.pdf-status')?.title==='第 1 页无法绘制，共 3 页' && document.querySelector('.pdf-status').textContent==='第 1 页失败'");
         evaluate_editor_script(
             &view,
             r#"Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.getAttribute('aria-label')==='跳过' && !b.hidden).click(); 'ok'"#,
         );
         wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
 
+        // 等 PDF 绘制失败提示消失，后续断言只检查图片重挂载产生的提示。
+        wait("document.querySelector('#notice').hidden");
         // 后台标签被短暂隐藏时，宿主收回旧页授权，同一标签重挂载只应申请一次新授权。
         assert!(executor.block_on(plugins_host.open_file(&png, None)));
         wait("document.querySelector('.stage img')?.naturalWidth===1");
@@ -1552,7 +1554,7 @@ entry = "index.html"
         evaluate_editor_script(
             &view,
             r#"
-            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='源码编辑').click();
+            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='源码').click();
             window.field=document.querySelector('textarea');
             window.field.value='离开前的最后一次输入';
             window.field.dispatchEvent(new Event('input'));

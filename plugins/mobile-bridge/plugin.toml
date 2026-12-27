@@ -9,7 +9,7 @@ icon = "smartphone"
 remote_surface = true
 subscribe = ["*", "plugins"]
 slots = ["popover", "settings_section"]
-popover_size = "md"
+popover_size = "lg"
 popover_header = false
 settings_section_position = "top"
 

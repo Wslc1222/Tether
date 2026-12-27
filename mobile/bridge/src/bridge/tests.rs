@@ -204,7 +204,7 @@ fn approval_schema_sas_and_paired_config() {
         if value["event"] == "ui.render" {
             let root = &value["params"]["root"];
             serde_json::from_value::<tether_plugins::UiNode>(root.clone()).unwrap();
-            assert!(root.to_string().contains("091-301"));
+            assert!(root.to_string().contains("091 · 301"));
             assert!(root.to_string().contains("lan_allow:lan-req-1"));
             rendered += 1;
         }
@@ -503,4 +503,173 @@ async fn invite_uses_utf8_length_and_only_public_host_fields() {
         .await
         .unwrap();
     assert!(b.invites.join_next().await.unwrap().unwrap());
+}
+
+fn last_event<'a>(bridge: &'a Bridge, name: &str) -> &'a Value {
+    bridge
+        .outbox
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            Frame::Event { event, params } if event == name => Some(params),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn badge_priority_follows_approval_relay_and_device_changes() {
+    let mut b = fixture();
+    b.authenticated.insert(ConnKey::Lan(2), "pixel".into());
+    b.authenticated.insert(ConnKey::Lan(3), "pixel".into());
+    b.settings.relay_url = "invalid".into();
+    let _phone = phone(&mut b, 1);
+    request(&mut b, 1, "other");
+    let check = |b: &Bridge, count, dot, tone: Option<&str>, tooltip: Option<&str>| {
+        assert_eq!(
+            last_event(b, "ui.set_badge"),
+            &json!({"target":"header","action_id":"mobile_status",
+            "count":count,"dot":dot,"tone":tone,"tooltip":tooltip})
+        );
+    };
+    check(
+        &b,
+        1,
+        false,
+        Some("warning"),
+        Some("手机远控 · 1 个待核对请求"),
+    );
+    b.ui_action("lan_deny:lan-req-1");
+    check(
+        &b,
+        0,
+        true,
+        Some("warning"),
+        Some("手机远控 · 中继地址无效"),
+    );
+    b.settings.relay_url = "wss://relay.example".into();
+    b.relay_config = Some(relay::Config {
+        url: Url::parse(&b.settings.relay_url).unwrap(),
+        host_id: "mac-test".into(),
+        host_key: "key".into(),
+        access: String::new(),
+    });
+    b.relay_event(relay::Event::Disconnected);
+    check(&b, 0, true, Some("warning"), Some("手机远控 · 中继重连中"));
+    b.relay_event(relay::Event::Ready {
+        outgoing: mpsc::channel(1).0,
+    });
+    check(
+        &b,
+        0,
+        true,
+        Some("success"),
+        Some("手机远控 · 1 台设备在线"),
+    );
+    b.connection_closed(&ConnKey::Lan(2));
+    check(
+        &b,
+        0,
+        true,
+        Some("success"),
+        Some("手机远控 · 1 台设备在线"),
+    );
+    b.connection_closed(&ConnKey::Lan(3));
+    check(&b, 0, false, None, None);
+}
+
+#[test]
+fn regenerate_in_popover_preserves_view_and_expiry_removes_link() {
+    let mut b = fixture();
+    b.relay_config = Some(relay::Config {
+        url: Url::parse("wss://relay.example").unwrap(),
+        host_id: "mac-test".into(),
+        host_key: "key".into(),
+        access: "test-access".into(),
+    });
+    b.outgoing = Some(mpsc::channel(1).0);
+    b.ui_action(ui::GENERATE_ACTION);
+    assert!(!b.pairing_open);
+    let original = b.pair_link().unwrap().1;
+    b.ui_action(ui::OPEN_ACTION);
+    assert_eq!(original, b.pair_link().unwrap().1);
+    assert!(b.pairing_open);
+    b.ui_action(ui::GENERATE_ACTION);
+    assert!(b.pairing_open);
+    b.pair = Some(PairCode::generate(Instant::now() - Duration::from_secs(301)).unwrap());
+    b.outbox.clear();
+    b.tick();
+    assert!(b.pairing_open);
+    b.ui_action(ui::COPY_ACTION);
+    for frame in &b.outbox {
+        let value = json!(frame);
+        assert_ne!(value["method"], "app.clipboard_write");
+        if value["event"] == "ui.render" {
+            let tree = value["params"]["root"].to_string();
+            assert!(tree.contains("配对码已过期") && tree.contains("\"disabled\":true"));
+            assert!(!tree.contains("test-access") && !tree.contains("pair-qr"));
+        }
+    }
+    b.ui_action(ui::REGENERATE_IN_POPOVER_ACTION);
+    assert!(b.pairing_open && b.pair_link().is_some());
+    b.ui_action(ui::BACK_ACTION);
+    assert!(!b.pairing_open);
+}
+
+#[test]
+fn concurrent_sas_patches_expire_independently_and_restore_invite() {
+    let mut b = fixture();
+    b.local.port = Some(1234);
+    b.local.phones.insert(
+        "nearby".into(),
+        bonjour::Phone {
+            name: "测试手机".into(),
+            addr: "192.168.1.2:1234".parse().unwrap(),
+        },
+    );
+    let _first = phone(&mut b, 1);
+    let _second = phone(&mut b, 2);
+    b.request_lan(
+        b.target(ConnKey::Lan(1)),
+        "nearby".into(),
+        "测试手机".into(),
+        "0".repeat(32),
+        pairing::Initiator::Host,
+    );
+    request(&mut b, 2, "other");
+    assert!(!last_event(&b, "ui.render")
+        .to_string()
+        .contains("lan_invite:nearby"));
+    assert_eq!(last_event(&b, "ui.set_badge")["count"], 2);
+    let now = Instant::now();
+    b.local.requests[0].expires = now + Duration::from_secs(12);
+    b.local.requests[1].expires = now + Duration::from_secs(40);
+    b.outbox.clear();
+    b.tick();
+    for slot in SLOTS {
+        for (key, label) in [
+            ("sas-expiry:lan-req-1", "12 秒"),
+            ("sas-expiry:lan-req-2", "40 秒"),
+        ] {
+            assert!(b
+                .outbox
+                .iter()
+                .any(|frame| matches!(frame,Frame::Event{event,params}
+                if event=="ui.render_patch" && params["slot"]==slot && params["key"]==key
+                && params["node"]["key"]==key && params["node"]["value"]==label)));
+        }
+    }
+    b.local.requests[0].expires = now;
+    b.outbox.clear();
+    b.tick();
+    assert_eq!(last_event(&b, "ui.set_badge")["count"], 1);
+    let tree = last_event(&b, "ui.render").to_string();
+    assert!(tree.contains("lan_invite:nearby") && tree.contains("sas-expiry:lan-req-2"));
+    assert!(!tree.contains("lan-req-1"));
+    b.local.requests[0].expires = now;
+    b.tick();
+    assert_eq!(last_event(&b, "ui.set_badge")["count"], 0);
+    assert!(!last_event(&b, "ui.render")
+        .to_string()
+        .contains("sas-expiry:"));
 }

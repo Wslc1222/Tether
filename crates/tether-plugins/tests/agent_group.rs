@@ -1336,7 +1336,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(cover["size"], 64);
     assert_eq!(cover["shape"], "squircle");
     assert_eq!(cover["variant"], "bauhaus");
-    assert_eq!(cover["seed"], format!("group:{group_id}"));
+    assert_eq!(cover["seed"], format!("group:{GROUP}"));
     assert!(action(editor, "avatar_pick").is_some());
     assert_eq!(keyed(settings, "gs_name").unwrap()["value"], GROUP);
     assert_eq!(
@@ -2926,7 +2926,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         assert!(has_text(chip, &format!("执行者-{slot}")));
         assert!(chip["tooltip"].as_str().unwrap().contains("生成中"));
         let avatar = find_node(chip, &|n| n["kind"] == "avatar").unwrap();
-        assert_eq!(avatar["seed"], format!("member:{member_id}"));
+        assert_eq!(avatar["seed"], "member:执行者");
         assert!(keyed(chip, &format!("slot-badge-{member_id}#{slot}")).is_some());
         assert_eq!(
             chip["payload"],

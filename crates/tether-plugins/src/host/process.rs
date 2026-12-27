@@ -907,16 +907,18 @@ pub(super) async fn dispatch_shared(
                 target: String,
                 #[serde(default)]
                 action_id: Option<String>,
-                #[serde(default)]
-                dot: bool,
-                #[serde(default)]
-                count: u64,
+                #[serde(flatten)]
+                badge: BadgeState,
             }
             let p: Params = parse(params)?;
-            let badge = BadgeState {
-                dot: p.dot,
-                count: p.count,
-            };
+            let badge = p.badge;
+            if badge
+                .tooltip
+                .as_deref()
+                .is_some_and(|text| text.trim().is_empty())
+            {
+                return Err(RpcError::invalid_params("tooltip 不能为空"));
+            }
             match p.target.as_str() {
                 "rail" => {
                     ctx.view.update(PluginChange::Badge, |data| {

@@ -444,50 +444,13 @@ impl TetherWindow {
                     let SetModalParams { open, title, size } = SetModalParams::deserialize(&params)
                         .map_err(|error| RpcError::invalid_params(error.to_string()))?;
                     if open {
-                        let card = self
-                            .plugins
-                            .cards
-                            .get(&plugin)
-                            .filter(|card| card.snapshot.enabled)
-                            .ok_or_else(|| RpcError::unavailable("插件未启用"))?;
-                        let manifest = &card.snapshot.manifest;
-                        if !manifest.slots.contains(&PluginSlot::Modal) {
-                            return Err(RpcError::new("forbidden", "插件未声明 modal 槽位"));
-                        }
-                        let title = title
-                            .filter(|title| !title.trim().is_empty())
-                            .unwrap_or_else(|| manifest.name.clone());
-                        let size = size.unwrap_or_default();
-                        let restart_count = card.snapshot.restart_count;
-                        self.dismiss_plugin_popover(cx);
-                        self.close_system_popover(cx);
-                        if let Some(modal) = self.plugins.modal.as_mut().filter(|modal| {
-                            modal.plugin_id == plugin && modal.restart_count == restart_count
-                        }) {
-                            modal.title = title;
-                            modal.size = size;
-                        } else {
-                            self.close_plugin_modal(window, cx);
-                            let return_focus = self.plugin_layer_return_focus(window, cx);
-                            self.close_model_picker(window, cx, false);
-                            let focus = cx.focus_handle();
-                            let return_focus = if let Some(dialog) = self.plugins.dialog.as_mut() {
-                                dialog.return_focus.replace(focus.clone())
-                            } else {
-                                focus.focus(window, cx);
-                                return_focus
-                            };
-                            self.plugins.modal = Some(PluginModal {
-                                plugin_id: plugin,
-                                title,
-                                size,
-                                restart_count,
-                                focus,
-                                return_focus,
-                            });
-                            self.set_overlay_open("plugin-modal", true, cx);
-                        }
-                        cx.notify();
+                        self.open_plugin_modal(
+                            plugin,
+                            title,
+                            size.unwrap_or_default(),
+                            window,
+                            cx,
+                        )?;
                     } else if self
                         .plugins
                         .modal
@@ -760,15 +723,6 @@ impl TetherWindow {
                     if self.persistent_panel_owner() == Some(plugin) {
                         self.set_plugin_panel_open(false, cx);
                     }
-                    if self
-                        .plugins
-                        .right
-                        .popover
-                        .as_ref()
-                        .is_some_and(|p| p.plugin_id == plugin)
-                    {
-                        self.dismiss_plugin_popover(cx);
-                    }
                 }
                 let mut next = CommandTab {
                     return_view: None,
@@ -868,6 +822,63 @@ impl TetherWindow {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn open_plugin_modal(
+        &mut self,
+        plugin: String,
+        title: Option<String>,
+        size: ModalSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RpcError> {
+        let card = self
+            .plugins
+            .cards
+            .get(&plugin)
+            .filter(|card| card.snapshot.enabled)
+            .ok_or_else(|| RpcError::unavailable("插件未启用"))?;
+        let manifest = &card.snapshot.manifest;
+        if !manifest.slots.contains(&PluginSlot::Modal) {
+            return Err(RpcError::new("forbidden", "插件未声明 modal 槽位"));
+        }
+        let title = title
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| manifest.name.clone());
+        let restart_count = card.snapshot.restart_count;
+        self.dismiss_plugin_popover(cx);
+        self.close_system_popover(cx);
+        if let Some(modal) = self
+            .plugins
+            .modal
+            .as_mut()
+            .filter(|modal| modal.plugin_id == plugin && modal.restart_count == restart_count)
+        {
+            modal.title = title;
+            modal.size = size;
+        } else {
+            self.close_plugin_modal(window, cx);
+            let return_focus = self.plugin_layer_return_focus(window, cx);
+            self.close_model_picker(window, cx, false);
+            let focus = cx.focus_handle();
+            let return_focus = if let Some(dialog) = self.plugins.dialog.as_mut() {
+                dialog.return_focus.replace(focus.clone())
+            } else {
+                focus.focus(window, cx);
+                return_focus
+            };
+            self.plugins.modal = Some(PluginModal {
+                plugin_id: plugin,
+                title,
+                size,
+                restart_count,
+                focus,
+                return_focus,
+            });
+            self.set_overlay_open("plugin-modal", true, cx);
+        }
+        cx.notify();
         Ok(())
     }
 

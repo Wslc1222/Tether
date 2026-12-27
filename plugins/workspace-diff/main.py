@@ -35,8 +35,11 @@ class WorkspaceDiff:
         self.repo_filter = ""
         self.expanded = {}
         self.file_groups = {}
+        self.collapsed_dirs = set()
+        self.category = "all"
         self.picker_open = False
         self.cursor = (1, 1)
+        self.hunks = (0, None)
         self.changes = []
         self.preview = None
         self.revision = 0
@@ -94,6 +97,7 @@ class WorkspaceDiff:
     def reset_document(self, preview) -> None:
         self.preview = preview
         self.cursor = (1, 1)
+        self.hunks = (0, None)
         self.revision += 1
         # 加载时的版本号即文档身份。保存只推进版本号，重载才更换身份。
         self.loaded_doc_id = self.revision
@@ -128,14 +132,10 @@ class WorkspaceDiff:
             if self.overview_category != "all" and not ui.filter_by_category(self.changes, self.overview_category):
                 self.overview_category = "all"
                 self.overview_page = 0
-            _, total_pages = ui.overview_page_count(
-                self.repositories, self.expanded, self.overview_category,
-            )
-            self.overview_page = min(max(self.overview_page, 0), total_pages - 1)
-            root = ui.overview(
+            root, self.overview_page = ui.overview(
                 self.name, self.repositories, self.changes, self.repo_id, self.expanded,
                 self.selected_path, self.dirty, self.empty, self.focus_workspace_id != self.loaded_workspace_id,
-                draft_protected=self.draft_protected, hint=self.hint, inspector=self.focus_view != "command",
+                draft_protected=self.draft_protected, hint=self.hint,
                 category=self.overview_category, page=self.overview_page,
             )
             notify("ui.render", slot=POPOVER, root=root)
@@ -145,7 +145,8 @@ class WorkspaceDiff:
                 repo_id=self.repo_id, repo_filter=self.repo_filter, inspector=self.focus_view != "command",
                 changes=self.changes, preview=self.preview, revision=self.revision,
                 workspace_id=self.loaded_workspace_id, doc_id=self.loaded_doc_id,
-                sync_mode=self.sync_mode, cursor=self.cursor,
+                sync_mode=self.sync_mode, cursor=self.cursor, hunks=self.hunks,
+                category=self.category, collapsed_dirs=self.collapsed_dirs,
                 expanded=self.file_groups, picker_open=self.picker_open,
                 mode=self.modes[self.slot], soft_wrap=self.soft_wrap, query=self.query,
                 dirty=self.dirty, hint=self.hint, empty=self.empty,
@@ -157,7 +158,9 @@ class WorkspaceDiff:
         # 在宿主展示目标槽位前替换历史快照。可见槽位之间切换无需重新读盘。
         hidden = self.slot is None
         self.slot = slot
-        if hidden:
+        # 宿主左拉升格时先卸载右栏，再挂载全宽弹窗。沿用编辑器身份和当前快照。
+        if hidden and not (slot == MODAL and self.preview and
+                           (self.draft_protected or self.target_workspace == self.workspace)):
             self.refresh(opening=True)
         else:
             self.render()
@@ -170,6 +173,7 @@ class WorkspaceDiff:
         if from_overview:
             self.picker_open = False
             self.query = self.repo_filter = ""
+            self.category = "all"
         if (previous is None and not from_overview) or self.target_workspace != self.workspace:
             self.refresh(opening=True)
         else:
@@ -222,6 +226,8 @@ class WorkspaceDiff:
             self.query = self.repo_filter = self.repo_id = ""
             self.expanded.clear()
             self.file_groups.clear()
+            self.collapsed_dirs.clear()
+            self.category = "all"
             self.overview_category = "all"
             self.overview_page = 0
             self.picker_open = False
@@ -230,6 +236,8 @@ class WorkspaceDiff:
             self.repo_filter = ""
         self.repositories = repositories
         self.changes = [change for group in repositories.values() for change in group.changes]
+        if not ui.filter_by_category(self.changes, self.category):
+            self.category = "all"
         self.hint = ""
         if not workspace:
             self.empty = "请选择工作区"
@@ -271,8 +279,8 @@ class WorkspaceDiff:
                 and (group.repo.workspace / selected).is_file()):
             # 外部恢复到 HEAD 时，文件已经从变更列表消失，仍应在原位置重载。
             change = Change(selected, "M", 0, 0)
-        if not change and (self.repo_filter or self.query):
-            visible = ui.visible_changes(self.repositories, self.repo_filter, self.query, self.slot or PANEL)
+        if not change and (self.repo_filter or self.query or self.category != "all"):
+            visible = ui.visible_changes(self.repositories, self.repo_filter, self.query, self.slot or PANEL, self.category)
             if visible:
                 first = next(iter(visible))
                 group = self.repositories[first]
@@ -308,7 +316,6 @@ class WorkspaceDiff:
         digest = save(directory, preview.path, content,
                       disk_sha256=preview.disk_sha256, overwrite=overwrite)
         if digest is None:
-            self.awaiting_clean_revision = None
             self.dirty = True
             self.pending_conflict_content = content
             self.render()
@@ -467,6 +474,7 @@ class WorkspaceDiff:
             # 使用概览刚读取的快照，先渲染再切换，整个过程不重新加载草稿。
             if action == "overview.tab":
                 self.query = self.repo_filter = ""
+                self.category = "all"
                 self.open_full()
             else:
                 self.open_panel()
@@ -477,43 +485,65 @@ class WorkspaceDiff:
                     or payload.get("workspace_id") != self.loaded_workspace_id
                     or payload.get("repo_id") != self.repo_id
                     or payload.get("doc_id") != self.loaded_doc_id
-                    or payload.get("path") != self.selected_path):
+                    or type(payload.get("doc_id")) is not int
+                    or payload.get("path") != self.selected_path
+                    or type(payload.get("revision")) is not int
+                    or payload["revision"] != self.revision):
                 return
-        if action in ("diff.change", "diff.save"):
-            if action == "diff.save":
-                if not self.preview.read_only:
-                    self.save_current(payload["content"])
+            if self.preview.read_only and action in ("diff.save", "diff.overwrite"):
                 return
-            # 切换到没有工作区的视图时，目标 ID 本身就是 None。
-            switching = self.active_id != self.loaded_workspace_id
-            if payload.get("revision") != self.revision:
+        if action == "diff.save":
+            self.save_current(payload["content"])
+            return
+        if action == "diff.change":
+            reason = payload.get("reason")
+            if "reason" in payload and reason not in ("cursor", "hunk", "save_ack", "dirty"):
                 return
             cursor = (payload.get("line", self.cursor[0]), payload.get("column", self.cursor[1]))
-            dirty = payload["dirty"] and not self.preview.read_only
-            if self.awaiting_clean_revision is None and self.dirty == dirty:
-                # 光标移动只更新底栏，避免每个按键重复传输两份文件全文。
-                if cursor != self.cursor:
-                    self.cursor = cursor
-                    if self.slot:
-                        node = ui.cursor_position(cursor)
-                        notify("ui.render_patch", slot=self.slot, key=node["key"], node=node)
+            count = payload.get("hunk_count", self.hunks[0])
+            index = payload.get("hunk_index", self.hunks[1])
+            if type(count) is not int or count < 0 or (index is not None and
+                    (type(index) is not int or not 1 <= index <= count)):
                 return
-            self.awaiting_clean_revision = None
-            self.cursor = cursor
+            old_cursor, old_hunks = self.cursor, self.hunks
+            self.cursor, self.hunks = cursor, (count, index)
+            confirmed = self.awaiting_clean_revision == self.revision and reason in (None, "save_ack")
+            dirty = payload["dirty"] and not self.preview.read_only
+            # 导航与后台计算只更新底栏。即使同版本也不能把干净快照当成保存确认。
+            if reason in ("cursor", "hunk") or (not confirmed and dirty == self.dirty):
+                if self.slot and not self.preview.warning:
+                    if old_cursor != cursor:
+                        notify("ui.render_patch", slot=self.slot, key="diff-cursor", node=ui.cursor_position(cursor))
+                    if old_hunks != self.hunks:
+                        notify("ui.render_patch", slot=self.slot, key="diff-hunk", node=ui.hunk_button(*self.hunks))
+                return
+            if confirmed:
+                self.awaiting_clean_revision = None
             self.dirty = dirty
-            if not self.dirty:
+            switching = self.active_id != self.loaded_workspace_id
+            if not self.draft_protected:
                 self.pending_conflict_content = None
-                # 保存确认和撤销到已保存基准都可以完成挂起的工作区切换。
                 if switching or self.hint:
                     self.refresh()
                     return
-            elif switching:
+            elif switching and dirty:
                 self.hint = "请先按 ⌘S 保存当前文件"
             self.render()
             return
         if not self.slot:
             return
-        if action == "diff.expand":
+        if action == "diff.close_panel" and self.slot == PANEL:
+            notify("ui.set_right_panel", open=False)
+        elif action == "diff.close_modal" and self.slot == MODAL:
+            notify("ui.set_modal", open=False)
+        elif action == "diff.directory":
+            key = (payload["repo_id"], payload["directory"])
+            self.collapsed_dirs.symmetric_difference_update({key})
+            self.render()
+        elif action == "diff.category" and payload.get("value") in ui.CARD_CATEGORIES:
+            self.category = payload["value"]
+            self.render()
+        elif action == "diff.expand":
             self.open_full()
         elif action == "diff.panel":
             self.open_panel()
@@ -529,7 +559,7 @@ class WorkspaceDiff:
             self.repo_filter = payload["value"]
             self.file_groups.pop(self.repo_filter, None)
             if not self.draft_protected:
-                visible = ui.visible_changes(self.repositories, self.repo_filter, self.query, self.slot)
+                visible = ui.visible_changes(self.repositories, self.repo_filter, self.query, self.slot, self.category)
                 if visible and not any(c.path == self.selected_path for c in visible.get(self.repo_id, ())):
                     first = next(iter(visible))
                     self.select_file(first, visible[first][0].path)
@@ -539,7 +569,10 @@ class WorkspaceDiff:
                 self.picker_open = False
                 self.render()
         elif action == "diff.mode":
-            self.modes[self.slot] = "split" if self.modes[self.slot] == "unified" else "unified"
+            mode = payload.get("mode")
+            if mode not in ("split", "unified"):
+                mode = "split" if self.modes[self.slot] == "unified" else "unified"
+            self.modes[self.slot] = mode
             self.render()
         elif action == "diff.wrap":
             self.soft_wrap = not self.soft_wrap

@@ -54,6 +54,11 @@ RUN_FIELDS = {"pending_queue", "status", "watchdog_wakeups", "auto_returns", "le
 EMPTY_EXECUTION = dict(session_id=None, last_seen_msg_id=0, prompt_seeded=0,
                        identity_prompt_hash=None, delegated_thinking_level=None)
 OPEN_RUNS = ("active", "paused_by_control")
+_AVATAR_TABLES = {
+    "groups": ("group", "name"),
+    "group_members": ("member", "display_name"),
+    "member_templates": ("template", "name"),
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
@@ -258,8 +263,13 @@ def _record(row: sqlite3.Row, directory=None) -> dict[str, Any]:
             raw = record.pop(column)
             record[name] = json.loads(raw) if raw is not None else None
     if "avatar_json" in record:
-        scope = "member" if "display_name" in record else "template" if "runner_id" in record else "group"
-        record["avatar"] = avatars.decode(record.pop("avatar_json"), directory, scope, record["id"])
+        if "display_name" in record:
+            scope, entity_name = "member", record["display_name"]
+        elif "runner_id" in record:
+            scope, entity_name = "template", record["name"]
+        else:
+            scope, entity_name = "group", record["name"]
+        record["avatar"] = avatars.decode(record.pop("avatar_json"), directory, scope, record["id"], entity_name)
     if "allow_freeform" in record:
         record["allow_freeform"] = bool(record["allow_freeform"])
     return record
@@ -456,6 +466,20 @@ class Store:
             if name in JSON_COLUMNS else value
             for name, value in changes.items()
         }
+        if avatar is None and table in _AVATAR_TABLES:
+            scope, name_field = _AVATAR_TABLES[table]
+            if name_field in changes:
+                row = self.connection.execute(
+                    f"SELECT {name_field}, avatar_json FROM {table} WHERE id = ?", (row_id,),
+                ).fetchone()
+                if row is not None and changes[name_field] != row[0] and row[1]:
+                    old_name, raw_avatar = row[0], row[1]
+                    entity_id = str(row_id)
+                    current = avatars.decode(raw_avatar, self._data_dir, scope, entity_id, old_name)
+                    if avatars.is_default_seed(scope, current["seed"], old_name, entity_id):
+                        new_seed = avatars.seed_for_name(scope, changes[name_field], entity_id)
+                        if new_seed != current["seed"]:
+                            avatar = {**current, "seed": new_seed}
         if avatar is not None:
             fields["avatar_json"] = avatars.encode(avatar)
         if table not in {"group_members", "topic_member_sessions"}:

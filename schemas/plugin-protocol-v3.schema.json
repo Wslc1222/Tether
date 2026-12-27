@@ -2237,6 +2237,8 @@
             "type": "object",
             "properties": {
               "target": {"enum": ["rail", "header"]},
+              "tone": {"$ref": "#/$defs/TabStripTone"},
+              "tooltip": {"type": ["string", "null"], "pattern": "\\S"},
               "action_id": {"type": ["null", "string"]},
               "dot": {"type": "boolean"},
               "count": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
@@ -2314,7 +2316,21 @@
         }}
       }
     },
-    "RemoteBadge": {"type": "object", "properties": {"dot": {"type": "boolean"}, "count": {"type": "integer", "minimum": 0}}, "required": ["dot", "count"], "additionalProperties": false},
+    "DiffChangePayload": {
+      "type": "object",
+      "required": ["path", "dirty", "revision", "line", "column", "hunk_count", "hunk_index"],
+      "properties": {
+        "path": {"type": "string"},
+        "dirty": {"type": "boolean"},
+        "revision": {"type": ["integer", "null"], "minimum": 0},
+        "line": {"type": "integer", "minimum": 1},
+        "column": {"type": "integer", "minimum": 1},
+        "hunk_count": {"type": "integer", "minimum": 0},
+        "hunk_index": {"type": ["integer", "null"], "minimum": 1},
+        "reason": {"enum": ["dirty", "cursor", "save_ack", "hunk"]}
+      }
+    },
+    "RemoteBadge": {"type": "object", "properties": {"tone": {"$ref": "#/$defs/TabStripTone"}, "tooltip": {"type": ["string", "null"], "pattern": "\\S"}, "dot": {"type": "boolean"}, "count": {"type": "integer", "minimum": 0}}, "required": ["dot", "count"], "additionalProperties": false},
     "PluginRemoteSummary": {
       "type": "object",
       "properties": {
@@ -3177,7 +3193,7 @@
             "kind": {"const": "button"},
             "node_style": {"anyOf": [{"$ref": "#/$defs/NodeStyle"}, {"type": "null"}]},
             "menu_items": {"type": "array", "items": {"$ref": "#/$defs/MenuItem"}},
-            "diff_action": {"enum": ["save", "discard"]},
+            "diff_action": {"enum": ["save", "discard", "next_hunk", "prev_hunk"]},
             "diff_key": {"type": "string"},
             "icon_only": {"type": ["boolean", "null"]},
             "tooltip": {"type": ["string", "null"]},
@@ -3383,7 +3399,7 @@
             "soft_wrap": {"type": "boolean", "default": false},
             "grow": {"type": "boolean", "default": true},
             "save_action_id": {"type": ["string", "null"]},
-            "change_action_id": {"type": ["string", "null"]},
+            "change_action_id": {"type": ["string", "null"], "description": "ui.action 的 payload 见 $defs/DiffChangePayload"},
             "payload": {}
           }
         },

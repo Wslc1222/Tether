@@ -9,6 +9,7 @@ subscribe = ["workspaces", "sessions", "focus"]
 slots = ["popover", "right_panel", "command_tab", "modal"]
 popover_size = "lg"
 popover_header = false
+panel_header = false
 right_panel_width = 480
 
 [[entries.header_actions]]

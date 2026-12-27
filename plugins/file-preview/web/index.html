@@ -10,6 +10,7 @@
   <script defer src="app.js"></script>
 </head>
 <body>
+  <div class="fp-tree-backdrop" hidden></div>
   <aside hidden>
     <div class="bar"><strong id="workspace"></strong><button id="hidden"></button><button id="collapse"></button></div>
     <label id="lookup"><input type="search" id="search" placeholder="搜索工作区文件" aria-label="搜索工作区文件"></label>
@@ -25,7 +26,6 @@
         <span class="dot"></span><span class="unsaved">未保存</span>
         <button id="discard"></button><button class="primary" id="save">保存 <kbd>⌘S</kbd></button>
       </div>
-      <button id="slot"></button>
       <button id="close"></button>
     </header>
     <div class="bar" id="toolbar" hidden>
@@ -33,14 +33,16 @@
       <div id="actions"></div>
       <button id="more"></button>
     </div>
-    <div id="menu" class="popup" hidden></div>
+    <div id="menu" class="popup" hidden><button id="slot"></button></div>
     <div id="switcher" class="popup" hidden></div>
-    <div id="find" class="popup" hidden>
-      <input type="search" placeholder="查找当前内容" aria-label="查找当前内容">
-      <small></small><button></button><button></button><button></button>
-    </div>
     <div id="warning" hidden></div>
-    <section id="canvas"><div class="empty">正在连接工作区…</div></section>
+    <div class="fp-canvas-shell">
+      <div id="find" class="popup" hidden>
+        <input type="search" placeholder="查找当前内容" aria-label="查找当前内容">
+        <small></small><button></button><button></button><button></button>
+      </div>
+      <section id="canvas"><div class="empty">正在连接工作区…</div></section>
+    </div>
     <footer hidden><span id="crumb"></span><span id="info"></span><span id="cursor"></span></footer>
   </main>
   <div id="notice" hidden role="status"></div>

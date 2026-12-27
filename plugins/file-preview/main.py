@@ -11,7 +11,7 @@ from time import monotonic
 
 from containers import archive, database
 from fs_tree import browse, digest, inside, parse_anchor, save
-from previewers import IMAGES, parse_source, preview
+from previewers import IMAGES, dimensions, parse_source, preview
 
 PANEL, TAB, POPOVER = "right_panel", "command_tab", "popover"
 
@@ -53,6 +53,7 @@ def scope_for(context):
 class Bucket:
     tabs: dict = field(default_factory=dict)
     path_watermarks: dict = field(default_factory=dict)
+    card_page: int = 0
     current: Path | None = None
     tree_workspace_id: str | None = None
 
@@ -71,6 +72,7 @@ class Sync:
     scope: str
     op_id: int
     expected_scope: str
+    panel_seq: int | None = None
 
 
 @dataclass
@@ -83,6 +85,7 @@ class SlotIntent:
     path: Path | None
     header: bool = False
     moving: bool = False
+    panel_only: bool = False
 
 
 class FrameTooLarge(ValueError):
@@ -204,6 +207,7 @@ class Plugin:
             if (not command and previous.get("view") == focus["view"]
                     and previous.get("workspace_id") != workspace):
                 self.bucket.tree_workspace_id = workspace
+                self.sync_popover()
                 if self.ready and self.slot:
                     self.post(type="workspace", root=str(self.tree_root) if self.tree_root else None)
             return
@@ -249,12 +253,34 @@ class Plugin:
 
     def build_popover_card(self):
         current = self.bucket.current
-        tabs = list(self.bucket.tabs.items())
-        children = []
+        others = [p for p in reversed(self.bucket.tabs) if p != current]
+        pages = max(1, (len(others) + 2) // 3)
+        page = self.bucket.card_page = max(0, min(self.bucket.card_page, pages - 1))
+
+        def button(action, icon, label, disabled=False):
+            return dict(kind="button", action_id=action, label=label, icon=icon, icon_only=True,
+                        tone="ghost", size="xs", disabled=disabled, popover_trigger=True)
+
+        def line(value, style="mono", tone="muted"):
+            return dict(kind="text", value=value, style=style, tone=tone, truncate=True, max_lines=1,
+                        node_style=dict(min_width=0, flex_grow=1))
+
+        heading = [dict(kind="icon", name="file-text", size=15, tone="accent"),
+                   dict(kind="text", value="文件预览", style="strong", max_lines=1),
+                   dict(kind="box", direction="row", node_style=dict(min_width=0, flex_grow=1),
+                        children=[dict(kind="box", direction="row", node_style=dict(
+                            radius=12, bg="$tint.soft", padding=[1, 6], min_width=0),
+                            children=[line(self.tree_root.name if self.tree_root else "无工作区", "caption")])])]
+        if pages > 1:
+            heading.extend([button("card_prev", "arrow-left", "上一页", page == 0),
+                            dict(kind="text", value=f"{page+1}/{pages}", style="caption"),
+                            button("card_next", "arrow-right", "下一页", page == pages-1)])
+        heading.append(button("card_close", "close", "关闭文件预览"))
+        children = [dict(kind="row", wrap=False, key="fp-card-head", gap="xs", align="center", children=heading)]
 
         # 当前文件立体摘要卡
         hero_style = {
-            "padding": [10, 12],
+            "padding": [7, 9],
             "radius": 10,
             "elevation": "card",
             "border_width": 1,
@@ -268,69 +294,64 @@ class Plugin:
             icon_name, type_label, tone = file_kind_meta(current)
             size_text = self._file_size(current)
             rel_path = self._display_path(current, tab.get("workspace_id"))
-            badges = [
-                {"kind": "badge", "label": type_label, "tone": tone},
-                {"kind": "badge", "label": size_text, "tone": "muted"},
-            ]
+            meta = tab.get("meta", {})
+            detail = ""
+            source = tab.get("draft")
+            if source is not None:
+                detail = "{} 行".format(source.count("\n") + 1)
+                source = source[:4096]
+            elif meta.get("width"):
+                detail = f'{meta["width"]} × {meta["height"]}'
+            elif meta.get("pages"):
+                detail = f'{meta["pages"]} 页'
+            elif meta.get("lines") and not meta.get("truncated"):
+                detail = f'{meta["lines"]} 行'
+
+            # 摘要不调用完整预览器，尤其不打开数据库、解压 Office 或渲染 PDF。
+            summary = meta.get("summary") if size_text != "不可用" else "文件不可用"
+            if source is None and not summary:
+                try:
+                    with current.open("rb") as stream:
+                        head = stream.read(4097)
+                    if type_label.lower() in IMAGES - {"svg"}:
+                        w, h = dimensions(head)
+                        if w:
+                            detail = f"{w} × {h}"
+                        summary = f"图片 · {detail or type_label}"
+                    elif type_label in ("PDF", "DB", "SQLITE", "SQLITE3"):
+                        summary = f"{type_label} · {detail or size_text}"
+                    elif b"\0" in head or meta.get("kind") == "binary":
+                        summary = head[:12].hex(" ") + "\n" + head[12:24].hex(" ")
+                    else:
+                        source = head[:4096].decode("utf-8-sig", errors="replace")
+                        if not detail and len(head) <= 4096:
+                            detail = "{} 行".format(source.count("\n") + 1)
+                except OSError:
+                    summary = "文件不可用"
+            rows = (source if source is not None else summary).splitlines()[:2]
+            badges = [dict(kind="badge", label=type_label[:10], tone=tone),
+                      dict(kind="badge", label=size_text, tone="muted")]
+            if detail:
+                badges.append(dict(kind="badge", label=detail, tone="muted"))
             if "draft" in tab:
-                badges.append({"kind": "badge", "label": "未保存", "tone": "warning", "dot": True})
+                badges.append(dict(kind="badge", label="未保存", tone="warning", pulse=True))
             elif tab.get("read_only"):
-                badges.append({"kind": "badge", "label": "只读", "tone": "muted"})
+                badges.append(dict(kind="badge", label="只读", tone="muted"))
             hero_children = [
-                {
-                    "kind": "row",
-                    "gap": "xs",
-                    "align": "center",
-                    "children": [
-                        {"kind": "icon", "name": icon_name, "tone": tone, "size": 15},
-                        {
-                            "kind": "text",
-                            "value": current.name,
-                            "style": "strong",
-                            "truncate": True,
-                            "max_lines": 1,
-                            "node_style": {"flex_grow": 1, "min_width": 0},
-                        },
-                    ],
-                },
-                {"kind": "row", "gap": "xs", "align": "center", "wrap": True, "children": badges},
-                {
-                    "kind": "text",
-                    "value": rel_path,
-                    "style": "caption",
-                    "tone": "muted",
-                    "truncate": True,
-                    "max_lines": 1,
-                },
+                dict(kind="row", wrap=False, gap="sm", align="center", children=[
+                    dict(kind="box", direction="row", surface="lane", tone=tone, border=False,
+                         node_style=dict(padding=7, radius=8),
+                         children=[dict(kind="icon", name=icon_name, tone=tone, size=18)]),
+                    dict(kind="column", gap="none", node_style=dict(flex_grow=1, min_width=0),
+                         children=[line(current.name, "strong", "neutral"), line(rel_path)])]),
+                dict(kind="row", wrap=False, gap="xs", align="center", children=badges),
+                dict(kind="box", direction="column", gap="none", key="fp-micro-preview",
+                     node_style=dict(bg="$surface.inset", padding=[4, 7], radius=6),
+                     children=[line(value[:120] or " ") for value in (rows + [" ", " "])[:2]]),
             ]
         else:
-            ws_name = self.tree_root.name if self.tree_root else "当前工作区"
-            hero_children = [
-                {
-                    "kind": "row",
-                    "gap": "xs",
-                    "align": "center",
-                    "children": [
-                        {"kind": "icon", "name": "folder-open", "tone": "accent", "size": 15},
-                        {
-                            "kind": "text",
-                            "value": ws_name,
-                            "style": "strong",
-                            "truncate": True,
-                            "max_lines": 1,
-                            "node_style": {"flex_grow": 1, "min_width": 0},
-                        },
-                    ],
-                },
-                {
-                    "kind": "text",
-                    "value": "尚未选中文件，展开完整预览可浏览工作区目录",
-                    "style": "caption",
-                    "tone": "muted",
-                    "max_lines": 1,
-                    "truncate": True,
-                },
-            ]
+            hero_children = [line("尚未打开文件" if self.tree_root else "未选择工作区", "strong", "neutral"),
+                             line("从会话中选择文件，或展开目录浏览", "caption")]
         children.append({
             "kind": "box",
             "key": "fp-card-hero",
@@ -341,10 +362,10 @@ class Plugin:
         })
 
         # 近期文件快捷切换（最多展示 3 项其他已打开文件，保持零上下滚动）
-        others = [(p, t) for p, t in reversed(tabs) if p != current][:3]
         if others:
             recent_rows = []
-            for idx, (path, tab) in enumerate(others):
+            for idx, path in enumerate(others[page*3:page*3+3]):
+                tab = self.bucket.tabs[path]
                 icon_name, type_label, tone = file_kind_meta(path)
                 meta_text = f"● {type_label}" if "draft" in tab else self._file_size(path)
                 recent_rows.append({
@@ -359,7 +380,7 @@ class Plugin:
                     "popover_trigger": True,
                     "tooltip": str(path),
                     "node_style": {
-                        "padding": [5, 8],
+                        "padding": [3, 7],
                         "radius": 7,
                         "bg": "$surface.island",
                         "border_width": 1,
@@ -374,6 +395,7 @@ class Plugin:
                     "children": [
                         {
                             "kind": "row",
+                            "wrap": False,
                             "gap": "xs",
                             "align": "center",
                             "grow": True,
@@ -404,64 +426,17 @@ class Plugin:
                 "children": [
                     {
                         "kind": "row",
+                        "wrap": False,
                         "align": "center",
                         "justify": "between",
                         "children": [
-                            {"kind": "text", "value": "近期文件", "style": "caption", "tone": "muted"},
-                            {"kind": "badge", "label": str(len(tabs)), "tone": "muted"},
+                            {"kind": "text", "value": "近期已打开", "style": "caption", "tone": "muted"},
+                            {"kind": "badge", "label": str(len(others)), "tone": "muted"},
                         ],
                     },
                     *recent_rows,
                 ],
             })
-
-        # 快捷操作与下拉横条引导
-        children.append({
-            "kind": "row",
-            "key": "fp-card-actions",
-            "gap": "xs",
-            "children": [
-                {
-                    "kind": "button",
-                    "key": "fp-card-open-panel",
-                    "label": "完整预览",
-                    "icon": "panel-right",
-                    "tone": "primary",
-                    "size": "sm",
-                    "full_width": True,
-                    "action_id": "card_open_panel",
-                    "node_style": {"flex_grow": 1},
-                },
-                {
-                    "kind": "button",
-                    "key": "fp-card-open-tab",
-                    "label": "全宽标签",
-                    "icon": "maximize-2",
-                    "tone": "secondary",
-                    "size": "sm",
-                    "action_id": "card_open_tab",
-                },
-            ],
-        })
-        children.append({
-            "kind": "row",
-            "key": "fp-card-guide",
-            "gap": "xs",
-            "align": "center",
-            "justify": "center",
-            "node_style": {"padding": [2, 0, 0, 0]},
-            "children": [
-                {"kind": "icon", "name": "chevron-down", "tone": "muted", "size": 12},
-                {
-                    "kind": "text",
-                    "value": "向下拉横条进入完整 WebView 预览",
-                    "style": "caption",
-                    "tone": "muted",
-                    "truncate": True,
-                    "max_lines": 1,
-                },
-            ],
-        })
 
         return {
             "kind": "column",
@@ -491,7 +466,7 @@ class Plugin:
         if self.ready and bucket and mounted and any(
                 t.get("read_only") is False or "draft" in t for t in bucket.tabs.values()):
             sync_id = self.slot_op_id
-            self.pending_sync[sync_id] = Sync(monotonic() + 0.15, old, self.slot_op_id, self.active_scope)
+            self.pending_sync[sync_id] = Sync(monotonic() + 2.5, old, self.slot_op_id, self.active_scope)
             self.post(type="sync_draft", id=sync_id, scope=old)
         else:
             self.finish_collapse()
@@ -501,7 +476,16 @@ class Plugin:
         if sync and sync.scope == scope:
             del self.pending_sync[sync_id]
             if sync.op_id == self.slot_op_id and sync.expected_scope == self.active_scope:
-                self.finish_collapse()
+                if sync.panel_seq is None:
+                    self.finish_collapse()
+                elif (self.slot == self.visible_slot == PANEL and self.visible_op_id == sync.op_id
+                      and self.state_seq == sync.panel_seq):
+                    self.slot_op_id += 1
+                    self.slot = None
+                    self.awaiting_mount_ready = True
+                    self.release()
+                    self.document = None
+                    self.queue_slot(PANEL, False, panel_only=True)
             self.trim()
 
     def finish_collapse(self):
@@ -539,7 +523,9 @@ class Plugin:
                 deadlines.append(deadline)
         for sync_id, sync in list(self.pending_sync.items()):
             if sync.deadline <= now:
-                self.finish_sync(sync_id, sync.scope)
+                del self.pending_sync[sync_id]
+                if sync.op_id == self.slot_op_id:
+                    self.notice("草稿尚未确认，已取消收起")
             else:
                 deadlines.append(sync.deadline)
         deadlines.extend(deadline for deadline, _ in self.callbacks.values())
@@ -548,7 +534,7 @@ class Plugin:
     def post(self, **payload):
         if payload["type"] in ("state", "workspace", "layout"):
             self.state_seq += 1
-            payload.update(scope=self.active_scope, stateSeq=self.state_seq)
+            payload.update(scope=self.active_scope, stateSeq=self.state_seq, slot_op_id=self.slot_op_id)
         self.call("webview.post_message", payload=payload)
 
     def notice(self, text):
@@ -603,9 +589,9 @@ class Plugin:
 
         self.call("webview.grant_file_url", received, path=str(path))
 
-    def queue_slot(self, slot, opening, inspector=False, header=False, moving=False):
+    def queue_slot(self, slot, opening, inspector=False, header=False, moving=False, panel_only=False):
         self.desired_slot_intent = SlotIntent(self.slot_op_id, self.active_scope, slot, opening,
-                                              inspector, self.bucket.current, header, moving)
+                                              inspector, self.bucket.current, header, moving, panel_only)
         self.drive_slot()
 
     def confirm_open(self, intent):
@@ -650,7 +636,8 @@ class Plugin:
             if not intent.opening:
                 if slot == TAB:
                     self.command_tab_scope = self.pinned_tab_scope = None
-                if slot == PANEL and self.command_tab_scope and self.focus.get("view") == "command":
+                if (slot == PANEL and not intent.panel_only and self.command_tab_scope
+                        and self.focus.get("view") == "command"):
                     self.queue_slot(TAB, False)
             elif not intent.header:
                 if frame.get("ok") or (not timeout and self.visible_op_id == intent.op_id):
@@ -691,38 +678,6 @@ class Plugin:
             self.post(type="layout", slot=slot)
         else:
             self.refresh(update_header=False)
-
-    def toggle(self, frame):
-        state = frame.get("result") or {}
-        panel = state.get("right_panel") or {}
-        popover = state.get("popover") or {}
-        right_surface = state.get("right_surface") or {}
-        view = self.focus.get("view") or state.get("active_view")
-        if state.get("active_view", view) != view:
-            return
-        # right_surface 只投影业务区。旧 popover 还可能是左下角系统浮卡。
-        mode = right_surface.get("mode") if right_surface.get("visible") else None
-        owner = right_surface.get("plugin_id")
-        panel_open = mode == "panel" or panel.get("open")
-        panel_owner = owner if mode == "panel" else panel.get("plugin_id")
-        if (mode == "card" and owner == "file-preview"
-                or not mode and popover.get("plugin_id") == "file-preview"):
-            self.popover_visible = False
-            self.call("ui.set_popover", open=False)
-        elif mode == "card":
-            self.call("ui.set_surface", entry_id="toggle_preview", open=True, mode="card")
-        elif (panel_open and panel_owner == "file-preview" and self.visible_scope in (None, self.active_scope)
-              or not panel_open and self.slot == PANEL):
-            self.visible_slot = PANEL
-            self.collapse(self.active_scope)
-        elif not panel_open and view == "command" and self.command_tab_scope in (None, self.active_scope) and any(
-                t["plugin_id"] == "file-preview" for t in state.get("command_tabs", [])):
-            self.show(TAB)
-        else:
-            if not self.bucket.current:
-                self.bucket.tree_workspace_id = self.focus.get("workspace_id")
-            self.show(PANEL, moving=self.visible_slot == TAB and self.visible_scope == self.active_scope,
-                      inspector=view != "command" or panel.get("role") == "inspector")
 
     def publish(self):
         tab = self.bucket.tabs.get(self.bucket.current, {})
@@ -772,6 +727,10 @@ class Plugin:
             if "draft" in tab:
                 tab["conflict"] = True
         tab.update(disk_digest=current_digest, read_only=doc["read_only"])
+        tab["meta"] = {k: doc[k] for k in ("kind", "width", "height", "lines", "truncated") if k in doc}
+        if doc["kind"] == "sqlite":
+            tables = doc["tables"]
+            tab["meta"]["summary"] = f"SQLite · {len(tables)} 张表\n" + " / ".join(t["name"] for t in tables[:4])
         if not tab.get("conflict"):
             tab.update(digest=current_digest, encoding=doc.get("encoding"))
         doc.update(revision=tab["revision"], conflict=tab.get("conflict", False))
@@ -818,6 +777,16 @@ class Plugin:
             self.tree_width = max(128, min(480, int(m["width"])))
             if self.width_file:
                 self.width_file.write_text(str(self.tree_width))
+        elif action == "close_panel":
+            if (m.get("scope") == self.active_scope == self.visible_scope
+                    and m.get("slot") == self.slot == self.visible_slot == PANEL
+                    and m.get("stateSeq") == self.state_seq
+                    and m.get("slot_op_id") == self.slot_op_id == self.visible_op_id):
+                # 面板仍可交互，等待期间切槽或换文件会使本次关闭失效。
+                sync_id = -(self.serial + 1)
+                self.pending_sync[sync_id] = Sync(monotonic() + 2.5, self.active_scope, self.slot_op_id,
+                                                  self.active_scope, self.state_seq)
+                self.post(type="sync_draft", id=sync_id, scope=self.active_scope)
         elif action == "slot":
             self.show(m["slot"], moving=True)
         elif action == "browse":
@@ -892,6 +861,8 @@ class Plugin:
                             tab["conflict"] = True
                     if target == path and before != (tab.get("draft"), tab.get("conflict", False)):
                         current_changed = True
+                if current_changed and scope == self.active_scope:
+                    self.sync_popover()
                 if action == "sync_draft.ack":
                     if m.get("deactivating"):
                         accepted = bucket is not None and all(
@@ -949,7 +920,9 @@ class Plugin:
             if active:
                 self.refresh()
         elif path and m.get("path") == str(path):
-            if action in ("quick_look", "open_path", "reveal_in_finder", "clipboard_write"):
+            if action == "pdf.pages":
+                self.bucket.tabs[path]["meta"]["pages"] = m["pages"]
+            elif action in ("quick_look", "open_path", "reveal_in_finder", "clipboard_write"):
                 def feedback(reply):
                     if not reply.get("ok"):
                         self.notice("宿主不支持此操作，请尝试系统打开或 Finder 定位")
@@ -1118,8 +1091,11 @@ class Plugin:
                     self.visible_inspector = self.slot_in_flight.inspector
                 if confirmed:
                     return
-                if (previous and previous[0] > monotonic() and previous[1] != slot
-                        and previous[2] is self.document and previous[3:] == (self.active_scope, self.slot_op_id)):
+                migrating = (previous and previous[0] > monotonic() and previous[1] != slot
+                             and previous[2] is self.document and previous[3:] == (self.active_scope, self.slot_op_id))
+                self.slot_op_id += 1
+                self.visible_op_id = self.slot_op_id
+                if migrating:
                     self.awaiting_mount_ready = False
                     self.post(type="layout", slot=slot)
                 else:
@@ -1139,9 +1115,16 @@ class Plugin:
                 self.visible_op_id = None
                 self.slot = self.visible_slot = self.visible_scope = None
         elif event == "ui.action" and p["action_id"] == "toggle_preview":
-            self.slot_op_id += 1
-            operation = self.slot_op_id
-            self.call("app.get_state", lambda reply: self.toggle(reply) if operation == self.slot_op_id else None)
+            # 顶栏、宽窗自动展开与拉手迁移都由宿主选择形态，挂载通知负责 WebView。
+            slot = p.get("slot")
+            if slot == POPOVER or (slot is None and p.get("source") in (None, "header_action", "status_item")
+                                   and self.surface_mode not in ("panel", "tab")):
+                self.render_popover()
+        elif event == "ui.action" and p["action_id"] == "card_close":
+            self.call("ui.set_popover", open=False)
+        elif event == "ui.action" and p["action_id"] in ("card_prev", "card_next"):
+            self.bucket.card_page += 1 if p["action_id"] == "card_next" else -1
+            self.render_popover()
         elif event == "ui.action" and p["action_id"] == "card_select_file":
             raw_path = (p.get("payload") or {}).get("path")
             if raw_path:

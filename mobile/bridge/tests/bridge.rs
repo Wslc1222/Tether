@@ -1104,6 +1104,18 @@ for line in sys.stdin:
         let auth = phone_receive(&mut relay, conn).await;
         assert_eq!(auth["type"], "auth.ok", "{auth}");
         assert_eq!(auth["snapshot"]["plugins"][0]["id"], "demo");
+        if conn == "a" {
+            let badge = relay_receive(&mut relay).await;
+            assert_eq!(badge["type"], "relay.broadcast");
+            assert_eq!(badge["conn_ids"], json!(["a"]));
+            assert_eq!(badge["payload"]["event"], "plugins.changed");
+            let plugin = &badge["payload"]["data"]["plugin"];
+            assert_eq!(plugin["id"], "mobile-bridge");
+            assert_eq!(
+                plugin["header_badges"]["mobile_status"]["tooltip"],
+                "手机远控 · 1 台设备在线"
+            );
+        }
     }
     let rpc = async |relay: &mut Relay, events: &mut Vec<Value>, method: &str, params: Value| {
         let reply = plugin_rpc(relay, "a", method, params, events).await;

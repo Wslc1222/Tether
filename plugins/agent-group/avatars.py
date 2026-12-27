@@ -13,12 +13,37 @@ MAX_BYTES = 10 * 1024 * 1024
 MANAGED_NAME = re.compile(r"[0-9a-f]{64}\.png")
 
 
-def default(scope, entity_id):
-    return {"variant": "bauhaus" if scope == "group" else "face", "seed": f"{scope}:{entity_id}"}
+def seed_for_name(scope, name, fallback_id=""):
+    prefix = "group" if scope == "group" else "member"
+    normalized = name.strip() if isinstance(name, str) else ""
+    return f"{prefix}:{normalized or fallback_id}"
 
 
-def decode(raw, directory, scope, entity_id):
-    fallback = default(scope, entity_id)
+def default(scope, name, fallback_id=""):
+    return {"variant": "bauhaus" if scope == "group" else "face", "seed": seed_for_name(scope, name, fallback_id)}
+
+
+def is_default_seed(scope, seed, name, entity_id=""):
+    if not isinstance(seed, str) or not seed:
+        return False
+    if seed == seed_for_name(scope, name, entity_id):
+        return True
+    if entity_id:
+        prefix = "group" if scope == "group" else "member"
+        if seed in (f"{scope}:{entity_id}", f"{prefix}:{entity_id}"):
+            return True
+    return False
+
+
+def _is_legacy_seed(scope, seed, entity_id):
+    if not entity_id:
+        return False
+    prefix = "group" if scope == "group" else "member"
+    return seed in (f"{scope}:{entity_id}", f"{prefix}:{entity_id}")
+
+
+def decode(raw, directory, scope, entity_id, name=""):
+    fallback = default(scope, name, entity_id)
     if not raw:
         return fallback
     try:
@@ -32,13 +57,15 @@ def decode(raw, directory, scope, entity_id):
         return fallback
     result = {"seed": data["seed"], "variant": variant}
     if "file" in data:
-        name = data["file"]
-        if not directory or not isinstance(name, str) or not MANAGED_NAME.fullmatch(name):
+        name_value = data["file"]
+        if not directory or not isinstance(name_value, str) or not MANAGED_NAME.fullmatch(name_value):
             return fallback
-        path = directory / "avatars" / name
+        path = directory / "avatars" / name_value
         if path.is_symlink() or not path.is_file():
             return fallback
         result["src"] = str(path)
+    elif _is_legacy_seed(scope, data["seed"], entity_id):
+        result["seed"] = seed_for_name(scope, name, entity_id)
     return result
 
 

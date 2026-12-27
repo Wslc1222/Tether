@@ -427,11 +427,11 @@ impl TetherWindow {
                             })?;
                             modes.contains(&preferred).then_some(preferred)
                         });
-                        let header_badge =
-                            badge(card.snapshot.header_badges.get(&id), cx).map(|badge| {
-                                let name = format!("plugin-header-badge:{plugin}:{id}");
-                                badge.debug_selector(move || name.clone())
-                            });
+                        let state = card.snapshot.header_badges.get(&id);
+                        let header_badge = badge(state, cx).map(|badge| {
+                            let name = format!("plugin-header-badge:{plugin}:{id}");
+                            badge.debug_selector(move || name.clone())
+                        });
                         let button = Button::new(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
                             .ghost()
@@ -444,7 +444,12 @@ impl TetherWindow {
                                 Icon::new(plugin_icon(&action.icon).unwrap_or(AppIcon::Blocks))
                                     .size(px(if system { 17. } else { 15. })),
                             )
-                            .tooltip(action.label.clone())
+                            .tooltip(
+                                state
+                                    .and_then(|s| s.tooltip.as_ref())
+                                    .unwrap_or(&action.label)
+                                    .clone(),
+                            )
                             .accessibility_label(action.label.clone())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if let Some(mode) = sticky {
@@ -1115,7 +1120,10 @@ impl TetherWindow {
             {
                 return;
             }
-            if active.mode == SurfaceMode::Card && entry.explicit() {
+            if active.mode == SurfaceMode::Card
+                && entry.explicit()
+                && !(*view == View::Command && self.plugins.active_command_tab.is_some())
+            {
                 self.plugins.right.popover = Some(PluginPopoverState {
                     plugin_id: id.clone(),
                     action_id: key.clone(),
@@ -1339,12 +1347,7 @@ impl TetherWindow {
         if !dockable
             || self.plugins.right.popover.is_some()
             || state.auto_open_suppressed
-            || (self.view == View::Command
-                && self
-                    .plugins
-                    .active_command_tab
-                    .as_ref()
-                    .is_some_and(|id| self.plugins.right.tab_entries.contains_key(id)))
+            || (self.view == View::Command && self.plugins.active_command_tab.is_some())
             || panel_visible
             || self.plugins.dialog.is_some()
             || self.plugins.modal.is_some()
@@ -1384,6 +1387,21 @@ impl TetherWindow {
             .find(|a| Some(&a.id) == active.entry_id.as_ref())?;
         (entry.surfaces.as_ref()?.contains(&mode) && self.context_action_allowed(card, entry))
             .then(|| entry.id.clone())
+    }
+
+    pub(in crate::ui) fn inspector_expands_in_modal(&self, plugin: &str) -> bool {
+        self.view != View::Command
+            && self
+                .plugins
+                .right
+                .inspector
+                .as_ref()
+                .is_some_and(|i| i.plugin_id == plugin)
+            && self.plugins.cards.get(plugin).is_some_and(|card| {
+                let manifest = &card.snapshot.manifest;
+                manifest.slots.contains(&PluginSlot::Modal)
+                    && !manifest.webview_owns(PluginSlot::CommandTab)
+            })
     }
 
     pub(in crate::ui) fn panel_edge(
@@ -1498,6 +1516,15 @@ impl TetherWindow {
                     return;
                 }
                 let Some(key) = tab else { return };
+                if self.inspector_expands_in_modal(&plugin) {
+                    match self.open_plugin_modal(plugin, None, ModalSize::Full, window, cx) {
+                        Ok(()) => {
+                            self.dismiss_visible_panel(cx);
+                        }
+                        Err(error) => self.toast(super::ToastKind::Warning, error.message, cx),
+                    }
+                    return;
+                }
                 (plugin, key, SurfaceMode::Tab)
             }
             Edge::Morph {
@@ -1757,14 +1784,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use tether_plugins::{BadgeState, RailEntrySpec, SidebarMode};
 
 fn badge(state: Option<&BadgeState>, cx: &App) -> Option<Div> {
-    let state = state.filter(|state| !state.is_empty())?;
+    let state = state.filter(|state| state.dot || state.count > 0)?;
     let palette = Palette::current(cx);
     Some(
         div()
             .absolute()
             .top_0()
             .right_0()
-            .bg(palette.unread_dot)
+            .bg(tone_color(state.tone.as_deref(), cx).unwrap_or(palette.unread_dot))
             .text_color(palette.accent_foreground)
             .when(state.count == 0, |el| el.size(px(7.)).rounded_full())
             .when(state.count > 0, |el| {

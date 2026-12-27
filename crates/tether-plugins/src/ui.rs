@@ -20,6 +20,8 @@ pub struct SessionNotificationRoute {
 pub enum DiffCommand {
     Save,
     Discard,
+    NextHunk,
+    PrevHunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -162,7 +164,7 @@ fn deserialize_badge_tone<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     let tone = Option::<String>::deserialize(de)?;
     if tone.as_deref().is_some_and(|tone| !valid_tab_tone(tone)) {
-        return Err(serde::de::Error::custom("command_tab 角标颜色无效"));
+        return Err(serde::de::Error::custom("角标颜色无效"));
     }
     Ok(tone)
 }
@@ -243,11 +245,19 @@ pub struct BadgeState {
     pub dot: bool,
     #[serde(default)]
     pub count: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_badge_tone",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
 }
 
 impl BadgeState {
     pub fn is_empty(&self) -> bool {
-        !self.dot && self.count == 0
+        !self.dot && self.count == 0 && self.tooltip.is_none()
     }
 }
 

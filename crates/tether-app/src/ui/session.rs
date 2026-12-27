@@ -1320,6 +1320,9 @@ impl TetherWindow {
             // set_view 同步原生页面前，目标标签必须已经可见。
             if self.view != View::Command {
                 self.set_view(View::Command, window, cx);
+            } else {
+                // 临时让位给活动标签，保留普通会话的自动停靠偏好。
+                self.close_plugin_popover(cx);
             }
         } else {
             self.plugins.select_session_tab();

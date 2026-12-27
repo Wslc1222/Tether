@@ -373,10 +373,12 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 可选 `sync_mode` 决定如何应用新版本。插件应在保存成功或主动重载时递增 `revision`。
 
 - `auto`（默认）加载新版本的 `original` 和 `modified`，清除脏状态。
-- `save_ack` 在同路径版本递增时确认保存。插件应回传实际写入的 `modified`。宿主更新已保存基准和原文，保留工作副本、光标、滚动和撤销历史，并立即向 `change_action_id` 报告一次新版本的脏状态，即使布尔值未变。需要据此切换工作区时，应等待匹配该路径和版本的 `dirty: false`。
+- `save_ack` 在同路径版本递增时确认保存。插件应回传实际写入的 `modified`。宿主更新已保存基准和原文，保留工作副本、光标、滚动和撤销历史，并立即向 `change_action_id` 报告一次新版本的脏状态，即使布尔值未变。需要据此切换工作区时，应等待匹配该路径和版本的 `reason: "save_ack"`，并检查 `dirty: false`。
 - `reset` 用于放弃草稿并强制重载。新版本总是以 `modified` 替换工作副本并清除脏状态，即使它与此前某次保存请求的内容完全相同。
 
-`button` 可同时设置 `diff_action: "save" | "discard"` 和 `diff_key`（同插件共享编辑器的 key），无需按钮 `action_id`。保存与 Cmd+S 共用编辑器的 `save_action_id` 及实时全文，放弃将工作副本恢复到最近确认的 `modified` 并报告状态。只读或未挂载过的编辑器不执行操作。
+`change_action_id` 同时上报 `hunk_count`（最近一次完成计算的变更块数，首次计算前为 0）、`hunk_index`（从 1 开始，尚未跳转、编辑、手动移动光标或无变更时为 null）和 `reason`。脏状态翻转或放弃为 `dirty`，仅移动光标为 `cursor`，保存确认独占 `save_ack`，后台比对完成和变更块跳转为 `hunk`。旧宿主可能省略新增字段。等待保存时只允许同路径同版本的 `save_ack` 结束确认等待，不能用 `hunk`、`cursor` 或 `dirty` 解除等待。载荷见协议 Schema 的 `DiffChangePayload`。
+
+`button` 可同时设置 `diff_action: "save" | "discard" | "next_hunk" | "prev_hunk"` 和 `diff_key`（同插件共享编辑器的 key），无需按钮 `action_id`。保存与 Cmd+S 共用编辑器的 `save_action_id` 及实时全文，放弃将工作副本恢复到最近确认的 `modified` 并报告状态。未挂载过的编辑器不执行操作。只读编辑器仅禁用保存和放弃。聚焦任一栏时可用 ⌥↓ / ⌥↑ 向后或向前循环跳转，首次从光标行（含）开始。相邻变更合并为一块，双栏纯删除定位左侧原文，单栏定位删除边界，整文件只读删除定位原文。软换行不改变块编号。
 
 可选 `save_action_id` 在编辑区 Cmd+S 时派发 `ui.action`，槽位来源为 `source: "slot"`，载荷覆写 `path`、`content`（修改后的全文）、`revision`。可选 `change_action_id` 在相对已保存基准的脏状态翻转或编辑侧光标移动时立即派发，保存确认时也按新版本立即派发，覆写 `path`、`dirty`（布尔值）、`revision`、`line` 与 `column`（行列从 1 开始，列按 Unicode 标量计）。两者保留对象 `payload` 的其他字段，非对象按空对象处理，未给版本时发送 null。宿主不读取或写入该路径，插件负责保存。编辑后仅差异计算防抖约 100ms，后台计算超过预算或变更行过多时可省略词级高亮。可用图标包括 `file-diff`、`maximize-2`、`panel-right`、`columns-2`、`rows-2` 和 `wrap-text`（软换行，也接受 `text-wrap`）。
 
@@ -409,9 +411,13 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 宽窗首次进入视图或恢复停靠条件时，宿主从满足业务焦点和宽度要求的动作中自动展开一张业务浮卡，并派发一次对应的 `ui.action`。优先恢复当前视图最近打开的动作，其次选择该插件主视图的私有浮卡，同优先级按插件 ID 和清单顺序选择。已有浮卡、右侧面板、插件弹窗或表单可见时暂停自动展开。
 
+指挥台激活任一插件 `command_tab` 时收起业务浮卡。活动插件标签页期间，跨视图返回指挥台或窗口拉宽均不自动恢复、展开或停靠业务浮卡，适用于同插件和其他插件。切回普通会话后恢复原自动停靠策略。系统浮卡仍独立控制。
+
 主动关闭业务浮卡后，宿主保留该视图的动作偏好并暂停自动展开。再次显式打开业务浮卡会解除当前视图的暂停状态。从不可停靠变为可停靠时，宿主清除所有视图的关闭记录并重新选择浮卡。当前视图没有候选动作时，按导航栏、次级侧栏和 340px 浮卡计算阈值。
 
 显式声明 card 和 panel 的业务入口可通过底部把手下拉展开、上拉回缩，松手阈值为 56px，双击也可切换。每次切换都会重新检查入口资格。
+
+支持升格到 tab 的右侧面板左边缘拉过宽度上限 64px 后松手，默认打开指挥台标签并按原规则记录来源。非指挥台视图中的 Inspector 若声明了 `modal` 且 `command_tab` 未由 WebView 独占，松手后保留当前视图，收起 Inspector 并恢复有效的底层持久辅栏，在当前视图打开 `modal(full)`。插件通过 `ui.slot_state` 接收弹窗可见性，沿用原文档与草稿，不会收到新的 tab 升格通知。
 
 顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
 
@@ -481,7 +487,9 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `minimap` 提供时间线右侧的跳转索引。至少两项时，悬停右缘或用键盘聚焦「对话轮次跳转」即可展开，即使当前页不足一屏也可使用。索引可独立滚动，悬停或聚焦条目时在左侧即时显示预览。正文溢出时右侧常驻淡色滑块，拖拽期间收起索引与预览。设置 `stick_to_bottom: false` 时，拖到当前页底部仍保留浏览位置。每项的 `id` 对应 `items` 中某个条目的 `key`，`preview` 用于提示。可选 `loaded` 默认 `true`，`accent` 和 `substantial` 分别标明高亮及较长条目。未加载项可声明 `on_jump_unloaded_action_id` 与 `on_jump_unloaded_payload`，由插件分页加载。响应应保持同一阅读键及索引 ID，并为返回的目标条目使用该键，宿主在新布局中定位。替换时间线或槽位后目标仍缺失或尚未加载时，宿主结束本次跳转并保持浏览位置。消息子节点补丁不结束分页等待。
 - `presentation` 默认为 `structured`。预留的 `terminal` 在当前 GUI 中继续显示结构化条目。提供有效的 `terminal_session_id` 时，可由用户点击系统终端接管。协议字段可供未来非 GUI / TUI 渲染器消费。原生终端展示由后续宿主在显式的 PTY 生命周期、输入、大小、退出与权限边界上挂载，插件声明仅表达展示意图。
 - `image` 格式为 `{kind:"image",key?,path?,data_url?,media_type?,data_base64?,alt?,width?,height?,max_width?,max_height?,radius?}`。尺寸为像素，`radius` 接受像素数值或 `none`、`sm`、`md`、`lg`、`full`。图片来源可为现有本地 `path`、`data:<MIME>;base64,<数据>`，或 `media_type` 加 `data_base64`。宿主优先使用现有路径并支持点击打开。加载失败时显示含 `alt` 的占位。
-- `ui.set_status_items({items})` 更新输入区状态项，最多 6 个。`ui.set_session_tags({tags})` 替换会话标签集合。`ui.set_turn_annotations({session_id,request_id,items})` 更新指定轮次的注释，最多 4 项，空数组清除。`ui.set_badge` 设置 `rail` 或 `header` 的点状或计数角标，后者需要 `action_id`。
+- `ui.set_status_items({items})` 更新输入区状态项，最多 6 个。`ui.set_session_tags({tags})` 替换会话标签集合。`ui.set_turn_annotations({session_id,request_id,items})` 更新指定轮次的注释，最多 4 项，空数组清除。
+- `ui.set_badge({target, action_id?, dot?, count?, tone?, tooltip?})` 全量替换入口角标。`target` 为 `rail` 或 `header`，后者需要 `action_id`，包含系统入口。`dot` 默认 false，非负整数 `count` 默认 0，正数优先于点。`tone` 接受 accent、success、warning、danger、info、muted，省略或 null 使用 `palette.unread_dot`。`tooltip` 为非空白字符串，省略或 null 恢复清单 label。可单独设置提示而不显示角标。无点、计数为零且无提示时清除。远端 `plugins.list`、`plugins.changed` 与 `plugins.get_views` 的 `rail_badge` 及按 action_id 索引的 `header_badges` 值为 `{dot,count,tone?,tooltip?}`，无角标时前者为 null，后者移除对应键。
+- 入口和声明式控件新增图标名 `globe`、`wifi`、`network`、`folder`、`file-code`、`file-code-corner`、`database`、`eye`、`chevron-left`、`search`、`chevron-up`、`undo-2`、`triangle-alert`。
 - 会话标签由 `{session_id,item}` 提供，`item` 为 `StatusItem`。会话行右侧将宿主识别的 `icon` 渲染为按 `tone` 着色的小图标。缺少图标或图标名无法识别时，显示限宽的 `label` 文字标签。悬停优先显示 `tooltip`，缺省时显示 `label`。点击带 `action_id` 的标签会派发 `source: "session_tag"`、`slot: null` 的 `ui.action`，透传 `payload`，并保持当前会话选择。
 - 宿主事件 `ui.slot_state({slot,visible})` 反映可见性变化。`ui.action` 提供 `action_id`、`origin`、`source`、`slot`、`payload`。`params.origin` 由宿主按本次派发通道写入，桌面本机为 `"desktop"`，远端为 `"remote"`。仅在明确收到 `"desktop"` 时才应由该动作触发本机选图等桌面专属操作。旧宿主缺少 origin 时按来源未知处理。`source` 标识触发控件，不能通过它或载荷判断设备。对于 `rich_blocks` 声明的语言，宿主可请求 `ui.render_block({language,code})`，插件返回 `{node,label?}`。
 

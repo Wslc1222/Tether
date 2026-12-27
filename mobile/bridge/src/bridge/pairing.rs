@@ -118,12 +118,7 @@ impl Bridge {
         });
         self.pairing_open = false;
         self.call("app.notify",json!({"title":"手机请求局域网配对","body":"请在 Mac 上核对手机显示的六位确认码。","action_id":ui::SETTINGS_ACTION}),Call::Notify);
-        self.badge();
         self.render();
-    }
-
-    pub(super) fn badge(&mut self) {
-        self.outbox.push(Frame::event("ui.set_badge",json!({"target":"header","action_id":ui::STATUS_ACTION,"count":self.local.requests.len()})));
     }
 
     pub(super) fn cancel_requests(&mut self, matches: impl Fn(&Request) -> bool, code: &str) {
@@ -146,7 +141,6 @@ impl Bridge {
                 },
             );
         }
-        self.badge();
         self.render();
     }
 
@@ -164,7 +158,6 @@ impl Bridge {
             return;
         };
         let request = self.local.requests.remove(index);
-        self.badge();
         if self.connected(&request.target) {
             self.pair_device(request.target, request.device_id, request.name);
         } else {
@@ -291,9 +284,6 @@ impl Bridge {
         let count = self.local.requests.len();
         self.local.requests.retain(|r| &r.target.conn_id != conn);
         let removed = count != self.local.requests.len();
-        if removed {
-            self.badge();
-        }
         if self.disconnect(conn) || removed {
             self.render();
         }

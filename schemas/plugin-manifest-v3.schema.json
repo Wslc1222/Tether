@@ -42,7 +42,7 @@
           "type": "object",
           "properties": {
             "icon": {"type": "string", "pattern": "\\S"},
-            "label": {"type": "string", "pattern": "\\S"},
+            "label": {"type": "string", "pattern": "\\S", "description": "入口默认提示，可由 ui.set_badge 的 tooltip 临时覆盖。"},
             "target": {"enum": ["main_view", "right_panel"]},
             "sidebar_mode": {"enum": ["plugin", "sessions", "none"]},
             "main_layout": {"enum": ["scroll", "fixed"], "default": "scroll"},
@@ -340,7 +340,7 @@
       "properties": {
         "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
         "icon": {"type": "string", "pattern": "\\S"},
-        "label": {"type": "string", "pattern": "\\S"},
+        "label": {"type": "string", "pattern": "\\S", "description": "入口默认提示，可由 ui.set_badge 的 tooltip 临时覆盖。"},
         "mode": {"enum": ["action", "popover"]},
         "placement": {"enum": ["context","system"],"default":"context"},
         "scope": {"enum": ["view_local","context","global"]},

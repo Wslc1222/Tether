@@ -84,35 +84,34 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(render["params"]["slot"], "popover")
         root = render["params"]["root"]
         self.assertEqual(root["key"], "file-preview-card-root")
-        self.assertEqual(root["children"][0]["children"][0]["children"][1]["value"], "b.md")
-        recent = root["children"][1]["children"][1]
+        self.assertIn("b.md", json.dumps(root["children"][1]))
+        recent = root["children"][2]["children"][1]
         self.assertEqual(recent["action_id"], "card_select_file")
         self.assertEqual(recent["payload"]["path"], str(self.a))
-        self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(root, ensure_ascii=False))
+        self.assertNotIn("card_open_panel", json.dumps(root))
         self.send(id=render["id"], ok=True, result={})
 
         self.event("ui.action", action_id="card_select_file", payload={"path": str(self.a)})
         # 切换近期文件后刷新 popover 卡片并同步当前文档
         switched_render = self.read("ui.render")
         self.assertEqual(switched_render["params"]["slot"], "popover")
-        self.assertEqual(switched_render["params"]["root"]["children"][0]["children"][0]["children"][1]["value"], "a.py")
+        self.assertIn("a.py", json.dumps(switched_render["params"]["root"]["children"][1]))
         self.send(id=switched_render["id"], ok=True, result={})
         self.assertEqual(self.payload()["document"]["name"], "a.py")
 
-        # toggle_preview 在 card 态打开时通过 ui.set_popover 关闭
-        self.event("ui.action", action_id="toggle_preview")
-        ask = self.read("app.get_state")
-        self.send(id=ask["id"], ok=True, result={
-            "active_view": "command",
-            "popover": {"plugin_id": "file-preview", "action_id": "toggle_preview", "mode": "docked", "pinned": True},
-            "right_surface": {"plugin_id": "file-preview", "entry_id": "toggle_preview", "mode": "card", "visible": True},
-        })
+        self.event("ui.action", action_id="card_close", slot="popover")
         self.assertEqual(self.read("ui.set_popover")["params"], {"open": False})
 
-        # 卡片按钮可直接展开到 panel 或 tab
-        self.event("ui.action", action_id="card_open_tab")
-        self.assertTrue(self.read("ui.set_command_tab")["params"]["open"])
-        self.event("ui.surface_changed", entry_id="toggle_preview", mode="tab", visible=True)
+    def test_host_owns_header_auto_open_and_repeated_actions(self):
+        for slot in ("popover", None, "popover"):
+            self.event("ui.action", action_id="toggle_preview", source="header_action", slot=slot)
+            self.assertEqual(self.read("ui.render")["params"]["slot"], "popover")
+        self.event("ui.surface_changed", entry_id="toggle_preview", mode="panel", visible=True)
+        self.event("ui.action", action_id="toggle_preview", slot="right_panel")
+        self.event("ui.action", action_id="toggle_preview", slot="command_tab")
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.web("ready")
+        self.assertEqual(self.payload()["slot"], "right_panel")
 
     def test_deactivate_ack_only_after_storing_the_last_edit(self):
         self.opening(self.a, presentation="panel")
@@ -127,7 +126,7 @@ class ProtocolTests(unittest.TestCase):
         self.web("ready")
         self.assertEqual(self.payload()["draft"], "last edit")
 
-    def test_consecutive_files_reuse_visible_panel_and_one_toggle_closes_it(self):
+    def test_consecutive_files_reuse_panel_and_close_preserves_tabs(self):
         context = dict(view="command", workspace_id="one", session_id="a")
         self.opening(self.a, context=context, presentation="panel")
         self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
@@ -138,20 +137,43 @@ class ProtocolTests(unittest.TestCase):
         # 紧跟文档状态，不能二次请求右栏，也不能将同插件叠为检视器。
         self.assertEqual(self.payload()["document"]["path"], str(self.b))
         self.opening(self.a, context=context, presentation="inspector")
-        self.assertEqual(self.payload()["slot"], "right_panel")
-        self.event("ui.action", action_id="toggle_preview")
-        ask = self.read("app.get_state")
-        self.send(id=ask["id"], ok=True, result={
-            "right_panel": {"open": True, "plugin_id": "file-preview"},
-            "command_tabs": [{"plugin_id": "file-preview", "active": False}],
-        })
+        state = self.payload()
+        self.web("close_panel", slot="right_panel", stateSeq=state["stateSeq"], slot_op_id=state["slot_op_id"])
         sync = self.payload("sync_draft")
-        self.web("sync_draft.ack", id=sync["id"], entries=[])
+        self.ack_draft(sync, 1, "立即关闭前的输入")
         self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": False})
         self.event("ui.slot_state", slot="right_panel", visible=False)
-        self.opening(self.b, context=context, presentation="panel")
+        self.opening(self.a, context=context, presentation="panel")
         self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
-        self.assertEqual(self.payload()["document"]["path"], str(self.b))
+        restored = self.payload()
+        self.assertEqual(restored["draft"], "立即关闭前的输入")
+        self.assertEqual(len(restored["tabs"]), 2)
+        self.web("close", path=str(self.b))
+        self.assertEqual(len(self.payload()["tabs"]), 1)
+
+    def test_stale_close_and_ack_cannot_close_tab_or_clear_conflict(self):
+        self.start_panel(self.a)
+        state = self.payload()
+        args = dict(slot="right_panel", stateSeq=state["stateSeq"], slot_op_id=state["slot_op_id"])
+        for invalid in (dict(slot="command_tab"), dict(scope="command:b"), dict(stateSeq=0), dict(slot_op_id=-1)):
+            self.web("close_panel", **{**args, **invalid})
+        self.web("ready")
+        state = self.payload()
+        self.web("close_panel", **{**args, "stateSeq":state["stateSeq"]})
+        sync = self.payload("sync_draft")
+        self.web("slot", slot="command_tab")
+        self.read("ui.set_command_tab")
+        self.payload("layout")
+        self.a.write_text("external")
+        self.ack_draft(sync, 2, "retain")
+        restored = self.payload()
+        self.assertTrue(restored["document"]["conflict"])
+        self.assertEqual(restored["slot"], "command_tab")
+        self.web("slot", slot="right_panel")
+        self.read("ui.set_right_panel")
+        self.payload("layout")
+        self.web("ready")
+        self.assertTrue(self.payload()["document"]["conflict"])
 
     def test_command_panel_hint_respects_tab_preference_and_existing_slot(self):
         self.event("settings.updated", settings={"default_open_slot": "command_tab"})
@@ -264,9 +286,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_non_command_toggle_and_shrink_use_inspector(self):
         self.event("app.focus_changed", view="plugin:agent-group", workspace_id="two")
-        self.event("ui.action", action_id="toggle_preview")
-        request = self.read("app.get_state")
-        self.send(id=request["id"], ok=True, result={"command_tabs":[{"plugin_id":"file-preview"}]})
+        self.event("ui.action", action_id="card_open_panel")
         self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
         self.web("ready")
         self.assertEqual(self.payload()["root"], str(self.other))
@@ -330,44 +350,16 @@ class ProtocolTests(unittest.TestCase):
         self.web("draft", path=str(self.a), revision=doc["revision"], editSeq=1, content="未保存")
         self.event("ui.slot_state", slot="command_tab", visible=False)
 
-        def toggle(**state):
-            self.event("ui.action", action_id="toggle_preview", source="header_action", slot=None)
-            request = self.read("app.get_state")
-            self.send(id=request["id"], ok=True, result={
-                "active_view": "command",
-                "command_tabs": [{"plugin_id": "file-preview", "active": False}],
-                **state,
-            })
-
-        toggle(right_surface={"plugin_id": "workspace-diff", "mode": "card", "visible": True},
-               popover={"plugin_id": "mobile-bridge", "mode": "overlay"})
-        self.assertEqual(self.read("ui.set_surface")["params"],
-                         {"entry_id": "toggle_preview", "open": True, "mode": "card"})
-        self.event("ui.slot_state", slot="popover", visible=True)
+        self.event("ui.action", action_id="toggle_preview", source="header_action", slot="popover")
         self.assertEqual(self.read("ui.render")["params"]["root"]["key"], "file-preview-card-root")
-        self.event("ui.slot_state", slot="popover", visible=False)
-        toggle(right_surface={"plugin_id": "usage-panel", "mode": "panel", "visible": True},
-               right_panel={"plugin_id": "usage-panel", "open": True, "mode": "docked"})
-        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.assertEqual(self.payload("layout")["slot"], "right_panel")
+        self.web("ready")
         self.assertEqual(self.payload()["draft"], "未保存")
         self.assertEqual(self.a.read_text(), "old")
 
-    def test_system_popover_alone_does_not_override_background_tab(self):
-        self.event("ui.action", action_id="toggle_preview")
-        request = self.read("app.get_state")
-        self.send(id=request["id"], ok=True, result={
-            "active_view": "command", "right_surface": None,
-            "popover": {"plugin_id": "mobile-bridge", "mode": "overlay"},
-            "right_panel": {"open": False, "plugin_id": "usage-panel"},
-            "command_tabs": [{"plugin_id": "file-preview", "active": False}],
-        })
-        self.assertTrue(self.read("ui.set_command_tab")["params"]["focus"])
-
     def test_updates_and_toggle(self):
-        self.event("ui.action",action_id="toggle_preview")
-        ask = self.read("app.get_state")
-        self.send(id=ask["id"],ok=True,result={"command_tabs":[{"plugin_id":"file-preview"}]})
-        self.read("ui.set_command_tab")
+        self.event("ui.slot_state", slot="command_tab", visible=True)
         self.opening(self.a)
         self.web("ready")
         self.read("ui.set_command_tab")
@@ -805,9 +797,7 @@ class ProtocolTests(unittest.TestCase):
         self.web("sync_draft.ack", scope=sync["scope"], id=sync["id"], entries=entries)
 
     def reopen(self):
-        self.event("ui.action", action_id="toggle_preview")
-        ask = self.read("app.get_state")
-        self.send(id=ask["id"], ok=True, result={"active_view": "command"})
+        self.event("ui.action", action_id="card_open_panel")
         self.assertTrue(self.read("ui.set_right_panel")["params"]["open"])
         return self.payload()
 
@@ -1033,9 +1023,11 @@ class ProtocolTests(unittest.TestCase):
         self.payload()
         self.focus(None)
         sync = self.payload("sync_draft")
-        self.assertFalse(self.read("ui.set_right_panel")["params"]["open"])
+        self.assertIn("取消收起", self.payload("notice")["text"])
         self.a.write_text("external")
         self.focus("a")
+        # 超时未收起。切回会话后，由新操作清理仍挂载的旧面板。
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": False})
         self.assertFalse(self.reopen()["document"]["conflict"])
         self.ack_draft(sync, 11, "late")
         restored = self.payload()

@@ -33,7 +33,12 @@ class Element {
       this.childNodes.push(node);
     }
   }
-  replaceChildren(...nodes) { this.childNodes=[]; this.append(...nodes); }
+  replaceChildren(...nodes) {
+    for(const child of this.childNodes) if(child instanceof Element) child.parentNode=null;
+    this.childNodes=[];
+    this.append(...nodes);
+  }
+  setPointerCapture(id) { this.pointerId=id; }
   querySelectorAll(name) { return name==="button"?[new Element(),new Element(),new Element()]:[]; }
   get children() { return this.childNodes; }
   get firstChild() { return this.childNodes[0]; }
@@ -227,6 +232,7 @@ for(const revision of [1,2]) {
     [6,32,"backward",110]);
 }
 paint("edit");
+assert.equal(editor.scrollTop,110);
 assert.equal(canvas.firstChild.children.some(row=>row.classes.has("target")),false,"同页重绘不应重放行号导航");
 deliver({...stateFor("range.py",editor.value,3),anchor:{line:12,column:3,end:20}});
 assert.equal(editor.selectionStart,57,"重新打开同一链接仍应导航");
@@ -323,6 +329,11 @@ const synced=sent.at(-1);
 assert.equal(synced.type,"draft");
 assert.equal(synced.revision,2);
 assert.equal(synced.content,"AB");
+assert.match($("#warning").textContent,/外部变更/);
+deliver({type:"layout",slot:"command_tab"});
+assert.equal(editor.value,"AB");
+assert.ok(!$("#warning").hidden);
+deliver({type:"layout",slot:"right_panel"});
 const conflict=stateFor("conflict.py","external",2);
 conflict.document.conflict=true;
 deliver({...conflict,draft:"A",syncedSeq:pendingSave.savingSeq});
@@ -419,6 +430,12 @@ assert.equal(zoom.textContent,"80%");
 control("1:1").onclick();
 stage.onwheel({preventDefault(){},deltaY:-Math.log(2.23)/.002});
 assert.equal(zoom.textContent,"223%");
+assert.equal(pictureNode.style.width,"2230px");
+pictureNode.onpointerdown({pointerId:1,clientX:30,clientY:45});
+pictureNode.onpointermove({clientX:50,clientY:39});
+assert.equal(pictureNode.style.transform,"translate(20px,-6px)");
+pictureNode.onlostpointercapture();
+assert.match(stage.lastChild.textContent,/223%/);
 deliver({type:"layout",slot:"command_tab"});
 Object.assign(stage,{clientWidth:324,clientHeight:264});
 stage.observer.callback();
@@ -500,6 +517,56 @@ vm.runInContext(`
 }
 `,context);
 
+vm.runInContext(`
+{
+  const fresh={...stateFor("src/close.py","line"),scope:"command:panel",slot_op_id:9};
+  deliver({...fresh,slot:"command_tab"});
+  assert.ok(!aside.hidden && $("#opened").textContent.includes("已打开"));
+  deliver({...fresh});
+  assert.ok(aside.hidden && backdrop.hidden);
+  $("#tree").onclick();
+  assert.ok(!aside.hidden && !backdrop.hidden);
+  backdrop.onclick();
+  assert.ok(aside.hidden && backdrop.hidden);
+  editor.value="line\\nnext";
+  editor.setSelectionRange(7,7);
+  editor.oninput();
+  assert.equal($("#cursor").textContent,"行 2，列 3");
+  assert.equal($("#crumb").textContent,"src  ›  close.py");
+  const before=sent.length;
+  $("#close").onclick();
+  assert.deepEqual(sent.slice(before).map(m=>m.type).join(","),"draft,close_panel");
+  const close=sent.at(-1);
+  assert.equal(close.scope,fresh.scope);
+  assert.equal(close.stateSeq,lastStateSeq);
+  assert.equal(close.slot,"right_panel");
+  assert.equal(close.slot_op_id,9);
+  deliver({type:"sync_draft",scope:fresh.scope,id:-5});
+  assert.equal(sent.at(-1).entries[0].content,editor.value);
+  const closeFile=switcher.firstChild.lastChild;
+  closeFile.onclick({currentTarget:closeFile});
+  assert.equal(sent.at(-1).type,"sync_draft.ack");
+  closeFile.onclick();
+  assert.equal(sent.at(-1).type,"close");
+  assert.equal(sent.at(-1).discard,true);
+
+  const bar=$("#toolbar"), filter=el("input",null,"filter"), pager=el("div",null,"pager");
+  filter.value="active"; filter.offsetWidth=94; pager.offsetWidth=146;
+  tools.replaceChildren(filter,pager);
+  bar.clientWidth=240;
+  toolbar();
+  assert.equal(filter.parentNode,menu);
+  assert.equal(pager.parentNode,tools);
+  assert.equal(slotAction.parentNode,menu);
+  bar.clientWidth=720;
+  arrange();
+  assert.equal(filter.parentNode,tools);
+  assert.equal(filter.value,"active");
+  assert.equal(findAction.parentNode,actions);
+  delete bar.clientWidth;
+}
+`,context);
+
 context.setImmediate=setImmediate;
 vm.runInContext(`
 (async()=>{
@@ -519,7 +586,7 @@ vm.runInContext(`
   const secondPage=canvas.childNodes[0].src;
   await next.onclick();
   assert.equal(canvas.childNodes[0].src,secondPage);
-  assert.ok(tools.textContent.includes("第 3 页无法绘制，仍显示 2 / 4"));
+  assert.ok($("#notice").textContent.includes("第 3 页无法绘制，仍显示 2 / 4"));
   assert.ok(!prev.disabled && !next.disabled && !retry.hidden && !skip.hidden);
   await skip.onclick();
   assert.ok(next.disabled && !prev.disabled);
@@ -537,7 +604,7 @@ vm.runInContext(`
     deliver(stateFor("empty.txt",""));
     deliver(pdf);
     await new Promise(setImmediate);
-    assert.match(tools.textContent,/第 1 页无法绘制，共 3 页/);
+    assert.match($("#notice").textContent,/第 1 页无法绘制，共 3 页/);
     assert.ok(!control("跳过").hidden && !control("下一页").disabled);
     assert.ok(control("上一页").disabled);
     await control(label).onclick();
@@ -550,6 +617,10 @@ vm.runInContext(`
 
 // 可选真浏览器回归：安装 playwright-core 和 Chromium 后使用 node tests/web_regression.js --layout。
 vm.runInContext(`
+const markup=fs.readFileSync(path.resolve(__dirname,"../web/index.html"),"utf8");
+const shell=markup.indexOf('class="fp-canvas-shell"');
+assert.ok(markup.indexOf('id="warning"')<shell && shell<markup.indexOf('id="find"'));
+assert.ok(markup.indexOf('id="find"')<markup.indexOf('id="canvas"'));
 const css=fs.readFileSync(path.resolve(__dirname,"../web/style.css"),"utf8");
 for(const token of [
   "--tether-accent","--tether-accent-fg","--tether-accent-text",

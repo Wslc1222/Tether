@@ -114,6 +114,39 @@ context_actions=true
             .unwrap();
     };
     let list = || call(&host, "bridge", "plugins.list", json!({}));
+    for params in [
+        json!({"target":"rail","tone":"bot"}),
+        json!({"target":"rail","tooltip":" "}),
+    ] {
+        assert_eq!(
+            call(&host, "owner", "ui.set_badge", params).await["ok"],
+            false
+        );
+    }
+    for params in [
+        json!({"target":"rail","dot":true,"tone":"success","tooltip":"已连接"}),
+        json!({"target":"header","action_id":"sync","count":2,"tone":"warning","tooltip":"待同步"}),
+    ] {
+        assert_eq!(
+            call(&host, "owner", "ui.set_badge", params.clone()).await["ok"],
+            true
+        );
+        let reply = list().await;
+        let summary = &events(&reply, "plugins.changed")
+            .find(|e| e["change"] == "badge")
+            .unwrap()["plugin"];
+        assert_eq!(
+            summary["rail_badge"],
+            json!({"dot":true,"count":0,"tone":"success","tooltip":"已连接"})
+        );
+        if params["target"] == "header" {
+            assert_eq!(
+                summary["header_badges"]["sync"],
+                json!({"dot":false,"count":2,"tone":"warning","tooltip":"待同步"})
+            );
+        }
+        check(reply, "badge", Value::Null);
+    }
     let changes = runtime.subscribe();
     let reply = call(
         &host,

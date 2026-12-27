@@ -771,11 +771,25 @@ fn desktop_controls_round_trip_and_match_both_v3_schemas() {
             expected
         );
     }
+    for tone in ["accent", "success", "warning", "danger", "info", "muted"] {
+        let params = json!({"target":"rail","dot":true,"tone":tone,"tooltip":"已连接"});
+        wire.validate(&json!({"event":"ui.set_badge","params":params}))
+            .unwrap();
+        serde_json::from_value::<tether_plugins::BadgeState>(params).unwrap();
+    }
+    for params in [
+        json!({"target":"rail","tone":"bot"}),
+        json!({"target":"rail","tooltip":"  "}),
+    ] {
+        assert!(!wire.is_valid(&json!({"method":"ui.set_badge","id":1,"params":params})));
+    }
     let node = json!({"kind":"box","reveal_on_hover":true,"children":[
         {"kind":"row","reveal_on_hover":true,"children":[
             {"kind":"button","label":"更多","menu_items":[{"label":"删除","icon":"trash","tone":"danger","disabled":true,"action_id":"delete","payload":{"file":"a"}}]},
             {"kind":"button","label":"保存","diff_key":"a","diff_action":"save"},
-            {"kind":"button","label":"放弃","diff_key":"a","diff_action":"discard"}
+            {"kind":"button","label":"放弃","diff_key":"a","diff_action":"discard"},
+            {"kind":"button","label":"下一处","diff_key":"a","diff_action":"next_hunk"},
+            {"kind":"button","label":"上一处","diff_key":"a","diff_action":"prev_hunk"}
         ]},
         {"kind":"chat_message","role":"assistant","card_tone":"accent","actions_visibility":"hover","timestamp":"12:25","content":"完成"}
     ]});

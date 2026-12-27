@@ -199,6 +199,8 @@ pub(crate) struct Bridge {
     writes: VecDeque<DeviceWrite>,
     pair: Option<PairCode>,
     pairing_open: bool,
+    pair_expired: bool,
+    last_badge: Value,
     confirming: Option<String>,
     paused: bool,
     notice: Option<&'static str>,
@@ -247,6 +249,8 @@ impl Default for Bridge {
             writes: VecDeque::new(),
             pair: None,
             pairing_open: false,
+            pair_expired: false,
+            last_badge: Value::Null,
             confirming: None,
             paused: false,
             notice: None,
@@ -630,6 +634,7 @@ impl Bridge {
         }
         self.clear_socket();
         self.pair = None;
+        self.pair_expired = false;
         self.relay_config = config.clone();
         self.relay_task = config.map(|config| {
             let (sender, receiver) = mpsc::channel(8);
@@ -1033,10 +1038,14 @@ impl Bridge {
                 self.update_relay();
                 self.render();
             }
-            ui::OPEN_ACTION | ui::GENERATE_ACTION if self.outgoing.is_some() => {
-                self.pairing_open = action == ui::OPEN_ACTION;
+            ui::OPEN_ACTION | ui::REGENERATE_IN_POPOVER_ACTION | ui::GENERATE_ACTION
+                if self.outgoing.is_some() =>
+            {
+                if action != ui::GENERATE_ACTION {
+                    self.pairing_open = true;
+                }
                 let now = Instant::now();
-                if !self.pairing_open
+                if action != ui::OPEN_ACTION
                     || self
                         .pair
                         .as_ref()
@@ -1047,6 +1056,7 @@ impl Bridge {
                         return;
                     };
                     self.pair = Some(pair);
+                    self.pair_expired = false;
                     self.notice = None;
                 }
                 self.render();
@@ -1081,10 +1091,11 @@ impl Bridge {
                 } else if let Some(id) = action.strip_prefix("lan_deny:") {
                     self.decide(id, false);
                 } else if let Some(id) = action.strip_prefix(ui::REVOKE_PREFIX) {
-                    if self
-                        .devices
-                        .as_ref()
-                        .is_some_and(|devices| devices.iter().any(|device| device.id == id))
+                    if !self.writing(id)
+                        && self
+                            .devices
+                            .as_ref()
+                            .is_some_and(|devices| devices.iter().any(|device| device.id == id))
                     {
                         self.confirming = Some(id.to_owned());
                         self.render_slots(&["settings_section"]);
@@ -1176,6 +1187,7 @@ impl Bridge {
                 .dns_failed
                 .then_some("Bonjour 发现不可用，请检查本地网络权限。")),
             approvals: &self.local.requests,
+            now: Instant::now(),
             phones: &self.local.phones,
             status,
             host_id: self
@@ -1185,6 +1197,7 @@ impl Bridge {
             online_count: online.len(),
             can_pair: self.outgoing.is_some(),
             pairing_open: self.pairing_open,
+            pair_expired: self.pair_expired,
             confirming: self.confirming.as_deref(),
             pair: pair.as_ref().map(|(code, link, seconds)| ui::Pair {
                 code,
@@ -1209,11 +1222,9 @@ impl Bridge {
                     }
                 })
                 .collect(),
-            notice: self.notice.or_else(|| {
-                matches!(status, Status::InvalidAddress)
-                    .then_some("请输入有效的 wss:// 或 ws:// 中继根地址。")
-            }),
+            notice: self.notice,
         };
+        let badge = panel.header_badge();
         panel.devices.sort_by_key(|device| !device.online);
         let frames: Vec<_> = slots
             .iter()
@@ -1226,6 +1237,11 @@ impl Bridge {
                 Frame::event("ui.render", json!({"slot": slot, "root": root}))
             })
             .collect();
+        // 每次 set_badge 都会触发可重放的 plugins.changed 广播。
+        if self.last_badge != badge {
+            self.last_badge = badge.clone();
+            self.outbox.push(Frame::event("ui.set_badge", badge));
+        }
         self.outbox.extend(frames);
     }
 
@@ -1242,11 +1258,23 @@ impl Bridge {
         let now = Instant::now();
         self.expire_requests(now);
         self.poll_bonjour();
+        for request in &self.local.requests {
+            let node = ui::sas_countdown(request, now);
+            for slot in SLOTS {
+                if slot == "popover" && self.pairing_open {
+                    continue;
+                }
+                self.outbox.push(Frame::event(
+                    "ui.render_patch",
+                    json!({"slot":slot,"key":node["key"],"node":node}),
+                ));
+            }
+        }
         if let Some(pair) = &self.pair {
             let seconds = pair.remaining(now);
             if seconds == 0 {
                 self.pair = None;
-                self.pairing_open = false;
+                self.pair_expired = true;
                 self.render();
             } else if self.outgoing.is_some() {
                 for slot in SLOTS {

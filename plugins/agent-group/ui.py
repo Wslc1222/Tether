@@ -97,13 +97,15 @@ def _identity(member, sender_type="member"):
 
 
 def _portrait(item, name, size, tone, *, scope="member", overlap=False):
-    config = item.get("avatar") or avatars.default(scope, item.get("id", name))
+    fallback_name = item.get("display_name") or item.get("name") or name
+    config = item.get("avatar") or avatars.default(scope, fallback_name, item.get("id", ""))
     return {"kind": "avatar", "name": name, "shape": "squircle", "size": size, "tone": tone,
             **config, **({"overlap": True} if overlap else {})}
 
 
-def _sender_avatar(member, fallback_id):
-    config = member.get("avatar") or avatars.default("member", fallback_id)
+def _sender_avatar(member, fallback_id, *, scope="member", name=""):
+    fallback_name = member.get("display_name") or member.get("name") or name
+    config = member.get("avatar") or avatars.default(scope, fallback_name, fallback_id)
     return {"avatar_shape": "squircle", **{f"avatar_{key}": value for key, value in config.items()}}
 
 
@@ -120,7 +122,7 @@ def _avatar_editor(form, revision):
         _button("选择本机图片", "avatar_pick", payload=payload, icon="image", icon_only=False, size="xs", tone="secondary"),
     ]
     if config.get("src"):
-        controls.append(_button("恢复随机头像", "avatar_restore", payload=payload, size="xs", tone="ghost"))
+        controls.append(_button("恢复生成头像", "avatar_restore", payload=payload, size="xs", tone="ghost"))
     return _row([
         _portrait(form, "头像预览", 64, "accent"),
         {"kind": "column", "grow": True, "gap": "xs", "children": controls},
@@ -285,7 +287,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     card.update(role="assistant", card_tone=tone, sender={
         "name": sender, "avatar_tone": tone, "icon": icon, "model": model, "badges": badges,
         "subtitle": " · ".join(filter(None, metadata)) or None,
-        **(_sender_avatar(member, message.get("sender_id") or sender) if sender_type == "member"
+        **(_sender_avatar(member, message.get("sender_id") or sender, name=sender) if sender_type == "member"
            else {"avatar_shape": "squircle"}),
     })
     if session_id and (request_id := message.get("request_id")):
@@ -1566,7 +1568,7 @@ def build_main_view(
                     items.append({"value": name, "label": name, "tone": _identity(instance)[0],
                                   "detail": state.get("status_hint") or "已有会话", **_sender_avatar(member, member["id"])})
         items.append({"value": "all", "label": "全体成员", "detail": f"依次通知 {len(members)} 位成员",
-                      **_sender_avatar(group, group["id"])})
+                      **_sender_avatar(group, group["id"], scope="group")})
         composer["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
     children = []
@@ -1831,8 +1833,9 @@ def _build_group_settings(group, workspaces, draft, revision, archive_count):
     basic = [
         _text("基本信息与工作区", "label"),
         _avatar_editor(draft, revision),
-        _field("群名", {"kind": "input", "key": "gs_name", "label": "群名", "value": group["name"],
-                        "action_id": f"gs_text_{revision}"}),
+        _field("群名", {"kind": "input", "key": "gs_name", "label": "群名",
+                        "value": draft.get("name", group["name"]),
+                        "action_id": f"gs_name_{revision}"}),
         _field("绑定工作区", {
             "kind": "select", "key": "gs_workspace", "action_id": "gs_workspace",
             "selected": draft.get("workspace_id", workspace_id),
@@ -1859,7 +1862,7 @@ def _build_group_settings(group, workspaces, draft, revision, archive_count):
         }),
         {"kind": "grid", "columns": 2, "gap": "sm", "children": [
             _field(label, {"kind": "input", "key": f"gs_{key}", "label": label,
-                           "value": str(int(draft[key])), "action_id": f"gs_text_{revision}"})
+                           "value": str(int(draft[key])), "action_id": f"gs_num_{revision}"})
             for key, label in numbers
         ]},
         _button("保存群聊设置", "save_group_settings", payload=payload, icon="check", icon_only=False,

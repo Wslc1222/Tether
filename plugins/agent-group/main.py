@@ -949,8 +949,28 @@ class AgentGroupPlugin:
         if tab == "settings":
             group = self.store.get_group(self.group_id) if self.group_id else None
             if group:
-                self.panel_group_settings = {"workspace_id": group["workspace_id"], "avatar": group["avatar"]}
+                self.panel_group_settings = {
+                    "workspace_id": group["workspace_id"],
+                    "name": group["name"],
+                    "avatar": group["avatar"],
+                    "avatar_seed_custom": self._avatar_seed_is_custom(
+                        "group", group["avatar"], group["name"], group["id"],
+                    ),
+                }
         self.panel_revision += 1
+
+    @staticmethod
+    def _avatar_seed_is_custom(scope, avatar, name, entity_id=""):
+        return not avatars.is_default_seed(scope, avatar["seed"], name, entity_id)
+
+    @staticmethod
+    def _avatar_for_save(avatar, custom, scope, name, fallback_id=""):
+        if custom:
+            return avatar
+        seed = avatars.seed_for_name(scope, name, fallback_id)
+        if seed == avatar["seed"]:
+            return avatar
+        return {**avatar, "seed": seed}
 
     @staticmethod
     def default_member_model(runner):
@@ -964,7 +984,8 @@ class AgentGroupPlugin:
         model = self.default_member_model(runner)
         new_id = uuid.uuid4().hex
         return {
-            "new_id": new_id, "avatar": avatars.default(scope, new_id),
+            "new_id": new_id, "avatar": avatars.default(scope, "", new_id),
+            "avatar_seed_custom": False,
             "runner_id": runner.get("id"), "model": model,
             "thinking_level": ui.member_max_thinking_level(runner, model, None),
             "service_tier": None, "role_prompt": "",
@@ -973,7 +994,15 @@ class AgentGroupPlugin:
 
     def open_member_form(self, member=None):
         self.switch_panel_tab("members")
-        self.panel_member_form = member.copy() if member is not None else self.blank_member_form()
+        if member is not None:
+            self.panel_member_form = {
+                **member,
+                "avatar_seed_custom": self._avatar_seed_is_custom(
+                    "member", member["avatar"], member["display_name"], member["id"],
+                ),
+            }
+        else:
+            self.panel_member_form = self.blank_member_form()
         self.panel_revision += 1
 
     def reset_modal(self):
@@ -1001,10 +1030,22 @@ class AgentGroupPlugin:
 
     def open_template_form(self, *, template=None, member=None):
         if template is not None:
-            self.modal_template_form = {**template, "display_name": template["name"]}
+            self.modal_template_form = {
+                **template,
+                "display_name": template["name"],
+                "avatar_seed_custom": self._avatar_seed_is_custom(
+                    "template", template["avatar"], template["name"], template["id"],
+                ),
+            }
         elif member is not None:
             self.modal_template_form = {key: member[key] for key in MEMBER_CONFIG_FIELDS}
-            self.modal_template_form.update(display_name=member["display_name"], avatar=member["avatar"])
+            self.modal_template_form.update(
+                display_name=member["display_name"],
+                avatar=member["avatar"],
+                avatar_seed_custom=self._avatar_seed_is_custom(
+                    "member", member["avatar"], member["display_name"], member["id"],
+                ),
+            )
         else:
             self.modal_template_form = self.blank_member_form("template")
         self.modal_revision += 1
@@ -1064,6 +1105,7 @@ class AgentGroupPlugin:
             form["avatar"] = {"variant": payload["value"], "seed": avatar["seed"]}
         elif action == "avatar_roll":
             form["avatar"] = {"variant": avatar["variant"], "seed": uuid.uuid4().hex}
+            form["avatar_seed_custom"] = True
         elif action == "avatar_restore":
             form["avatar"] = {"variant": avatar["variant"], "seed": avatar["seed"]}
         self.group_changed()
@@ -1079,11 +1121,15 @@ class AgentGroupPlugin:
 
         changes = {key: form[key] for key in MEMBER_CONFIG_FIELDS}
         changes.update(display_name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
-        if current and all(current[k] == v for k, v in changes.items()) and form["avatar"] != current["avatar"]:
-            self.store.update_member(member_id, avatar=form["avatar"])
+        avatar = self._avatar_for_save(
+            form["avatar"], form.get("avatar_seed_custom", False),
+            "member", changes["display_name"], member_id or form.get("new_id") or "",
+        )
+        if current and all(current[k] == v for k, v in changes.items()) and avatar != current["avatar"]:
+            self.store.update_member(member_id, avatar=avatar)
         else:
             self.apply_member_changes(group_id, current, changes, from_panel=True,
-                                      avatar=form["avatar"], new_id=form.get("new_id"))
+                                      avatar=avatar, new_id=form.get("new_id"))
         self.clean_avatars()
         if self.panel_member_form is form:
             self.panel_member_form = None
@@ -1220,8 +1266,17 @@ class AgentGroupPlugin:
             if number < minimum or (maximum is not None and number > maximum):
                 raise ValueError(label)
             rules[key] = number
+        avatar = settings.get("avatar")
+        if avatar is not None:
+            avatar = self._avatar_for_save(
+                avatar, settings.get("avatar_seed_custom", False),
+                "group", inputs["gs_name"], group_id,
+            )
         self.store.update_group(group_id, name=inputs["gs_name"], workspace_id=workspace_id, rules=rules,
-                                avatar=settings.get("avatar"))
+                                avatar=avatar)
+        settings["name"] = inputs["gs_name"].strip()
+        if avatar is not None:
+            settings["avatar"] = avatar
         settings.pop("avatar_pick", None)
         self.clean_avatars()
         self.sync_session_tags()
@@ -1457,6 +1512,25 @@ class AgentGroupPlugin:
                     form["max_concurrency"] = 1
             elif action == "mf_max_concurrency" and payload["value"] in ("2", "3", "4", "5"):
                 form["max_concurrency"] = form["multi_limit"] = int(payload["value"])
+            elif (
+                (slot == "modal" and action == f"mf_text_{self.modal_revision}")
+                or (
+                    slot == "right_panel"
+                    and self.surfaces.get("right_panel") == "members"
+                    and self.panel_tab == "members"
+                    and action == f"mf_text_{self.panel_revision}"
+                )
+            ):
+                raw = payload.get("value", "")
+                if not isinstance(raw, str):
+                    return
+                form["display_name"] = raw
+                stripped = raw.strip()
+                if stripped:
+                    scope = "template" if slot == "modal" else "member"
+                    avatar = form["avatar"]
+                    form["avatar"] = {**avatar, "seed": avatars.seed_for_name(scope, stripped)}
+                    form["avatar_seed_custom"] = False
             else:
                 return
             self.group_changed()
@@ -1500,10 +1574,14 @@ class AgentGroupPlugin:
                     if ui.is_service_tier_unavailable(runner, changes["model"], changes["service_tier"]):
                         raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
                 changes.update(name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
+                avatar = self._avatar_for_save(
+                    form["avatar"], form.get("avatar_seed_custom", False),
+                    "template", changes["name"], template_id or form.get("new_id") or "",
+                )
                 if template_id:
-                    self.store.update_member_template(template_id, avatar=form["avatar"], **changes)
+                    self.store.update_member_template(template_id, avatar=avatar, **changes)
                 else:
-                    self.store.create_member_template(avatar=form["avatar"], new_id=form.get("new_id"), **changes)
+                    self.store.create_member_template(avatar=avatar, new_id=form.get("new_id"), **changes)
                 self.clean_avatars()
                 self.modal_template_form = None
             self.group_changed()
@@ -1658,8 +1736,14 @@ class AgentGroupPlugin:
                 template = self.store.get_member_template(payload["template_id"])
                 if template is None:
                     raise ValueError("该模版已删除")
-                form.update({key: template[key] for key in MEMBER_CONFIG_FIELDS}, display_name=template["name"],
-                            avatar=template["avatar"])
+                form.update(
+                    {key: template[key] for key in MEMBER_CONFIG_FIELDS},
+                    display_name=template["name"],
+                    avatar=template["avatar"],
+                    avatar_seed_custom=self._avatar_seed_is_custom(
+                        "template", template["avatar"], template["name"], template["id"],
+                    ),
+                )
                 form.pop("multi_limit", None)
                 self.panel_revision += 1
             elif action in ("open_history", "restore_archive"):
@@ -1698,6 +1782,24 @@ class AgentGroupPlugin:
             elif action == "gs_follow_up_mode" and self.panel_tab == "settings":
                 if payload["value"] in ("steer", "queue"):
                     self.panel_group_settings["follow_up_mode"] = payload["value"]
+            elif (
+                slot == "right_panel"
+                and self.surfaces.get("right_panel") == "members"
+                and self.panel_tab == "settings"
+                and self.panel_group_settings
+                and action == f"gs_name_{self.panel_revision}"
+            ):
+                raw = payload.get("value", "")
+                if not isinstance(raw, str):
+                    return
+                self.panel_group_settings["name"] = raw
+                stripped = raw.strip()
+                if stripped:
+                    avatar = self.panel_group_settings["avatar"]
+                    self.panel_group_settings["avatar"] = {
+                        **avatar, "seed": avatars.seed_for_name("group", stripped),
+                    }
+                    self.panel_group_settings["avatar_seed_custom"] = False
             elif action == "gs_workspace" and self.panel_tab == "settings":
                 self.panel_group_settings["workspace_id"] = payload["value"]
             elif action == "save_group_settings" and self.panel_tab == "settings":

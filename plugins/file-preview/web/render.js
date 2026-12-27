@@ -78,6 +78,7 @@ function inline(parent, line) {
   parent.append(line.slice(start));
 }
 
+let outline;
 function markdown(parent, text, toc) {
   let fence, list;
   const lines=text.split(/\r?\n/);
@@ -134,7 +135,9 @@ function markdown(parent, text, toc) {
 
 function jsonNode(key, value, open=false) {
   if (value === null || typeof value !== "object") {
-    return el("div", key+"  "+JSON.stringify(value), typeof value === "string" ? "str" : "num");
+    const row=el("div");
+    row.append(el("span",key+"  ","key"),el("span",JSON.stringify(value),typeof value==="string"?"str":"num"));
+    return row;
   }
   const entries = Object.entries(value);
   const details = el("details"), body = el("div");
@@ -178,14 +181,16 @@ function grid(doc) {
       else { index = sets.findIndex(s=>s.name===name); page=0; paint(); }
     }));
   }
-  const filter = el("input"), info = el("small");
+  const filter = el("input",null,"filter"), info = el("small");
   filter.placeholder = db ? "过滤本页" : "筛选行";
   function move(delta) {
     if (db) send("page",{table:doc.table,page:page+delta});
     else { page+=delta; paint(); }
   }
   const prev = action("chevron-left","上一页",()=>move(-1)), next = action("chevron-right","下一页",()=>move(1));
-  tools.append(filter,prev,info,next);
+  const pager=el("div",null,"pager");
+  pager.append(prev,info,next);
+  tools.append(filter,pager);
   filter.oninput = () => { if (!db) page=0; paint(); };
   function paint() {
     resetFind();
@@ -197,7 +202,7 @@ function grid(doc) {
     prev.disabled = page===0; next.disabled = page+1>=pages;
     canvas.replaceChildren();
     if (db) {
-      const schema = el("details",null,"card");
+      const schema = el("details",null,"card fp-schema-card");
       schema.append(el("summary","建表语句"),el("pre",sets[index].schema));
       canvas.append(schema);
     }
@@ -212,8 +217,11 @@ function picture(doc) {
   const stage = el("div",null,"stage check"), img = el("img");
   let scale=1,x=0,y=0,drag,autoFit=true;
   function draw() {
-    img.style.transform = "translate("+x+"px,"+y+"px) scale("+scale+")";
+    img.style.width=img.naturalWidth*scale+"px";
+    img.style.height=img.naturalHeight*scale+"px";
+    img.style.transform="translate("+x+"px,"+y+"px)";
     label.textContent = Math.round(scale*100)+"%";
+    hud.textContent=img.naturalWidth+" × "+img.naturalHeight+"  ·  "+label.textContent+"  ·  拖动平移";
   }
   function fit() {
     if(!autoFit || !img.naturalWidth || !img.naturalHeight || stage.clientWidth<=24 || stage.clientHeight<=24) return;
@@ -221,7 +229,7 @@ function picture(doc) {
     scale=Math.min(1,(stage.clientWidth-24)/img.naturalWidth,(stage.clientHeight-24)/img.naturalHeight);
     draw();
   }
-  const label = el("small");
+  const label = el("small"), hud=el("div",null,"fp-img-hud");
   tools.append(action("maximize","适应",()=>{autoFit=true;fit();}),action("square-dashed","1:1",()=>{autoFit=false;x=y=0;scale=1;draw();}),label,
     action("zoom-out","缩小",()=>{autoFit=false;scale=Math.max(.05,scale/1.25);draw();}),
     action("zoom-in","放大",()=>{autoFit=false;scale=Math.min(8,scale*1.25);draw();}),
@@ -229,7 +237,13 @@ function picture(doc) {
   stage.onwheel=e=>{
     e.preventDefault();
     autoFit=false;
-    scale=Math.max(.25,Math.min(8,scale*Math.exp(-e.deltaY*.002))); draw();
+    const next=Math.max(.01,Math.min(8,scale*Math.exp(-e.deltaY*.002)));
+    if(e.clientX!=null) {
+      const rect=stage.getBoundingClientRect();
+      x+=(e.clientX-rect.left-rect.width/2-x)*(1-next/scale);
+      y+=(e.clientY-rect.top-rect.height/2-y)*(1-next/scale);
+    }
+    scale=next; draw();
   };
   img.draggable=false;
   img.onpointerdown=e=>{ img.setPointerCapture(e.pointerId); drag=[e.clientX-x,e.clientY-y]; };
@@ -245,7 +259,12 @@ function picture(doc) {
       banner.hidden=true;
     }
   }
-  img.onload=()=>{clearImageError();fit();};
+  img.onload=()=>{
+    clearImageError();
+    doc.width=img.naturalWidth; doc.height=img.naturalHeight;
+    statusBar();
+    if(autoFit) fit(); else draw();
+  };
   img.onerror=()=>{if(img.isConnected) notice(loadError);};
   disposePicture=()=>{
     clearImageError();
@@ -253,7 +272,7 @@ function picture(doc) {
     img.onerror=img.onload=null;
     disposePicture=null;
   };
-  stage.append(img); canvas.append(stage);
+  stage.append(img,hud); canvas.append(stage);
   observer.observe(stage);
   img.src=doc.file_url;
 }
@@ -272,10 +291,13 @@ function render(doc) {
   }
   switch (doc.kind) {
     case "markdown": {
-      const toc = el("div",null,"toc");
+      const toc = outline = el("div",null,"toc fp-toc-card");
       toc.hidden=true;
-      canvas.append(toc,article); markdown(article,doc.source,toc);
-      if(toc.childElementCount) tools.append(action("list","大纲",()=>{toc.hidden=!toc.hidden;}));
+      $(".fp-canvas-shell").append(toc); canvas.append(article); markdown(article,doc.source,toc);
+      if(toc.childElementCount) {
+        toc.prepend(el("strong","文档大纲"));
+        tools.append(action("list","大纲",()=>{menu.hidden=true;toc.hidden=!toc.hidden;}));
+      }
       break;
     }
     case "json": {
@@ -292,7 +314,7 @@ function render(doc) {
       canvas.append(frame); break;
     }
     case "pdf": {
-      const image=el("img",null,"pdf-page"), status=el("small");
+      const image=el("img",null,"pdf-page"), status=el("small",null,"pdf-status");
       // 首次成功绘制前，以失败页为翻页起点，不把它当作已显示的页面。
       let page=0,total=0,failed=0;
       const prev=action("chevron-left","上一页",()=>load((page||failed)-1)), next=action("chevron-right","下一页",()=>load((page||failed)+1));
@@ -301,7 +323,7 @@ function render(doc) {
       function load(number) {
         prev.disabled=next.disabled=true;
         retry.hidden=skip.hidden=true;
-        status.textContent="正在读取第 "+number+" 页…";
+        status.textContent="第 "+number+" 页…";
         return fetch(doc.file_url+"?page="+number).then(async response=>{
           total=Number(response.headers.get("X-PDF-Pages"))||total;
           if(!response.ok) throw new Error("无法绘制此页");
@@ -311,16 +333,24 @@ function render(doc) {
           previewUrl=URL.createObjectURL(blob);
           image.src=previewUrl;
           page=number;
+          if(total && total!==doc.pages) {
+            doc.pages=total;
+            statusBar();
+            send("pdf.pages",{pages:total});
+          }
           status.title=status.textContent=page+" / "+total;
           canvas.scrollTop=0;
         }).catch(()=>{
           if(!image.isConnected) return;
           failed=number;
-          status.title=status.textContent="第 "+number+" 页无法绘制"+(page?"，仍显示 "+page+" / "+total:total?"，共 "+total+" 页":"");
+          status.textContent="第 "+number+" 页失败";
+          status.title="第 "+number+" 页无法绘制"+(page?"，仍显示 "+page+" / "+total:total?"，共 "+total+" 页":"");
+          notice(status.title);
           retry.hidden=false;
           const target=number+Math.sign(number-page);
           skip.hidden=target<1 || target>total;
         }).finally(()=>{
+          if(image.isConnected) arrange();
           prev.disabled=(page||failed)<=1;
           next.disabled=(page||failed)>=total;
         });
@@ -391,8 +421,20 @@ function render(doc) {
       });
       canvas.append(article); break;
     default:
-      article.append(action("eye","系统快速查看（Quick Look）",()=>send("quick_look")),
-        el("p",doc.name+" · "+size(doc.size)),el("small","十六进制 · 前 4 KiB"),el("pre",doc.dump));
+      tools.append(el("span","前 4 KiB · 只读","binary-meta"));
+      const guide=el("div",null,"card quick-guide"), quick=action("eye","快速查看",()=>send("quick_look"));
+      quick.className="primary";
+      quick.append("Quick Look",el("kbd","空格"));
+      guide.append(fileIcon(doc.name),el("strong",doc.name),el("small",size(doc.size)+" · 二进制文件"),quick);
+      article.append(guide);
+      if(doc.dump) {
+        const hex=el("div",null,"card hex"), dump=el("pre");
+        for(const row of doc.dump.split("\n")) {
+          dump.append(el("span",row.slice(0,10),"key"),row.slice(10,59),el("span",row.slice(59)+"\n","str"));
+        }
+        hex.append(el("strong","十六进制 · 前 4 KiB"),dump);
+        article.append(hex);
+      }
       canvas.append(article);
   }
 }

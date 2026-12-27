@@ -179,11 +179,11 @@ fn browser_header(p: Palette) -> Div {
 }
 
 pub(crate) fn bind_diff_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
-        "cmd-s",
-        diff_editor::SaveDiff,
-        Some("EditableDiff"),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-s", diff_editor::SaveDiff, Some("EditableDiff")),
+        KeyBinding::new("alt-down", diff_editor::NextHunk, Some("DiffView")),
+        KeyBinding::new("alt-up", diff_editor::PrevHunk, Some("DiffView")),
+    ]);
 }
 const DEFAULT_RAIL_ORDER: [BuiltInRailView; 3] = [
     BuiltInRailView::Command,
@@ -1671,7 +1671,7 @@ impl TetherWindow {
                 .shadow(palette::Elevation::Card.shadows(palette.is_dark))
         };
         let mut render_entry = |item: RailItem, slot: Option<usize>| {
-            let (selector, title, icon, active, panel_plugin, unread, count) = match &item {
+            let (selector, title, icon, active, panel_plugin, unread, count, tone) = match &item {
                 RailItem::BuiltIn(view) => (
                     format!("rail-item:{}", view.key()),
                     SharedString::from(view.title()),
@@ -1680,6 +1680,7 @@ impl TetherWindow {
                     None,
                     *view == BuiltInRailView::BotWeb && !self.unread_bot_webs.is_empty(),
                     0,
+                    None,
                 ),
                 RailItem::Plugin(id) => {
                     let (entry, badge) = plugins[id.as_str()];
@@ -1692,15 +1693,22 @@ impl TetherWindow {
                     };
                     (
                         format!("plugin-rail:{id}"),
-                        SharedString::from(entry.label.clone()),
+                        SharedString::from(
+                            badge
+                                .and_then(|b| b.tooltip.as_ref())
+                                .unwrap_or(&entry.label)
+                                .clone(),
+                        ),
                         plugin_icon(&entry.icon).unwrap_or(AppIcon::Blocks),
                         active,
                         panel.then(|| id.clone()),
                         badge.is_some_and(|badge| badge.dot),
                         badge.map_or(0, |badge| badge.count),
+                        badge.and_then(|b| b.tone.as_deref()),
                     )
                 }
             };
+            let color = plugin::tone_color(tone, cx).unwrap_or(palette.unread_dot);
             let badge = if count > 0 {
                 Some(
                     div()
@@ -1708,7 +1716,7 @@ impl TetherWindow {
                         .top_0()
                         .right_0()
                         .rounded(RADIUS_MICRO)
-                        .bg(palette.unread_dot)
+                        .bg(color)
                         .text_color(palette.accent_foreground)
                         .font_features(tabular_numbers())
                         .px_1()
@@ -1727,7 +1735,7 @@ impl TetherWindow {
                         .right(px(4.))
                         .size(px(8.))
                         .rounded_full()
-                        .bg(palette.unread_dot)
+                        .bg(color)
                         .border_1()
                         .border_color(palette.rail_bg),
                 )
@@ -2511,6 +2519,9 @@ impl Render for TetherWindow {
             .map(|drag| {
                 let label = match drag.edge {
                     Edge::Sidebar => "松手收起侧栏",
+                    Edge::Panel { ref plugin, .. } if self.inspector_expands_in_modal(plugin) => {
+                        "← 松手在全宽窗口查看"
+                    }
                     Edge::Panel { .. } => "松手移至标签栏",
                     Edge::Morph {
                         from: tether_plugins::SurfaceMode::Card,

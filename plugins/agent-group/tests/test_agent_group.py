@@ -55,12 +55,14 @@ class StoreTests(unittest.TestCase):
             for table in tables:
                 legacy.execute(f"ALTER TABLE {table} DROP COLUMN avatar_json")
         for index in range(3):
+            expected_group = "改名" if index else "协作组"
+            expected_member = "新名字" if index else "成员"
             with closing(Store(directory)) as store:
                 group = store.get_group(self.group_id)
-                self.assertEqual(group["avatar"], {"variant": "bauhaus", "seed": f"group:{self.group_id}"})
+                self.assertEqual(group["avatar"], {"variant": "bauhaus", "seed": f"group:{expected_group}"})
                 self.assertEqual(store.list_groups()[0]["avatar"], group["avatar"])
-                self.assertEqual(store.get_member(mid)["avatar"], {"variant": "face", "seed": f"member:{mid}"})
-                self.assertEqual(store.get_member_template(tid)["avatar"]["seed"], f"template:{tid}")
+                self.assertEqual(store.get_member(mid)["avatar"], {"variant": "face", "seed": f"member:{expected_member}"})
+                self.assertEqual(store.get_member_template(tid)["avatar"]["seed"], "member:模版")
                 if not index:
                     store.update_group(self.group_id, name="改名")
                     store.update_member(mid, display_name="新名字")
@@ -2980,10 +2982,10 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(gid)
         roots = self.render()
         find_ui(roots["left_sidebar"], kind="avatar", size=32, variant="bauhaus")
-        find_ui(roots["header_tools"], kind="avatar", size=18, seed=f"member:{mid}")
-        find_ui(roots["main_view"], kind="avatar", size=64, seed=f"group:{gid}")
-        find_ui(roots["main_view"], kind="avatar", size=20, seed=f"member:{mid}")
-        find_ui(roots["right_panel"], kind="avatar", size=28, seed=f"member:{mid}")
+        find_ui(roots["header_tools"], kind="avatar", size=18, seed="member:开发")
+        find_ui(roots["main_view"], kind="avatar", size=64, seed="group:开发群")
+        find_ui(roots["main_view"], kind="avatar", size=20, seed="member:开发")
+        find_ui(roots["right_panel"], kind="avatar", size=28, seed="member:开发")
         self.click(roots["right_panel"], "edit_member", slot="right_panel")
         form = self.render()["right_panel"]
         before = {key: find_ui(form, key=key) for key in ("mf_display_name", "mf_role_prompt")}
@@ -2992,7 +2994,7 @@ class ProtocolTests(unittest.TestCase):
         updated = self.render()["right_panel"]
         self.assertEqual({key: find_ui(updated, key=key) for key in before}, before)
         preview = find_ui(updated, kind="avatar", size=64, variant="pixel")
-        self.assertNotEqual(preview["seed"], f"member:{mid}")
+        self.assertNotEqual(preview["seed"], "member:开发")
         self.click(updated, "save_member", slot="right_panel",
                    inputs={"mf_display_name": "开发", "mf_role_prompt": "实现功能"})
         member = store.get_member(mid)
@@ -3023,7 +3025,7 @@ class ProtocolTests(unittest.TestCase):
         store.remove_member(mid)
         self.plugin.group_changed()
         historical = find_ui(self.render()["main_view"], key=f"msg-{msg['id']}")["sender"]
-        self.assertEqual(historical["avatar_seed"], f"member:{mid}")
+        self.assertEqual(historical["avatar_seed"], "member:开发")
 
     def test_avatar_pick_is_desktop_only_and_cannot_overwrite_another_form(self):
         store = self.plugin.store
@@ -3147,7 +3149,7 @@ class ProtocolTests(unittest.TestCase):
         self.action("open_member_templates", slot="left_sidebar")
         self.reply(next(f for f in self.frames() if f.get("method") == "ui.set_modal"), {})
         modal = self.render()["modal"]
-        find_ui(modal, kind="avatar", size=28, shape="squircle", seed=f"template:{template['id']}")
+        find_ui(modal, kind="avatar", size=28, shape="squircle", seed="member:审核")
         self.click(modal, "edit_member_template", slot="modal")
         edit = self.render()["modal"]
         self.click(edit, "avatar_variant", slot="modal", value="bauhaus")
@@ -3160,6 +3162,311 @@ class ProtocolTests(unittest.TestCase):
         self.click(updated, "save_member_template", slot="modal",
                    inputs={"mf_display_name": "审核", "mf_role_prompt": "检查回归"})
         self.assertEqual(store.get_member_template(template["id"])["avatar"], {"variant":"bauhaus","seed":seed})
+
+    def test_avatar_name_seeds_are_consistent_across_groups_templates_and_fallbacks(self):
+        store = self.plugin.store
+        group_a = store.create_group("研发甲", "ws")
+        group_b = store.create_group("研发乙", "ws")
+        member_a = store.add_member(group_a["id"], " 规划者 ", "runner")
+        member_b = store.add_member(group_b["id"], "规划者", "runner")
+        template = store.create_member_template("规划者", "runner")
+        self.assertEqual(group_a["avatar"], {"variant": "bauhaus", "seed": "group:研发甲"})
+        self.assertEqual(group_b["avatar"], {"variant": "bauhaus", "seed": "group:研发乙"})
+        expected = {"variant": "face", "seed": "member:规划者"}
+        self.assertEqual(member_a["avatar"], expected)
+        self.assertEqual(member_b["avatar"], expected)
+        self.assertEqual(template["avatar"], expected)
+        self.assertEqual(avatars.seed_for_name("member", "  ", "fallback-1"), "member:fallback-1")
+        self.assertEqual(avatars.seed_for_name("template", "", "tpl-1"), "member:tpl-1")
+        self.assertEqual(avatars.seed_for_name("group", " ", "grp-1"), "group:grp-1")
+        self.assertEqual(
+            ui._portrait({"id": "m1", "display_name": "审校"}, "展示", 28, "accent")["seed"],
+            "member:审校",
+        )
+        self.assertEqual(
+            ui._portrait({"id": "g1", "name": "核心群"}, "核心群", 32, "accent", scope="group")["seed"],
+            "group:核心群",
+        )
+        self.assertEqual(
+            ui._sender_avatar({}, "m1", name="已删除成员")["avatar_seed"],
+            "member:已删除成员",
+        )
+        self.assertEqual(
+            ui._sender_avatar({"id": "g1", "name": "核心群"}, "g1", scope="group")["avatar_seed"],
+            "group:核心群",
+        )
+
+        # 新建成员保存时未点随机，自动按最终名称生成种子，与同名模版完全一致。
+        self.plugin.select_group(group_a["id"])
+        self.plugin.open_member_form()
+        form = self.render()["right_panel"]
+        self.assertFalse(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.click(form, "save_member", slot="right_panel",
+                   inputs={"mf_display_name": "新成员", "mf_role_prompt": ""})
+        created = next(m for m in store.list_members(group_a["id"]) if m["display_name"] == "新成员")
+        tpl_same = store.create_member_template("新成员", "runner")
+        self.assertEqual(created["avatar"], tpl_same["avatar"])
+
+    def test_avatar_legacy_uuid_seeds_migrate_and_custom_random_seeds_survive(self):
+        store = self.plugin.store
+        group = store.create_group("老群聊", "ws")
+        gid = group["id"]
+        mid = store.add_member(gid, "老成员", "runner")["id"]
+        tid = store.create_member_template("老模版", "runner")["id"]
+        managed = Path(store._data_path("avatars"))
+        managed.mkdir(parents=True, exist_ok=True)
+        image_file = managed / ("b" * 64 + ".png")
+        image_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        with store.connection:
+            store.connection.execute(
+                "UPDATE groups SET avatar_json=? WHERE id=?",
+                (json.dumps({"variant": "pixel", "seed": f"group:{gid}"}), gid),
+            )
+            store.connection.execute(
+                "UPDATE group_members SET avatar_json=? WHERE id=?",
+                (json.dumps({"variant": "bauhaus", "seed": f"member:{mid}"}), mid),
+            )
+            store.connection.execute(
+                "UPDATE member_templates SET avatar_json=? WHERE id=?",
+                (json.dumps({"variant": "pixel", "seed": f"template:{tid}"}), tid),
+            )
+        self.assertEqual(store.get_group(gid)["avatar"], {"variant": "pixel", "seed": "group:老群聊"})
+        self.assertEqual(store.get_member(mid)["avatar"], {"variant": "bauhaus", "seed": "member:老成员"})
+        self.assertEqual(store.get_member_template(tid)["avatar"], {"variant": "pixel", "seed": "member:老模版"})
+
+        # 带自定义图片 src 的历史 UUID 种子在 decode 阶段保留原 seed，改名时同步为新名称并保留 variant 与 src。
+        with store.connection:
+            store.connection.execute(
+                "UPDATE group_members SET avatar_json=? WHERE id=?",
+                (json.dumps({"variant": "pixel", "seed": f"member:{mid}", "file": image_file.name}), mid),
+            )
+        loaded = store.get_member(mid)
+        self.assertEqual(loaded["avatar"], {"variant": "pixel", "seed": f"member:{mid}", "src": str(image_file)})
+        renamed = store.update_member(mid, display_name="升级成员")
+        self.assertEqual(renamed["avatar"], {"variant": "pixel", "seed": "member:升级成员", "src": str(image_file)})
+
+        # 用户手动随机种子在读取与改名后均完整保留。
+        random_group = {"variant": "pixel", "seed": "rand-group-seed"}
+        random_member = {"variant": "bauhaus", "seed": "rand-member-seed", "src": str(image_file)}
+        random_tpl = {"variant": "pixel", "seed": "rand-tpl-seed"}
+        store.update_group(gid, avatar=random_group)
+        store.update_member(mid, avatar=random_member)
+        store.update_member_template(tid, avatar=random_tpl)
+        self.assertEqual(store.update_group(gid, name="新老群")["avatar"], random_group)
+        self.assertEqual(store.update_member(mid, display_name="改名成员")["avatar"], random_member)
+        self.assertEqual(store.update_member_template(tid, name="改名模版")["avatar"], random_tpl)
+
+        # is_default_seed 精确识别当前名种子与历史 UUID 种子（含 template:<id>），不误判空 ID。
+        self.assertTrue(avatars.is_default_seed("group", "group:老群聊", "老群聊", gid))
+        self.assertTrue(avatars.is_default_seed("group", f"group:{gid}", "老群聊", gid))
+        self.assertTrue(avatars.is_default_seed("template", f"template:{tid}", "老模版", tid))
+        self.assertTrue(avatars.is_default_seed("template", f"member:{tid}", "老模版", tid))
+        self.assertTrue(avatars.is_default_seed("template", "member:老模版", "老模版", tid))
+        self.assertFalse(avatars.is_default_seed("member", "member:", "老成员", ""))
+        self.assertFalse(avatars.is_default_seed("member", "rand-member-seed", "老成员", mid))
+
+    def test_avatar_enter_resets_seed_without_losing_focus_or_touching_numbers(self):
+        store = self.plugin.store
+        gid = store.create_group("初始群", "ws")["id"]
+        mid = store.add_member(gid, "执行者", "runner", model="model", thinking_level="high")["id"]
+        tid = store.create_member_template("审核模版", "runner", model="model", thinking_level="high")["id"]
+        managed = Path(store._data_path("avatars"))
+        managed.mkdir(parents=True, exist_ok=True)
+        image_file = managed / ("c" * 64 + ".png")
+        image_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.plugin.select_group(gid)
+
+        # 1) 成员名称框回车：随机 -> 回车重置 -> 空回车不破坏 -> 过期 revision 忽略 -> 连续回车幂等
+        self.surface("members", "panel")
+        roots = self.render()
+        self.click(roots["right_panel"], "edit_member", slot="right_panel")
+        form_ui = self.render()["right_panel"]
+        self.assertFalse(any("恢复按名字" in n.get("label", "") for n in walk_ui(form_ui)))
+        self.assertFalse(any(n.get("action_id") == "avatar_restore" for n in walk_ui(form_ui)))
+        rev = self.plugin.panel_revision
+        self.click(form_ui, "avatar_variant", slot="right_panel", value="pixel")
+        self.click(form_ui, "avatar_roll", slot="right_panel")
+        self.assertTrue(self.plugin.panel_member_form["avatar_seed_custom"])
+        rolled = self.plugin.panel_member_form["avatar"]["seed"]
+        self.assertNotEqual(rolled, "member:执行者")
+
+        # 附加自定义图片，验证回车重置保留 variant 与 src，且恢复按钮文案为「恢复生成头像」。
+        self.plugin.panel_member_form["avatar"]["src"] = str(image_file)
+        with_img = self.render()["right_panel"]
+        self.assertEqual(find_ui(with_img, action_id="avatar_restore")["label"], "恢复生成头像")
+
+        # 过期 revision 和空名回车都不破坏当前随机种子。
+        self.action(f"mf_text_{rev - 1}", slot="right_panel", value="忽略的名字")
+        self.assertEqual(self.plugin.panel_member_form["avatar"]["seed"], rolled)
+        self.action(f"mf_text_{rev}", slot="right_panel", value="   ")
+        self.assertEqual(self.plugin.panel_member_form["avatar"]["seed"], rolled)
+        self.assertTrue(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.assertEqual(self.plugin.panel_member_form["display_name"], "   ")
+
+        # 有效名称回车重置并保留草稿、variant、src、不递增 revision。
+        self.action(f"mf_text_{rev}", slot="right_panel", value=" 新执行者 ")
+        self.assertEqual(self.plugin.panel_revision, rev)
+        self.assertFalse(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.assertEqual(
+            self.plugin.panel_member_form["avatar"],
+            {"variant": "pixel", "seed": "member:新执行者", "src": str(image_file)},
+        )
+        updated_ui = self.render()["right_panel"]
+        self.assertEqual(find_ui(updated_ui, key="mf_display_name")["value"], " 新执行者 ")
+        self.assertEqual(find_ui(updated_ui, kind="avatar", size=64)["seed"], "member:新执行者")
+        # 连续回车幂等
+        self.action(f"mf_text_{rev}", slot="right_panel", value=" 新执行者 ")
+        self.assertEqual(self.plugin.panel_member_form["avatar"]["seed"], "member:新执行者")
+        self.assertEqual(self.plugin.panel_revision, rev)
+        self.assertFalse(self.plugin.panel_member_form["avatar_seed_custom"])
+        # 点「恢复生成头像」仅移除 src，保留按名生成的种子。
+        self.click(updated_ui, "avatar_restore", slot="right_panel")
+        self.assertEqual(self.plugin.panel_member_form["avatar"], {"variant": "pixel", "seed": "member:新执行者"})
+        self.click(self.render()["right_panel"], "save_member", slot="right_panel",
+                   inputs={"mf_display_name": "新执行者", "mf_role_prompt": ""})
+        self.assertEqual(store.get_member(mid)["avatar"], {"variant": "pixel", "seed": "member:新执行者"})
+
+        # 2) 模版名称框回车
+        self.action("open_member_templates", slot="left_sidebar")
+        self.reply(next(f for f in self.frames() if f.get("method") == "ui.set_modal"), {})
+        modal = self.render()["modal"]
+        self.click(modal, "edit_member_template", slot="modal")
+        tpl_ui = self.render()["modal"]
+        tpl_rev = self.plugin.modal_revision
+        self.click(tpl_ui, "avatar_roll", slot="modal")
+        self.assertTrue(self.plugin.modal_template_form["avatar_seed_custom"])
+        self.action(f"mf_text_{tpl_rev}", slot="modal", value="新模版")
+        self.assertEqual(self.plugin.modal_revision, tpl_rev)
+        self.assertFalse(self.plugin.modal_template_form["avatar_seed_custom"])
+        self.assertEqual(self.plugin.modal_template_form["avatar"]["seed"], "member:新模版")
+        self.click(self.render()["modal"], "save_member_template", slot="modal",
+                   inputs={"mf_display_name": "新模版", "mf_role_prompt": ""})
+        self.assertEqual(store.get_member_template(tid)["avatar"]["seed"], "member:新模版")
+        self.plugin.reset_modal()
+
+        # 3) 群设置：gs_name_{rev} 回车重置并保留草稿；gs_num_{rev} 回车绝不误改群头像。
+        self.action("switch_panel_tab", slot="right_panel", value="settings")
+        settings_ui = self.render()["right_panel"]
+        gs_rev = self.plugin.panel_revision
+        self.assertEqual(find_ui(settings_ui, key="gs_name")["action_id"], f"gs_name_{gs_rev}")
+        self.assertEqual(find_ui(settings_ui, key="gs_context_warn_percent")["action_id"], f"gs_num_{gs_rev}")
+        self.assertEqual(find_ui(settings_ui, key="gs_watchdog_idle_seconds")["action_id"], f"gs_num_{gs_rev}")
+        self.click(settings_ui, "avatar_roll", slot="right_panel")
+        gs_rolled = self.plugin.panel_group_settings["avatar"]["seed"]
+        self.assertTrue(self.plugin.panel_group_settings["avatar_seed_custom"])
+        self.action(f"gs_num_{gs_rev}", slot="right_panel", value="85")
+        self.assertEqual(self.plugin.panel_group_settings["avatar"]["seed"], gs_rolled)
+        self.assertTrue(self.plugin.panel_group_settings["avatar_seed_custom"])
+        self.action(f"gs_name_{gs_rev}", slot="right_panel", value="")
+        self.assertEqual(self.plugin.panel_group_settings["avatar"]["seed"], gs_rolled)
+        self.action(f"gs_name_{gs_rev}", slot="right_panel", value="改后群名")
+        self.assertEqual(self.plugin.panel_revision, gs_rev)
+        self.assertFalse(self.plugin.panel_group_settings["avatar_seed_custom"])
+        self.assertEqual(self.plugin.panel_group_settings["avatar"]["seed"], "group:改后群名")
+        after_gs = self.render()["right_panel"]
+        self.assertEqual(find_ui(after_gs, key="gs_name")["value"], "改后群名")
+        self.assertEqual(find_ui(after_gs, kind="avatar", size=64)["seed"], "group:改后群名")
+        self.click(after_gs, "save_group_settings", slot="right_panel", inputs={
+            "gs_name": "改后群名", "gs_context_warn_percent": "70", "gs_watchdog_idle_seconds": "180",
+        })
+        self.assertEqual(store.get_group(gid)["avatar"]["seed"], "group:改后群名")
+
+    def test_avatar_rename_sync_via_mcp_and_direct_save_respects_custom_flag(self):
+        store = self.plugin.store
+        gid = store.create_group("项目群", "ws")["id"]
+        mid = store.add_member(gid, "研发", "runner", model="model", thinking_level="high")["id"]
+        # 写入用户选过风格的历史 UUID 种子
+        with store.connection:
+            store.connection.execute(
+                "UPDATE groups SET avatar_json=? WHERE id=?",
+                (json.dumps({"variant": "pixel", "seed": f"group:{gid}"}), gid),
+            )
+            store.connection.execute(
+                "UPDATE group_members SET avatar_json=? WHERE id=?",
+                (json.dumps({"variant": "bauhaus", "seed": f"member:{mid}"}), mid),
+            )
+
+        # MCP 改名自动同步种子并保留 variant
+        self.mcp_call("update_group", group_id=gid, name="新项目群")
+        self.mcp_call("update_member", group_id=gid, member_id=mid, display_name="新研发")
+        self.assertEqual(store.get_group(gid)["avatar"], {"variant": "pixel", "seed": "group:新项目群"})
+        self.assertEqual(store.get_member(mid)["avatar"], {"variant": "bauhaus", "seed": "member:新研发"})
+
+        # 桌面未点随机直接改名保存，自动按新名同步种子
+        self.plugin.select_group(gid)
+        self.surface("members", "panel")
+        self.click(self.render()["right_panel"], "edit_member", slot="right_panel")
+        self.click(self.render()["right_panel"], "save_member", slot="right_panel",
+                   inputs={"mf_display_name": "直接改名", "mf_role_prompt": ""})
+        self.assertEqual(store.get_member(mid)["avatar"], {"variant": "bauhaus", "seed": "member:直接改名"})
+
+        # 手动点随机后再改名保存，以及 MCP 再改名，都保留随机种子
+        self.click(self.render()["right_panel"], "edit_member", slot="right_panel")
+        self.click(self.render()["right_panel"], "avatar_roll", slot="right_panel")
+        rolled_seed = self.plugin.panel_member_form["avatar"]["seed"]
+        self.click(self.render()["right_panel"], "save_member", slot="right_panel",
+                   inputs={"mf_display_name": "随机成员", "mf_role_prompt": ""})
+        self.assertEqual(store.get_member(mid)["avatar"]["seed"], rolled_seed)
+        self.mcp_call("update_member", group_id=gid, member_id=mid, display_name="MCP再改名")
+        self.assertEqual(store.get_member(mid)["avatar"]["seed"], rolled_seed)
+
+        # 群设置手动点随机后保存及 MCP 改名也保留随机种子
+        self.action("switch_panel_tab", slot="right_panel", value="settings")
+        self.click(self.render()["right_panel"], "avatar_roll", slot="right_panel")
+        rolled_group = self.plugin.panel_group_settings["avatar"]["seed"]
+        self.click(self.render()["right_panel"], "save_group_settings", slot="right_panel", inputs={
+            "gs_name": "随机群名", "gs_context_warn_percent": "70", "gs_watchdog_idle_seconds": "180",
+        })
+        self.assertEqual(store.get_group(gid)["avatar"]["seed"], rolled_group)
+        self.mcp_call("update_group", group_id=gid, name="MCP再改群名")
+        self.assertEqual(store.get_group(gid)["avatar"]["seed"], rolled_group)
+
+    def test_avatar_seed_custom_recomputed_on_form_switch_and_template_apply(self):
+        store = self.plugin.store
+        gid = store.create_group("切换测试", "ws")["id"]
+        custom_member = store.add_member(
+            gid, "定制者", "runner", model="model", thinking_level="high",
+            avatar={"variant": "pixel", "seed": "custom-member-seed"},
+        )
+        default_member = store.add_member(gid, "默认者", "runner", model="model", thinking_level="high")
+        default_tpl = store.create_member_template("默认模版", "runner", model="model", thinking_level="high")
+        custom_tpl = store.create_member_template(
+            "定制模版", "runner", model="model", thinking_level="high",
+            avatar={"variant": "bauhaus", "seed": "custom-tpl-seed"},
+        )
+        self.plugin.select_group(gid)
+
+        # 切换编辑对象：定制 -> 默认 -> 新建
+        self.plugin.open_member_form(custom_member)
+        self.assertTrue(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.plugin.open_member_form(default_member)
+        self.assertFalse(self.plugin.panel_member_form["avatar_seed_custom"])
+
+        # 应用模版：先在新建表单点随机，再应用默认模版 -> 重算为 False；再应用定制模版 -> 重算为 True
+        self.plugin.open_member_form()
+        self.surface("members", "panel")
+        self.click(self.render()["right_panel"], "avatar_roll", slot="right_panel")
+        self.assertTrue(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.action("apply_member_template", slot="right_panel", template_id=default_tpl["id"])
+        self.assertFalse(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.action("apply_member_template", slot="right_panel", template_id=custom_tpl["id"])
+        self.assertTrue(self.plugin.panel_member_form["avatar_seed_custom"])
+        self.assertEqual(self.plugin.panel_member_form["avatar"]["seed"], "custom-tpl-seed")
+        self.action("apply_member_template", slot="right_panel", template_id=default_tpl["id"])
+        self.assertFalse(self.plugin.panel_member_form["avatar_seed_custom"])
+
+        # 成员另存为模版：定制成员 -> True；默认成员 -> False
+        self.plugin.open_template_form(member=custom_member)
+        self.assertTrue(self.plugin.modal_template_form["avatar_seed_custom"])
+        self.plugin.open_template_form(member=default_member)
+        self.assertFalse(self.plugin.modal_template_form["avatar_seed_custom"])
+        self.plugin.open_template_form(template=custom_tpl)
+        self.assertTrue(self.plugin.modal_template_form["avatar_seed_custom"])
+        self.plugin.open_template_form(template=default_tpl)
+        self.assertFalse(self.plugin.modal_template_form["avatar_seed_custom"])
+        self.plugin.open_template_form()
+        self.assertFalse(self.plugin.modal_template_form["avatar_seed_custom"])
 
     def test_canvas_geometry_with_and_without_lead_and_expanded_slots(self):
         store = self.plugin.store
@@ -4168,7 +4475,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.frames()[0]["params"]["message"], "模版 开发 已存在")
         self.click(form, "save_member_template", slot="modal", inputs={**inputs, "mf_display_name": "开发通用"})
         copied = store.list_member_templates()[1]
-        self.assertEqual(copied["avatar"], member["avatar"])
+        self.assertEqual(copied["avatar"], {"variant": "face", "seed": "member:开发通用"})
         for key in ("runner_id", "model", "thinking_level", "service_tier", "role_prompt",
                     "is_lead", "permission_mode", "can_edit_files", "max_concurrency"):
             self.assertEqual(copied[key], member[key], key)
@@ -6405,7 +6712,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(store.get_group(group_id)["lead_member_id"], member["id"])
         for sid in ("first", "second"):
             self.assertIsNone(store.member_for_session(sid))
-        self.assertEqual(self.plugin.panel_member_form, local)
+        self.assertEqual(self.plugin.panel_member_form, {**local, "avatar_seed_custom": False})
         self.assertEqual(store.get_member(local["id"]), local)
         instance = store.get_or_create_instance(member["id"], 2)
         store.update_instance(instance["id"], session_id="slot")

@@ -22,7 +22,16 @@ use tether_plugins::{ui::DiffCommand, DiffEditor, DiffEditorMode, DiffEditorSync
 
 use super::palette::Palette;
 
-actions!(tether, [SaveDiff]);
+actions!(tether, [SaveDiff, NextHunk, PrevHunk]);
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ChangeReason {
+    Dirty,
+    Cursor,
+    SaveAck,
+    Hunk,
+}
 
 pub(super) struct DiffAction {
     pub id: String,
@@ -38,9 +47,17 @@ struct Marks {
 
 #[derive(Default)]
 struct Changes {
+    hunks: Vec<Hunk>,
     sides: [Marks; 2],
     deletions: Vec<usize>,
     pairs: Vec<[Option<usize>; 2]>,
+}
+
+struct Hunk {
+    original: usize,
+    modified: usize,
+    offset: usize,
+    deletion: bool,
 }
 
 impl Changes {
@@ -60,10 +77,23 @@ impl Changes {
         let lines = [diff.old_slices(), diff.new_slices()];
         let mut changes = Self::default();
         let mut offsets = [0, 0];
+        let mut in_hunk = false;
         for op in diff.ops() {
             let ranges = [op.old_range(), op.new_range()];
             let starts = offsets;
             let changed = op.tag() != DiffTag::Equal;
+            // 相邻非 Equal 操作属于同一块。删除的右侧锚点是下一行，允许等于 EOF。
+            if changed && !in_hunk {
+                changes.hunks.push(Hunk {
+                    original: ranges[0].start,
+                    modified: ranges[1].start,
+                    offset: offsets[1],
+                    deletion: ranges[1].is_empty(),
+                });
+            } else if changed && !ranges[1].is_empty() {
+                changes.hunks.last_mut().unwrap().deletion = false;
+            }
+            in_hunk = changed;
             for i in 0..ranges[0].len().max(ranges[1].len()) {
                 let pair = ranges.each_ref().map(|range| range.clone().nth(i));
                 changes.pairs.push(pair);
@@ -194,6 +224,7 @@ pub(super) struct DiffView {
     panes: [Pane; 2],
     dirty: bool,
     position: (u32, u32),
+    hunk: Option<usize>,
     width: Pixels,
     dark: bool,
     saved_baseline: String,
@@ -278,7 +309,7 @@ impl DiffView {
             vec![
                 cx.subscribe(&panes[1].state, |view, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
-                        view.report_dirty(false, cx);
+                        view.report(None, cx);
                         view.recompute(Duration::from_millis(100), cx);
                     }
                 }),
@@ -286,10 +317,10 @@ impl DiffView {
         for (side, pane) in panes.iter().enumerate() {
             subscriptions.push(cx.observe(&pane.state, move |view, _, cx| {
                 view.sync_scroll(side, cx);
-                if side == 1 && view.spec.change_action_id.is_some() {
+                if side == 1 && (view.spec.change_action_id.is_some() || view.hunk.is_some()) {
                     let position = view.panes[1].state.read(cx).cursor_position();
                     if view.position != (position.line + 1, position.character + 1) {
-                        view.report_dirty(false, cx);
+                        view.report(None, cx);
                     }
                 }
             }));
@@ -299,6 +330,7 @@ impl DiffView {
             panes,
             dirty: false,
             position: (1, 1),
+            hunk: None,
             width: px(0.),
             dark: Palette::current(cx).is_dark,
             saved_baseline: spec.modified.clone(),
@@ -321,40 +353,109 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.spec.read_only {
+        if self.spec.read_only && matches!(command, DiffCommand::Save | DiffCommand::Discard) {
             return;
         }
         match command {
             DiffCommand::Save => {
                 if let Some(id) = &self.spec.save_action_id {
-                    self.dispatch(id, "content", json!(self.value(cx).as_ref()), cx);
+                    self.dispatch(id, None, cx);
                 }
             }
             DiffCommand::Discard => {
                 self.panes[1].state.update(cx, |state, cx| {
                     state.set_value(self.saved_baseline.clone(), window, cx)
                 });
-                self.report_dirty(true, cx);
+                self.report(Some(ChangeReason::Dirty), cx);
                 self.recompute(Duration::ZERO, cx);
+            }
+            DiffCommand::NextHunk | DiffCommand::PrevHunk => {
+                let hunks = &self.changes.hunks;
+                let count = hunks.len();
+                if count == 0 || self.calculation.is_some() {
+                    return;
+                }
+                let line = self.panes[1].state.read(cx).cursor_position().line as usize;
+                let index = if command == DiffCommand::NextHunk {
+                    self.hunk
+                        .map_or_else(|| hunks.partition_point(|h| h.modified < line), |i| i + 1)
+                        % count
+                } else {
+                    let end = self
+                        .hunk
+                        .unwrap_or_else(|| hunks.partition_point(|h| h.modified <= line));
+                    end.checked_sub(1).unwrap_or(count - 1)
+                };
+                let hunk = &hunks[index];
+                // 双栏的删除行在左侧有真实行，右侧可能有多行占位或软换行。
+                let original = self.deleted() || (self.split() && hunk.deletion);
+                if original {
+                    // 上报和切回单栏都沿用工作副本的位置。删除块定位到删除边界。
+                    self.panes[1].state.update(cx, |state, cx| {
+                        state.set_selected_range(hunk.offset..hunk.offset, cx)
+                    });
+                }
+                let side = usize::from(!original);
+                let row = if original {
+                    hunk.original
+                } else {
+                    hunk.modified
+                };
+                let y = self.panes[side].state.update(cx, |state, cx| {
+                    let map = state.display_map();
+                    let row = row.min(map.buffer_line_count().saturating_sub(1));
+                    let display = map.buffer_line_to_display_row(row);
+                    let mut position = state.cursor_position();
+                    position.line = row as u32;
+                    position.character = 0;
+                    state.set_cursor_position(position, window, cx);
+                    let height = f64::from(f32::from(state.line_height()?));
+                    let viewport = f64::from(f32::from(state.input_bounds().size.height));
+                    let y = (viewport * 0.5 - (display as f64 + 0.5) * height).min(0.);
+                    state.set_scroll_y_f64(y, cx);
+                    Some(y)
+                });
+                if self.split() {
+                    if let Some(y) = y {
+                        self.panes[1 - side]
+                            .state
+                            .update(cx, |state, cx| state.set_scroll_y_f64(y, cx));
+                    }
+                }
+                self.hunk = Some(index);
+                self.report(Some(ChangeReason::Hunk), cx);
             }
         }
     }
 
-    fn report_dirty(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+    fn report(&mut self, reason: Option<ChangeReason>, cx: &mut Context<Self>) {
         let editor = self.panes[1].state.read(cx);
-        let dirty = editor.text() != &self.saved_baseline;
+        // 计算完成与跳转只更新导航状态，不参与保存确认或重新比较全文。
+        let dirty = if matches!(reason, Some(ChangeReason::Hunk)) {
+            self.dirty
+        } else {
+            editor.text() != &self.saved_baseline
+        };
         let cursor = editor.cursor_position();
         let position = (cursor.line + 1, cursor.character + 1);
-        if confirmed || dirty != self.dirty || self.position != position {
-            self.position = position;
-            self.dirty = dirty;
-            if let Some(id) = &self.spec.change_action_id {
-                self.dispatch(id, "dirty", json!(dirty), cx);
-            }
+        let reason = match reason {
+            Some(reason) => reason,
+            None if dirty != self.dirty => ChangeReason::Dirty,
+            None if self.position != position => ChangeReason::Cursor,
+            None => return,
+        };
+        if matches!(reason, ChangeReason::Dirty | ChangeReason::Cursor) {
+            self.hunk = None;
+        }
+        self.position = position;
+        self.dirty = dirty;
+        if let Some(id) = &self.spec.change_action_id {
+            self.dispatch(id, Some(reason), cx);
         }
     }
 
     fn recompute(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.hunk = None;
         self.generation += 1;
         let generation = self.generation;
         // Rope 快照可共享底层文本，转字符串、分行与比对都留给后台。
@@ -373,8 +474,10 @@ impl DiffView {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 if view.generation == generation {
+                    view.calculation = None;
                     view.changes = Rc::new(changes);
                     view.decorate(cx);
+                    view.report(Some(ChangeReason::Hunk), cx);
                 }
             });
         }));
@@ -476,7 +579,7 @@ impl DiffView {
         }
         self.dark = dark;
         if confirmed {
-            self.report_dirty(true, cx);
+            self.report(Some(ChangeReason::SaveAck), cx);
         }
         if reset {
             self.changes = Rc::new(Changes::default());
@@ -546,7 +649,7 @@ impl DiffView {
         cx.notify();
     }
 
-    fn dispatch(&self, id: &str, field: &str, value: Value, cx: &mut Context<Self>) {
+    fn dispatch(&self, id: &str, reason: Option<ChangeReason>, cx: &mut Context<Self>) {
         let mut payload = self
             .spec
             .payload
@@ -556,11 +659,16 @@ impl DiffView {
             .unwrap_or_default();
         payload.insert("path".into(), json!(self.spec.path));
         payload.insert("revision".into(), json!(self.spec.revision));
-        if field == "dirty" {
+        if let Some(reason) = reason {
+            payload.insert("reason".into(), json!(reason));
+            payload.insert("dirty".into(), json!(self.dirty));
+            payload.insert("hunk_count".into(), json!(self.changes.hunks.len()));
+            payload.insert("hunk_index".into(), json!(self.hunk.map(|i| i + 1)));
             payload.insert("line".into(), json!(self.position.0));
             payload.insert("column".into(), json!(self.position.1));
+        } else {
+            payload.insert("content".into(), json!(self.value(cx).as_ref()));
         }
-        payload.insert(field.into(), value);
         cx.emit(DiffAction {
             id: id.to_owned(),
             payload: Value::Object(payload),
@@ -593,7 +701,17 @@ impl Render for DiffView {
                         .h_full(),
                 )
         };
-        let mut row = h_flex().size_full().min_h_0().overflow_hidden();
+        let mut row = h_flex()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .key_context("DiffView")
+            .on_action(cx.listener(|view, _: &NextHunk, window, cx| {
+                view.command(DiffCommand::NextHunk, window, cx)
+            }))
+            .on_action(cx.listener(|view, _: &PrevHunk, window, cx| {
+                view.command(DiffCommand::PrevHunk, window, cx)
+            }));
         if split || deleted {
             row = row.child(pane(0));
         }
@@ -665,6 +783,105 @@ mod tests {
         assert_eq!(diff.deletions, [new.find("保留").unwrap()]);
         assert_eq!(diff.pairs[2], [Some(2), None]);
         assert_eq!(diff.pairs[4], [None, Some(3)]);
+    }
+
+    #[test]
+    fn hunk_anchors_merge_replacements_and_keep_deletion_boundaries() {
+        for (old, new, expected) in [
+            ("", "", vec![]),
+            ("a", "a", vec![]),
+            ("", "a", vec![(0, 0, false)]),
+            ("a\nb", "", vec![(0, 0, true)]),
+            ("a\nb\nc\nd\n", "b\nc\n", vec![(0, 0, true), (3, 2, true)]),
+            ("a\nb\nc\nd", "x\ny\nd", vec![(0, 0, false)]),
+        ] {
+            let changes = Changes::between(old, new);
+            assert_eq!(
+                changes
+                    .hunks
+                    .iter()
+                    .map(|h| (h.original, h.modified, h.deletion))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn readonly_shortcuts_cycle_wrapped_hunks_across_modes(cx: &mut TestAppContext) {
+        use super::DiffCommand;
+        cx.update(gpui_kit::init);
+        cx.update(crate::ui::bind_diff_keys);
+        let middle = format!("{}\n{}", "wrapped ".repeat(50), "line\n".repeat(40));
+        let tail = "tail\n".repeat(40);
+        let mut spec: DiffEditor = serde_json::from_value(json!({
+            "path":"demo.txt","original":format!("old\n{middle}delete\nend\n{tail}"),
+            "modified":format!("new\n{middle}end\n{tail}"),"read_only":true,"soft_wrap":true,
+            "save_action_id":"save","change_action_id":"change"
+        }))
+        .unwrap();
+        let handle = cx.open_window(size(px(640.), px(300.)), |window, cx| {
+            let view = DiffView::new(&spec, window, cx);
+            let mut expected = [None, Some(1), Some(2), Some(1), Some(2)].into_iter();
+            cx.subscribe_self(move |_, action: &super::DiffAction, _| {
+                assert_eq!(
+                    action.payload["hunk_index"],
+                    json!(expected.next().unwrap())
+                );
+                assert_eq!(action.id, "change");
+                assert_eq!(action.payload["reason"], "hunk");
+                assert_eq!(action.payload["hunk_count"], 2);
+            })
+            .detach();
+            view
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.command(DiffCommand::Save, window, cx);
+                view.command(DiffCommand::Discard, window, cx);
+                view.panes[1]
+                    .state
+                    .update(cx, |state, cx| state.focus(window, cx));
+            })
+            .unwrap();
+        let draw = |v: &mut VisualTestContext| v.update(|window, cx| window.draw(cx).clear(cx));
+        draw(&mut visual);
+        visual.simulate_keystrokes("alt-down");
+        handle
+            .update(&mut visual, |view, _, _| assert_eq!(view.hunk, Some(0)))
+            .unwrap();
+        visual.simulate_keystrokes("alt-up");
+        draw(&mut visual);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert_eq!(view.hunk, Some(1));
+                let left = view.panes[0].state.read(cx);
+                assert_eq!(left.cursor_position().line, 42);
+                assert!(left.display_map().buffer_line_to_display_row(42) > 42);
+                let target = left.display_map().buffer_line_to_display_row(42) as f64 + 0.5;
+                let center = target * f64::from(f32::from(left.line_height().unwrap()))
+                    + left.scroll_y_f64();
+                assert!(
+                    (center - f64::from(f32::from(left.input_bounds().size.height)) * 0.5).abs()
+                        < 1.
+                );
+                assert_eq!(view.position, (43, 1));
+                spec.mode = Some(DiffEditorMode::Unified);
+                view.sync(&spec, window, cx);
+            })
+            .unwrap();
+        draw(&mut visual);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.command(DiffCommand::NextHunk, window, cx);
+                assert_eq!(view.hunk, Some(0));
+                view.command(DiffCommand::PrevHunk, window, cx);
+                assert_eq!(view.panes[1].state.read(cx).cursor_position().line, 42);
+                assert_eq!(view.value(cx).as_ref(), spec.modified);
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]
@@ -760,7 +977,9 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         handle
-            .update(&mut visual, |view, _, cx| {
+            .update(&mut visual, |view, window, cx| {
+                view.command(super::DiffCommand::NextHunk, window, cx);
+                assert_eq!(view.hunk, Some(0));
                 assert_eq!(
                     view.panes[0].bars.get_ranges(cx),
                     vec![0..spec.original.len()]
@@ -807,6 +1026,9 @@ mod tests {
             })
             .unwrap();
         draw(&mut visual);
+        assert_eq!(events.borrow()[0].1["reason"], "hunk");
+        assert_eq!(events.borrow()[0].1["hunk_count"], 0);
+        events.borrow_mut().clear();
         visual.simulate_input("x");
         // 不推进测试时钟。首次输入、撤销和重做必须立即翻转 dirty。
         visual.simulate_keystrokes("cmd-z");
@@ -859,11 +1081,27 @@ mod tests {
                 assert_eq!(right.read(cx).cursor(), 2);
                 assert_eq!(right.read(cx).scroll_y_f64(), -200.);
             });
-            assert_eq!(events.borrow().len(), before + 1);
+            let events = events.borrow();
+            let ack = &events[before].1;
             assert_eq!(
-                events.borrow().last().unwrap().1,
-                json!({"workspace":"current","path":"test.txt","revision":revision,"dirty":true,"line":1,"column":3})
+                *ack,
+                json!({"workspace":"current","path":"test.txt","revision":revision,
+                "dirty":true,"line":1,"column":3,"reason":"save_ack","hunk_index":null,
+                "hunk_count":if revision == 2 {0} else {1}})
             );
+            assert_eq!(
+                events[before..]
+                    .iter()
+                    .filter(|(_, p)| p["reason"] == "save_ack")
+                    .count(),
+                1
+            );
+            if revision == 2 {
+                let update = &events[before + 1].1;
+                assert_eq!(update["reason"], "hunk");
+                assert_eq!(update["hunk_count"], 1);
+                assert_eq!(update["dirty"], true);
+            }
         }
         handle
             .update(&mut visual, |view, window, cx| {
@@ -891,7 +1129,7 @@ mod tests {
         assert_eq!(events.borrow().len(), before + 1);
         assert_eq!(
             events.borrow().last().unwrap().1,
-            json!({"workspace":"current","path":"test.txt","revision":4,"dirty":false,"line":1,"column":3})
+            json!({"workspace":"current","path":"test.txt","revision":4,"dirty":false,"line":1,"column":3,"reason":"save_ack","hunk_count":1,"hunk_index":null})
         );
         visual.simulate_keystrokes("cmd-z");
         visual.update(|_, cx| assert_ne!(right.read(cx).value().as_ref(), spec.modified));

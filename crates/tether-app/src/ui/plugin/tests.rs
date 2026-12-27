@@ -12,6 +12,19 @@ fn plugin_icon_resolves_bundled_rail_icons() {
     use crate::icons::AppIcon;
 
     for (name, icon) in [
+        ("globe", AppIcon::Globe),
+        ("wifi", AppIcon::Wifi),
+        ("network", AppIcon::Network),
+        ("folder", AppIcon::Folder),
+        ("file-code", AppIcon::FileCode),
+        ("file-code-corner", AppIcon::FileCodeCorner),
+        ("database", AppIcon::Database),
+        ("eye", AppIcon::Eye),
+        ("chevron-left", AppIcon::ChevronLeft),
+        ("search", AppIcon::Search),
+        ("chevron-up", AppIcon::ChevronUp),
+        ("undo-2", AppIcon::Undo2),
+        ("triangle-alert", AppIcon::TriangleAlert),
         ("bot", AppIcon::Bot),
         ("brain", AppIcon::Bot),
         ("file-diff", AppIcon::FileDiff),
@@ -7670,7 +7683,10 @@ for line in sys.stdin:
             expected = dict(path="hello.rs",extra=1,revision=3)
             if p["action_id"]=="change":
                 assert p["payload"]["line"]==1 and p["payload"]["column"]>=1,p
-                expected.update(line=1,column=p["payload"]["column"])
+                if p["payload"]["reason"]=="hunk":
+                    continue
+                expected.update(line=1,column=p["payload"]["column"],reason="dirty",
+                                hunk_count=p["payload"]["hunk_count"],hunk_index=None)
                 if p["payload"]["dirty"] != (p["slot"]=="command_tab"):
                     continue
             if p["slot"] == "right_panel":
@@ -8051,7 +8067,7 @@ for line in sys.stdin:
                 continue
             assert p["slot"]=="command_tab" and payload["content"]=="x",p
             render("command_tab",2,payload["content"])
-        elif action == "change" and payload["revision"]==2:
+        elif action == "change" and payload["revision"]==2 and payload["reason"]!="hunk":
             assert payload["epoch"]==2,p
             status(p["slot"],"有新编辑" if payload["dirty"] else "已确认")
         elif action == "overwrite":
@@ -8638,7 +8654,7 @@ for line in sys.stdin:
     if f.get("event")=="host.init":
         send(event="ui.render",params=dict(slot="right_panel",root=dict(kind="text",value="检视内容")))
         send(event="ui.render",params=dict(slot="popover",root=dict(kind="text",value="连接状态")))
-        send(event="ui.set_badge",params=dict(target="header",action_id="status",count=77))
+        send(event="ui.set_badge",params=dict(target="header",action_id="status",count=77,tone="warning",tooltip="等待连接"))
         send(event="ui.set_badge",params=dict(target="header",action_id="summary",count=88))
     elif f.get("event")=="ui.action":
         text="调用方额度" if f["params"]["action_id"]=="summary" else "连接状态"
@@ -8737,6 +8753,8 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
         .read_with(&visual, |v, _| {
             let badges = &v.plugins.cards["helper"].snapshot.header_badges;
             assert_eq!(badges["status"].count, 77);
+            assert_eq!(badges["status"].tone.as_deref(), Some("warning"));
+            assert_eq!(badges["status"].tooltip.as_deref(), Some("等待连接"));
             assert_eq!(badges["summary"].count, 88);
         })
         .unwrap();
@@ -9940,6 +9958,241 @@ for line in sys.stdin:
     }
     // 第三次点击作为队列屏障，若内层点击冒泡则会多出一次 reset。
     wait_for_plugin_text(&mut visual, "select,reset");
+}
+
+#[gpui_kit::test]
+fn inspector_promotes_in_place_and_plugin_tabs_suspend_business_cards(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    for (id, manifest) in [
+        (
+            "room",
+            r#"
+slots=["main_view","right_panel"]
+[entries.rail]
+target="main_view"
+icon="users"
+label="群聊"
+context_actions=true
+"#,
+        ),
+        (
+            "review",
+            r#"
+slots=["right_panel","command_tab","popover","modal"]
+[[entries.header_actions]]
+id="review"
+icon="file-diff"
+label="检视"
+mode="popover"
+scope="context"
+surfaces=["card","panel","tab"]
+"#,
+        ),
+        (
+            "legacy",
+            r#"
+slots=["popover","command_tab"]
+[[entries.header_actions]]
+id="notes"
+mode="popover"
+label="笔记"
+icon="pencil"
+"#,
+        ),
+    ] {
+        let dir = root.path().join(id);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("plugin.toml"),format!("protocol_version=3\nid='{id}'\nname='{id}'\nversion='1'\nentry='python3 main.py'\n{manifest}")).unwrap();
+        fs::write(dir.join("main.py"),r#"
+import json,sys
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown":break
+    if f.get("event")=="ui.slot_state" and f["params"]["visible"]:
+        slot=f["params"]["slot"]
+        print(json.dumps(dict(event="ui.render",params=dict(slot=slot,root=dict(kind="text",value="mounted:"+slot)))),flush=True)
+"#).unwrap();
+    }
+    let handle = start_panel_fixture(cx, root.path(), View::Command, px(1580.));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let rpc = |v: &mut VisualTestContext, plugin, method, params| {
+        plugin_call(handle, v, plugin, method, params)
+            .try_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let state = |v: &mut VisualTestContext| rpc(v, "room", "app.get_state", json!({}));
+    let switch = |v: &mut VisualTestContext, view| {
+        handle
+            .update(v, |t, w, cx| t.set_view(view, w, cx))
+            .unwrap();
+        draw(v);
+    };
+    wait_for_plugin_element(&mut visual, "plugin-header-action:review:review");
+    // 指挥台记住显式浮卡，离开后从群聊升格时不得自动恢复。
+    rpc(
+        &mut visual,
+        "review",
+        "ui.set_surface",
+        json!({"open":true,"mode":"card"}),
+    );
+    draw(&mut visual);
+    assert_eq!(state(&mut visual)["popover"]["plugin_id"], "review");
+    switch(&mut visual, View::Plugin("room".into()));
+    rpc(
+        &mut visual,
+        "room",
+        "ui.set_right_panel",
+        json!({"open":true}),
+    );
+    rpc(
+        &mut visual,
+        "review",
+        "ui.set_right_panel",
+        json!({"open":true,"role":"inspector"}),
+    );
+    wait_for_plugin_text(&mut visual, "mounted:right_panel");
+    assert_eq!(state(&mut visual)["right_panel"]["role"], "inspector");
+    let start = visual.debug_bounds("panel-resize").unwrap().center();
+    let width = visual
+        .debug_bounds("plugin-right-panel")
+        .unwrap()
+        .size
+        .width;
+    let limit = handle
+        .update(&mut visual, |v, w, _| v.panel_limit(w))
+        .unwrap();
+    let end = point(start.x - (px(limit + 68.) - width), start.y);
+    visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("edge-hint").is_some());
+    visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    wait_for_plugin_text(&mut visual, "mounted:modal");
+    let full = state(&mut visual);
+    assert_eq!(full["active_view"], "plugin:room");
+    assert_eq!(full["command_tabs"], json!([]));
+    assert_eq!(full["modal"]["plugin_id"], "review");
+    assert_eq!(full["modal"]["size"], "full");
+    assert!(full["popover"].is_null());
+    assert_eq!(full["right_panel"]["plugin_id"], "room");
+    visual.simulate_keystrokes("escape");
+    draw(&mut visual);
+    let restored = state(&mut visual);
+    assert!(restored["modal"].is_null() && restored["popover"].is_null());
+    assert_eq!(restored["active_view"], "plugin:room");
+    assert_eq!(restored["right_panel"]["plugin_id"], "room");
+    assert_eq!(restored["right_panel"]["open"], true);
+
+    // 显式 tab 请求仍切到指挥台。此时不能恢复之前保留的同插件业务浮卡。
+    rpc(
+        &mut visual,
+        "review",
+        "ui.set_surface",
+        json!({"open":true,"mode":"tab"}),
+    );
+    draw(&mut visual);
+    assert_eq!(state(&mut visual)["active_view"], "command");
+    assert_eq!(state(&mut visual)["right_surface"]["mode"], "tab");
+    assert!(state(&mut visual)["popover"].is_null());
+    for id in ["legacy", "review"] {
+        handle
+            .update(&mut visual, |v, w, cx| v.activate_command_tab(None, w, cx))
+            .unwrap();
+        draw(&mut visual);
+        assert_eq!(state(&mut visual)["popover"]["plugin_id"], "review");
+        // 旧清单没有 tab_entries，激活时也应收起其他插件的浮卡。
+        rpc(&mut visual, id, "ui.set_command_tab", json!({"open":true}));
+        assert!(state(&mut visual)["popover"].is_null());
+        for width in [920., 1580.] {
+            visual.simulate_resize(size(px(width), px(600.)));
+            draw(&mut visual);
+            assert!(state(&mut visual)["popover"].is_null());
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn narrow_diff_panel_keeps_dirty_actions_and_line_counts_on_one_row(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sample");
+    fs::create_dir(&dir).unwrap();
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/workspace-diff");
+    for file in ["main.py", "ui.py", "git_backend.py"] {
+        fs::copy(bundled.join(file), dir.join(file)).unwrap();
+    }
+    fs::write(
+        dir.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="sample"
+name="变更"
+version="1"
+entry="python3 -B fixture.py"
+slots=["right_panel"]
+panel_header=false
+right_panel_width=322
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("fixture.py"),
+        r#"
+import json, sys
+from types import SimpleNamespace
+from main import WorkspaceDiff, PANEL, notify
+from git_backend import Change, Preview, RepoGroup
+for line in sys.stdin:
+    event=json.loads(line).get("event")
+    if event=="host.shutdown": break
+    if event=="host.init":
+        p=WorkspaceDiff()
+        p.slot=PANEL
+        p.focus_view="command"
+        p.changes=[Change("long/directory/a.js","M",123,42)]
+        p.repositories={"":RepoGroup("","Review",SimpleNamespace(branch="feature"),p.changes)}
+        p.reset_document(Preview(p.changes[0].path,"before","after"))
+        p.dirty=True
+        p.render()
+        notify("ui.set_right_panel",open=True)
+"#,
+    )
+    .unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Command, px(1250.));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "+123");
+    let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+    assert_eq!(panel.size.width, px(322.));
+    visual.update(|window, _| {
+        let labels = texts(window);
+        let bounds = |name: &str| {
+            labels
+                .iter()
+                .find(|t| t.visible() && t.text() == name)
+                .unwrap()
+                .bounds()
+        };
+        let plus = bounds("+123");
+        let minus = bounds("−42");
+        assert!(
+            plus.size.width >= px(24.) && minus.size.width >= px(16.),
+            "{plus:?} {minus:?}"
+        );
+        assert!(plus.size.height <= px(20.) && minus.size.height <= px(20.));
+        assert_eq!(plus.top(), minus.top());
+        let controls = snapshots(window);
+        for name in ["保存 ⌘S", "放弃"] {
+            let button = controls
+                .iter()
+                .find(|b| b.visible() && b.label() == Some(name))
+                .unwrap()
+                .bounds();
+            assert!(button.left() >= minus.right() && button.right() <= panel.right());
+            assert!((button.center().y - plus.center().y).abs() <= px(2.));
+        }
+    });
 }
 
 #[gpui_kit::test]
