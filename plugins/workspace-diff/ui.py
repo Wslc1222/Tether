@@ -223,8 +223,8 @@ def overview_category_tabs(changes: list[Change], active: str) -> dict:
     other_statuses = {item.status for item in changes if change_category(item) == "other"}
     options = [
         {"value": "all", "label": f"全部 {counts['all']}"},
-        {"value": "modified", "label": f"已修改 {counts['modified']}"},
-        {"value": "added", "label": f"新增/未跟踪 {counts['added']}"},
+        {"value": "modified", "label": f"修改 {counts['modified']}"},
+        {"value": "added", "label": f"新增 {counts['added']}"},
     ]
     if counts["other"] > 0 or active == "other":
         if other_statuses == {"D"}:

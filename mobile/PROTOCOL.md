@@ -407,6 +407,7 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `state` | stopped、running 或 crashed |
 | `slots`、`entries`、`webview` | v3 槽位名数组、入口对象、WebView 入口对象或 null |
 | `view_context` | 当前插件主视图上报的 `{view,workspace_id,session_id,runner_ids}`，未上报、停用或停止时为 null。会话或工作区删除后相应 ID 随摘要更新清除。 |
+| `panel_header` | 布尔值，旧宿主省略时按 true 处理。false 表示插件自行提供右侧面板标题与关闭入口。Android 在声明式内容就绪或当前槽位的 WebView 页面加载完成后隐藏宿主顶栏，加载中、失败、崩溃或网页位于其他槽位时保留宿主关闭入口。 |
 | `popover_header` | 布尔值，旧宿主省略时按 true 处理。false 表示插件提供浮卡首行和关闭入口，入口提示仍使用动作 label。 |
 | `right_panel_width`、`popover_size` | 可空像素宽度及 sm、md、lg 之一。入口根据 entries 中的 placement、requires 与主视图的 context_actions 展示，主视图不借用指挥台的业务焦点。 |
 | `rail_badge`、`header_badges`、`status_items`、`session_tags` | 可空角标、按 action_id 索引的角标、状态项数组、按 session_id 索引的状态项 |

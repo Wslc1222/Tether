@@ -83,6 +83,8 @@ internal class PluginPage(
     private val view = WebView(context)
     private var page = ""
     private var init: JsonObject? = null
+    var loaded by mutableStateOf(false)
+        private set
     var error by mutableStateOf<String?>(null)
         private set
     private val destroyed = java.util.concurrent.atomic.AtomicBoolean()
@@ -169,6 +171,14 @@ internal class PluginPage(
             }
         },"TetherNative")
         view.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                loaded = false
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                loaded = local(Uri.parse(url))
+            }
+
             override fun onRenderProcessGone(view: WebView,detail: RenderProcessGoneDetail): Boolean {
                 if (!destroyed.get()) {
                     destroy(crashed = true)

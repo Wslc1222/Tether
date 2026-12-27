@@ -22,6 +22,7 @@ EMPTY_TOPIC_PREDICATE = """
     AND NOT EXISTS (SELECT 1 FROM group_decisions WHERE topic_id = t.id)
 """
 JSON_COLUMNS = {
+    "rules": "rules_json",
     "mentions": "mentions_json",
     "images": "images_json",
     "pending_queue": "pending_queue_json",
@@ -32,7 +33,7 @@ JSON_COLUMNS = {
 }
 IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
-GROUP_FIELDS = {"name", "workspace_id", "description", "archived"}
+GROUP_FIELDS = {"rules", "name", "workspace_id", "description", "archived"}
 MEMBER_SELECTION_FIELDS = ("runner_id", "model", "thinking_level", "service_tier")
 MEMBER_PERMISSION_MODES = (None, "read_only", "cli_default", "auto_execute", "full_access")
 _UNSET_PERMISSION = object()
@@ -325,6 +326,7 @@ class Store:
             ("group_members", "max_concurrency", "INTEGER NOT NULL DEFAULT 1"),
             ("group_members", "service_tier", "TEXT"),
             ("member_templates", "service_tier", "TEXT"),
+            ("groups", "rules_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("groups", "topic_start_msg_id", "INTEGER NOT NULL DEFAULT 0"),
             ("groups", "active_topic_id", "TEXT REFERENCES group_topics(id)"),
             ("group_topics", "title_custom", "INTEGER NOT NULL DEFAULT 0"),
@@ -1441,15 +1443,48 @@ class Store:
             (topic_id,),
         )
 
+    def archived_topic_count(self, group_id):
+        return self.connection.execute(
+            "SELECT count(*) FROM group_topics WHERE group_id = ? AND status = 'archived'", (group_id,),
+        ).fetchone()[0]
+
     def archived_topics(self, group_id, query, limit):
         return self._many(
-            """SELECT t.id, t.title FROM group_topics t
+            """SELECT t.id, t.title,
+                      CASE WHEN first.images_json != '[]' THEN '[图片] ' ELSE '' END
+                          || coalesce(substr(first.content, 1, 160), '') AS first_preview,
+                      strftime('%Y-%m-%d', coalesce(first.created_at_ms, t.created_at_ms) / 1000,
+                               'unixepoch', 'localtime') AS date_label,
+                      (SELECT count(*) FROM group_messages WHERE topic_id = t.id
+                       AND sender_type != 'system') AS message_count
+               FROM group_topics t LEFT JOIN group_messages first ON first.id = (
+                   SELECT id FROM group_messages WHERE topic_id = t.id AND sender_type != 'system'
+                   AND (trim(content, char(9) || char(10) || char(13) || ' ') != '' OR images_json != '[]')
+                   ORDER BY id LIMIT 1
+               )
                WHERE t.group_id = ? AND t.status = 'archived'
                  AND (? = '' OR instr(lower(t.title), lower(?)) OR instr(lower(t.summary), lower(?))
                       OR EXISTS (SELECT 1 FROM group_messages m WHERE m.topic_id = t.id
-                                 AND instr(lower(m.content), lower(?))))
+                                 AND m.sender_type != 'system' AND instr(lower(m.content), lower(?))))
                ORDER BY t.rowid DESC LIMIT ?""",
             (group_id, query, query, query, query, limit),
+        )
+
+    def archive_messages(self, group_id, query, sender, limit):
+        """画布只投影有限条预览，允许空关键词浏览本群全部话题。"""
+        return self._many(
+            """SELECT m.id, m.sender_name, m.topic_id, t.status AS topic_status, t.title,
+                      CASE WHEN m.images_json != '[]' THEN '[图片] ' ELSE '' END
+                          || substr(m.content, 1, 160) AS preview,
+                      strftime('%Y-%m-%d %H:%M', m.created_at_ms / 1000, 'unixepoch', 'localtime') AS date_label
+               FROM group_messages m JOIN group_topics t ON t.id = m.topic_id
+               WHERE m.group_id = ?1 AND m.sender_type != 'system' AND m.status != 'streaming'
+                 AND (?2 = 'all' OR (?2 = 'user' AND m.sender_type = 'user')
+                      OR (m.sender_type = 'member' AND ?2 = 'name:' || m.sender_name))
+                 AND (?3 = '' OR instr(lower(m.content), lower(?3))
+                      OR instr(lower(m.sender_name), lower(?3)))
+               ORDER BY m.id DESC LIMIT ?4""",
+            (group_id, sender, query, limit),
         )
 
     def latest_track_messages(

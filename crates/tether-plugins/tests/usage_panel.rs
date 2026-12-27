@@ -278,6 +278,7 @@ async fn capsules_open_switch_and_close_segmented_popover() {
     );
     assert_eq!(manifest.popover_size, PopoverSize::Md);
     assert!(!manifest.popover_header);
+    assert!(!manifest.panel_header);
     assert_eq!(manifest.entries.header_actions.len(), 1);
     assert_eq!(manifest.entries.header_actions[0].id, "usage_summary");
     assert_eq!(
@@ -402,6 +403,23 @@ async fn right_panel_surface_renders_native_gauges_trend_and_runner_quota() {
     assert_eq!(frame["slot"], "right_panel");
     let tree: UiNode = serde_json::from_value(frame["root"].clone()).unwrap();
     let root = serde_json::to_value(tree).unwrap();
+    assert_eq!(root["grow"], true);
+    assert_eq!(root["node_style"]["gap"], 0.0);
+    let parts = root["children"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0]["key"], "right-panel-header");
+    assert_eq!(parts[0]["node_style"]["height"], 42.0);
+    assert_eq!(parts[0]["node_style"]["flex_shrink"], 0.0);
+    assert!(nodes(&parts[0], "button")
+        .iter()
+        .any(|button| button["action_id"] == "close_right_panel"));
+    assert_eq!(parts[1]["kind"], "divider");
+    assert_eq!(parts[2]["kind"], "scroll");
+    assert_eq!(parts[2]["grow"], true);
+    assert_eq!(
+        parts[2]["children"][0]["node_style"]["padding"],
+        json!([12.0, 12.0, 16.0, 12.0])
+    );
     let charts = nodes(&root, "chart");
     let ring = charts
         .iter()

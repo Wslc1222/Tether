@@ -34,6 +34,7 @@ internal class MobilePlugins(
 ) {
     private val mounts = PluginMounts()
     private var webPage by mutableStateOf<PluginPage?>(null)
+    val loadedWebPluginId get() = webPage?.takeIf { it.loaded && it.error == null }?.owner?.id
     private var webGeneration = 0
     private var lastTheme = JsonObject(emptyMap())
     val active get() = windows.active
@@ -331,11 +332,22 @@ internal fun MobilePlugins.Panel(c: EndpointState, layout: PluginLayout, slot: P
     val background = if (slot.slot == "left_sidebar") palette.sidebarBg else palette.surfaceBg
     key(slot) {
         Column(modifier.background(background).imePadding()) {
-            if (slot.slot != "popover" || p.popoverHeader) {
+            val slotUi = ui(slot, c.sessionState.pluginRun(p.id))
+            val showHeader = when (slot.slot) {
+                "popover" -> p.popoverHeader
+                "right_panel" -> when {
+                    p.panelHeader || p.state != "running" || slotUi.failure != null -> true
+                    p.usesWebView(slot.slot) -> c.phase != ConnectionPhase.CONNECTED ||
+                        layout.webSlot != slot || loadedWebPluginId != p.id
+                    else -> c.sessionState.pluginViews[slot] == null
+                }
+                else -> true
+            }
+            if (showHeader) {
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     SurfaceTitle(p, params, Modifier.weight(1f))
-                    ui(slot, c.sessionState.pluginRun(p.id)).DirectoryButton()
+                    slotUi.DirectoryButton()
                     if (slot.slot == "command_tab") TextButton({ windows.collapseTab() }, Modifier.heightIn(min = 48.dp)) { Text("收起") }
                     TouchIconButton({ windows.close(slot) }) {
                         PluginIcon("x", palette.textSecondary, Modifier.size(20.dp), "关闭")

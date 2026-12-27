@@ -511,7 +511,8 @@ class Orchestrator:
         if sender_type not in HUMAN_SENDERS and sender_type != "member":
             raise ValueError("无效的消息来源")
         if delivery_mode is None:
-            delivery_mode = self.app.settings["follow_up_mode"] if sender_type == "user" else "queue"
+            delivery_mode = (group["rules"].get("follow_up_mode", self.app.settings["follow_up_mode"])
+                             if sender_type == "user" else "queue")
         if delivery_mode not in DELIVERY_MODES:
             raise ValueError("追问方式须为 queue 或 steer")
         topic_id = group["topic_id"]
@@ -1862,6 +1863,7 @@ class Orchestrator:
     def check_watchdog(self) -> None:
         now = self.app.clock()
         groups = set()
+        rules = {}
         for turn in list(self.turns.values()):
             if (
                 not turn.started or turn.cancelled or turn.stalled_warned
@@ -1869,7 +1871,9 @@ class Orchestrator:
             ):
                 continue
             key = "watchdog_tool_seconds" if turn.running_tools else "watchdog_idle_seconds"
-            if now - turn.last_activity_at < self.app.settings[key]:
+            if turn.group_id not in rules:
+                rules[turn.group_id] = self.store.get_group(turn.group_id)["rules"]
+            if now - turn.last_activity_at < rules[turn.group_id].get(key, self.app.settings[key]):
                 continue
             turn.stalled_warned = True
             reason = "运行中的工具长时间没有进展" if turn.running_tools else "模型长时间没有进展"

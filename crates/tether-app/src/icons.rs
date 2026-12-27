@@ -20,12 +20,13 @@ macro_rules! declare_icons {
             $($default,)*
             $($extra,)*
             Bot,
+            TetherLogo,
             Trash2,
             WrapText,
         }
 
         impl AppIcon {
-            pub(crate) const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Bot, Self::Trash2, Self::WrapText];
+            pub(crate) const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Bot, Self::TetherLogo, Self::Trash2, Self::WrapText];
         }
 
         impl IconNamed for AppIcon {
@@ -35,6 +36,7 @@ macro_rules! declare_icons {
                     $(Self::$extra => IconName::$extra.path(),)*
                     Self::Bot => BOT_ICON_PATH.into(),
                     Self::WrapText => IconName::TextWrap.path(),
+                    Self::TetherLogo => TETHER_LOGO_PATH.into(),
                     Self::Trash2 => TRASH_ICON_PATH.into(),
                 }
             }
@@ -110,6 +112,7 @@ declare_icons!(
 pub(crate) struct AppAssets;
 
 const BOT_ICON_PATH: &str = "icons/bot.svg";
+const TETHER_LOGO_PATH: &str = "icons/tether-logo.svg";
 const TRASH_ICON_PATH: &str = "icons/trash-2.svg";
 
 static RUNNER_ICONS: LazyLock<RwLock<HashMap<SharedString, Vec<u8>>>> =
@@ -137,6 +140,9 @@ impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
             BOT_ICON_PATH => return Ok(Some(Cow::Borrowed(include_bytes!("icons/bot.svg")))),
+            TETHER_LOGO_PATH => {
+                return Ok(Some(Cow::Borrowed(include_bytes!("icons/tether-logo.svg"))))
+            }
             TRASH_ICON_PATH => return Ok(Some(Cow::Borrowed(include_bytes!("icons/trash-2.svg")))),
             _ => {}
         }
@@ -153,7 +159,7 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
-        for icon in [BOT_ICON_PATH, TRASH_ICON_PATH] {
+        for icon in [BOT_ICON_PATH, TETHER_LOGO_PATH, TRASH_ICON_PATH] {
             if icon.starts_with(path) {
                 paths.push(icon.into());
             }

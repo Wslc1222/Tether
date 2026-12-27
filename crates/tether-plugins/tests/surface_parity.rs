@@ -695,7 +695,7 @@ fn plugin_slots_are_synced_in_both_schemas_and_contract() {
 
 #[test]
 fn remote_surface_methods_and_events_match_schema_and_contract() {
-    for field in ["popover_size", "popover_header"] {
+    for field in ["popover_size", "popover_header", "panel_header"] {
         assert!(MANIFEST_SCHEMA_SRC.contains(field));
         assert!(PROTOCOL_SCHEMA_SRC.contains(field));
         assert!(PLUGIN_CONTRACT_DOC.contains(field));

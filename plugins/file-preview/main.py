@@ -318,6 +318,7 @@ class Plugin:
                             "style": "strong",
                             "truncate": True,
                             "max_lines": 1,
+                            "node_style": {"flex_grow": 1, "min_width": 0},
                         },
                     ],
                 },

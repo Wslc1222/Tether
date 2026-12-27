@@ -2337,6 +2337,22 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(self.host.requests, [])
         self.assertEqual(self.host.notices, [])
 
+    def test_group_rules_override_follow_up_and_model_timeout(self):
+        worker = self.member("开发")
+        self.store.update_group(self.group_id, rules={"watchdog_idle_seconds": 60, "follow_up_mode": "queue"})
+        self.relay.post_message(self.group_id, "@开发 开始")
+        self.accept(worker)
+        self.relay.post_message(self.group_id, "@开发 补充")
+        params, accepted = self.host.take("core.submit_follow_up")
+        self.assertEqual(params["mode"], "queue")
+        accepted(True, {"outcome": "queued", "queued_id": "queued"}, None)
+        self.host.now = 59
+        self.relay.check_watchdog()
+        self.assertEqual(self.watchdog_messages(), [])
+        self.host.now = 60
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 1)
+
     def test_watchdog_uses_two_thresholds_and_rearms_after_activity(self):
         model, tool = self.member("模型"), self.member("工具")
         self.relay.post_message(self.group_id, "@模型 开始")
@@ -2847,8 +2863,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual({item["id"] for item in actions}, {"members", "view_options"})
         for item in actions:
             self.assertEqual(item["scope"], "view_local")
-            expected = ["card", "panel", "tab"] if item["id"] == "view_options" else ["card", "panel"]
+            expected = ["card", "panel", "tab"] if item["id"] == "view_options" else ["panel"]
             self.assertEqual(item["surfaces"], expected)
+            self.assertEqual(item["mode"], "popover" if item["id"] == "view_options" else "action")
+        self.assertFalse(manifest["panel_header"])
         self.assertIn("command_tab", manifest["slots"])
         self.slot_visible("header_tools", True)
         self.plugin.select_group(self.plugin.store.create_group("切换", "ws")["id"])
@@ -2883,7 +2901,7 @@ class ProtocolTests(unittest.TestCase):
                     members.append(store.add_member(gid, f"开发-{count}", "runner"))
                 self.plugin.select_group(gid)
                 roots = self.render()
-                for surface, width in (("popover", 288), ("right_panel", 360), ("command_tab", 720)):
+                for surface, width in (("popover", 316), ("right_panel", 360), ("command_tab", 720)):
                     with self.subTest(lead=lead, count=count, surface=surface):
                         root = roots[surface]
                         if surface == "popover":
@@ -3034,56 +3052,211 @@ class ProtocolTests(unittest.TestCase):
             tab = self.render()["command_tab"]
             self.assertEqual(any(n.get("key") == f"archive-{archived}" for n in walk_ui(tab)), matches)
         self.click(find_ui(tab, key=f"archive-{archived}"), "open_history", slot="command_tab")
-        find_ui(self.render()["modal"], content="旧版部署配置")
-        self.slot_visible("modal", False)
+        page = self.render()["command_tab"]
+        find_ui(page, value="旧版部署配置")
+        self.click(page, "archive_back", slot="command_tab")
+        self.render()
         self.click(find_ui(tab, key=f"relay-{dispatch['id']}"), "open_history", slot="command_tab")
         history = self.render()["modal"]
         find_ui(history, value="搜索命中")
         find_ui(history, key=f"msg-{dispatch['id']}")
 
-    def test_both_entries_switch_card_panel_and_preserve_member_editor(self):
+    def test_empty_stream_detail_follows_turn_and_control_state(self):
+        group = self.plugin.store.create_group("消息", "ws")
+        msg = self.plugin.store.append_message(group["id"], "member", "执行", " \t\n", status="streaming")
+        for turn, state, hint, expected in (
+            (False, {}, None, "正在思考…"),
+            (False, {}, "读取\n配置", "› 读取 配置"),
+            (True, {}, "运行工具", None),
+            (True, {}, "排队中", "排队中，等待当前轮次完成…"),
+            (True, {"status": "waiting", "status_hint": "待回答"}, None, "待回答"),
+            (False, {"status": "waiting"}, None, "等待确认…"),
+        ):
+            source = {"request_id": "req", "session_id": "session"} if turn else {}
+            card = ui.build_message_card({**msg, **source, "tool_hint": hint}, member_state=state)
+            self.assertNotIn("content", card)
+            self.assertEqual(card.get("status_detail"), expected)
+            self.assertEqual("source_turn" in card, turn)
+        card = ui.build_message_card({**msg, "content": "  正文\n", "tool_hint": "排队中"})
+        self.assertEqual(card["content"], "  正文\n")
+        self.assertNotIn("status_detail", card)
+
+    def test_members_fallback_and_mobile_toggle_current_viewport_only(self):
+        for slot, mode, visible, opened in (
+            (None, "panel", False, True), (None, "panel", True, False),
+            ("right_panel", "card", True, True), ("header_tools", "panel", True, False),
+        ):
+            self.action("members", slot=slot)
+            state, = self.frames()
+            self.assertEqual(state["method"], "app.get_state")
+            self.reply(state, {"right_surface": {"plugin_id": "agent-group", "entry_id": "members",
+                                                 "mode": mode, "visible": visible}})
+            request, = self.frames()
+            self.assertEqual(request["params"], {"entry_id": "members", "mode": "panel", "open": opened})
+            self.reply(request, {})
+        self.surface("members", "card")
+        self.assertNotIn("popover", self.plugin.surfaces)
+        self.assertEqual(self.frames(), [])
+
+    def test_panel_headers_stay_outside_scroll_and_preserve_member_editor(self):
+        def check(panel):
+            header, divider, body = panel["children"]
+            self.assertEqual((panel["grow"], divider["kind"], body["kind"], body["grow"]),
+                             (True, "divider", "scroll", True))
+            self.click(header, "close_right_panel", slot="right_panel")
+            close, = self.frames()
+            self.assertEqual((close["method"], close["params"]), ("ui.set_right_panel", {"open": False}))
+            return header, body
+
+        check(self.render()["right_panel"])
+        self.surface("view_options", "panel")
+        check(self.render()["right_panel"])
         store = self.plugin.store
         group_id = store.create_group("协作组", "ws")["id"]
         members = [store.add_member(group_id, f"成员{i}", "runner") for i in range(8)]
         self.plugin.select_group(group_id)
-        self.slot_visible("right_panel", False)
-        self.slot_visible("popover", True)
-        self.render()
-        for entry in ["view_options", "members"]:
-            self.surface(entry, "card")
-            self.assertEqual(self.frames(), [])
-            root = self.render()["popover"]
-            self.assertFalse(any(n["kind"] == "scroll" for n in walk_ui(root)))
-            self.assertEqual(sum(n["kind"] == "avatar" for n in walk_ui(root)), 8 if entry == "view_options" else 4)
-            self.click(root, "expand_surface", slot="popover")
-            request, = self.frames()
-            self.assertEqual((request["method"], request["params"]),
-                             ("ui.set_surface", {"entry_id": entry, "mode": "panel", "open": True}))
-            self.reply(request, {})
-            self.slot_visible("popover", False)
-            self.surface(entry, "card", False)
-            self.slot_visible("right_panel", True)
-            self.surface(entry, "panel")
-            self.assertEqual(self.frames(), [])
-            panel = self.render()["right_panel"]
-            if entry == "view_options":
-                self.assertEqual(find_ui(panel, key="view-mode")["selected"], "all")
-                for member in members:
-                    find_ui(panel, key=f"filter-member-{member['id']}")
-                self.slot_visible("right_panel", False)
-                self.slot_visible("popover", True)
-            else:
-                for member in members:
-                    style = find_ui(panel, key=f"panel-member-{member['id']}")["node_style"]
-                    self.assertEqual(style["bg"], "$surface.elevated")
-                    self.assertTrue(style["inner_highlight"])
-                self.click(panel, "add_member", slot="right_panel")
-                self.render()
+        self.surface("view_options", "card")
+        roots = self.render()
+        card = roots["popover"]
+        self.assertEqual([node["key"] for node in card["children"]], ["collaboration-canvas"])
+        self.assertEqual(sum(n["kind"] == "avatar" for n in walk_ui(card)), 8)
+        header, body = check(roots["right_panel"])
+        self.assertEqual(find_ui(header, key="view-mode")["selected"], "all")
+        for member in members:
+            find_ui(body, key=f"filter-member-{member['id']}")
+        self.surface("members", "panel")
+        self.assertEqual(self.frames(), [])
+        header, body = check(self.render()["right_panel"])
+        self.assertEqual(find_ui(header, key="panel-tab")["options"][0]["label"], "团队成员 (8)")
+        self.assertTrue(find_ui(header, action_id="add_member")["icon_only"])
+        for member in members:
+            card = find_ui(body, key=f"panel-member-{member['id']}")
+            self.assertEqual(card["node_style"]["bg"], "$surface.elevated")
+            self.assertTrue(card["node_style"]["inner_highlight"])
+            find_ui(card, value="单会话")
+        self.click(header, "add_member", slot="right_panel")
+        header, body = check(self.render()["right_panel"])
+        self.assertFalse(any(n.get("action_id") == "add_member" for n in walk_ui(header)))
+        find_ui(body, key="panel-member-form")
         self.surface("view_options", "panel")
         self.surface("members", "panel", False)
         self.assertEqual(self.render()["right_panel"]["key"], "group-view-options")
         self.surface("members", "panel")
         find_ui(self.render()["right_panel"], key="panel-member-form")
+
+    def test_canvas_reset_distinguishes_one_slot_from_all_bound_slots(self):
+        store = self.plugin.store
+        group = store.create_group("并发重置", "ws")
+        gid, topic = group["id"], group["topic_id"]
+        member = store.add_member(gid, "设计师", "runner", max_concurrency=3)
+        mid = member["id"]
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(mid, slot)
+            store.update_instance(instance["id"], session_id=f"slot-{slot}")
+        store.append_message(gid, "user", "你", "开始")
+        self.plugin.select_group(gid)
+        self.surface("view_options", "panel")
+        for suffix, label, slots in (("#2", "槽位 2", [2]), ("", "设计", [1, 2])):
+            node = find_ui(self.render()["right_panel"], key=f"filter-member-{mid}{suffix}")
+            self.click(node, "filter_member", slot="right_panel")
+            detail = find_ui(self.render()["right_panel"], key="canvas-detail")
+            find_ui(detail, kind="badge", label=label)
+            with patch.object(self.plugin.orchestrator, "reset_member") as reset:
+                self.click(detail, "reset_member", slot="right_panel")
+                self.assertEqual([(item.args, item.kwargs) for item in reset.call_args_list],
+                                 [((mid, index), {"topic_id": topic}) for index in slots])
+            self.click(detail, "set_view_mode", slot="right_panel")
+
+    def test_canvas_reset_slot_keeps_history_link_but_cannot_reset_again(self):
+        store = self.plugin.store
+        gid = store.create_group("重置后回看", "ws")["id"]
+        mid = store.add_member(gid, "执行者", "runner", max_concurrency=2)["id"]
+        for slot in (1, 2):
+            session_id = f"slot-{slot}"
+            instance = store.get_or_create_instance(mid, slot)
+            store.update_instance(instance["id"], session_id=session_id)
+            self.plugin.sessions[session_id] = {"id": session_id, "status": "idle"}
+            store.append_message(gid, "member", f"执行者-{slot}", "已完成", sender_id=mid,
+                                 instance_slot=slot, session_id=session_id)
+        self.plugin.select_group(gid)
+        self.surface("view_options", "panel")
+        node = find_ui(self.render()["right_panel"], key=f"filter-member-{mid}#1")
+        self.click(node, "filter_member", slot="right_panel")
+        detail = find_ui(self.render()["right_panel"], key="canvas-detail")
+        self.click(detail, "reset_member", slot="right_panel")
+        prompt, = [frame for frame in self.frames() if frame.get("method") == "core.send_prompt"]
+        self.assertEqual(prompt["params"]["session_id"], "slot-1")
+        self.reply(prompt, {"request_id": "reset"})
+        for kind in ({"type": "assistant_delta", "text": "交接摘要"}, {"type": "completed"}):
+            self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                "session_id": "slot-1", "request_id": "reset", "kind": kind,
+            }}})
+        self.assertIsNone(store.get_execution(mid, 1)["session_id"])
+        panel = self.render()["right_panel"]
+        updated = find_ui(panel, key="canvas-detail")
+        self.assertTrue(find_ui(updated, action_id="reset_member")["disabled"])
+        # 重放重置前的按钮动作也不能再提交摘要或弹出「成员还没有会话」。
+        self.click(detail, "reset_member", slot="right_panel")
+        self.assertEqual(self.frames(), [])
+        self.click(updated, "open_session", slot="right_panel")
+        jump, = self.frames()
+        self.assertEqual((jump["method"], jump["params"]["session_id"]), ("app.navigate", "slot-1"))
+
+        self.click(find_ui(panel, key=f"filter-member-{mid}"), "filter_member", slot="right_panel")
+        aggregate = find_ui(self.render()["right_panel"], key="canvas-detail")
+        self.assertFalse(find_ui(aggregate, action_id="reset_member")["disabled"])
+        self.assertEqual(find_ui(aggregate, action_id="open_session")["payload"]["session_id"], "slot-2")
+        store.reset_instance_session(mid, 2, "交接摘要", 0)
+        self.plugin.group_changed(gid)
+        aggregate = find_ui(self.render()["right_panel"], key="canvas-detail")
+        self.assertTrue(find_ui(aggregate, action_id="reset_member")["disabled"])
+
+    def test_canvas_archive_preview_sender_search_and_restore_target(self):
+        store = self.plugin.store
+        group = store.create_group("归档", "ws")
+        gid, old = group["id"], group["topic_id"]
+        store.append_message(gid, "system", "系统", "新话题：讨论")
+        store.append_message(gid, "user", "你", "初版提案")
+        archived_msg = store.append_message(gid, "member", "设计师", "提案补充")
+        store.archive_topic(gid, old)
+        current_msg = store.append_message(gid, "user", "你", "新提案")
+        self.plugin.select_group(gid)
+        current = self.plugin.topic_id
+        self.surface("view_options", "panel")
+        panel = self.render()["right_panel"]
+        card = find_ui(panel, key=f"archive-{old}")
+        find_ui(card, value="初版提案")
+        find_ui(card, label="已归档")
+        self.assertRegex(find_ui(card, kind="row", justify="between")["children"][0]["value"],
+                         r"\d{4}-\d\d-\d\d · 2 条消息")
+        self.click(card, "open_history", slot="right_panel")
+        page = self.render()["right_panel"]
+        find_ui(page, value="初版提案")
+        self.assertFalse(any(n.get("action_id") == "reply" for n in walk_ui(page)))
+        self.click(page, "archive_back", slot="right_panel")
+        panel = self.render()["right_panel"]
+        self.assertEqual(store.get_topic(old)["status"], "archived")
+        self.click(panel, "archive_mode", slot="right_panel", value="search")
+        self.click(panel, f"archive_search:{gid}", slot="right_panel", value="提案")
+        results = self.render()["right_panel"]
+        find_ui(results, key=f"archive-message-{current_msg['id']}")
+        self.click(results, "archive_sender", slot="right_panel", value="name:设计师")
+        results = self.render()["right_panel"]
+        matches = [n for n in walk_ui(results) if n.get("key", "").startswith("archive-message-")]
+        self.assertEqual([m["key"] for m in matches], [f"archive-message-{archived_msg['id']}"])
+        self.click(matches[0], "open_history", slot="right_panel")
+        history = self.render()["right_panel"]
+        find_ui(history, label="搜索命中")
+        find_ui(history, value="提案补充")
+        self.click(history, "archive_back", slot="right_panel")
+        self.render()
+        self.assertEqual(self.plugin.topic_id, current)
+        self.click(card, "restore_archive", slot="right_panel", topic_id=old)
+        self.assertEqual(store.get_topic(old)["status"], "archived")
+        self.click(card, "restore_archive", slot="right_panel")
+        self.assertEqual(store.get_group(gid)["active_topic_id"], old)
+        self.assertEqual(self.plugin.topic_id, old)
+        self.assertEqual(store.get_topic(old)["status"], "active")
 
     def test_header_entries_keep_panel_mode_when_other_plugin_owns_right_panel(self):
         store = self.plugin.store
@@ -3129,7 +3302,7 @@ class ProtocolTests(unittest.TestCase):
                          ("ui.set_surface", {"entry_id": "view_options", "open": True, "mode": "panel"}))
         self.reply(request, {})
 
-        # 若右侧处于 card 或不可见，则回退 card 态。
+        # 即使右侧处于 card 或不可见，成员也始终打开面板。
         for surface in (
             None,
             {"plugin_id": "workspace-diff", "entry_id": "diff", "mode": "card", "visible": True},
@@ -3141,7 +3314,7 @@ class ProtocolTests(unittest.TestCase):
             self.reply(state_request, {"right_surface": surface})
             request, = self.frames()
             self.assertEqual((request["method"], request["params"]),
-                             ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "card"}))
+                             ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "panel"}))
             self.reply(request, {})
 
     def test_reorder_topics_validates_drag_and_only_refreshes_tabs(self):
@@ -3361,20 +3534,18 @@ class ProtocolTests(unittest.TestCase):
         member = self.plugin.store.add_member(group["id"], "规划者", "runner", is_lead=True)
         self.plugin.select_group(group["id"])
         filters = self.open_filters()
-        find_ui(filters, value="待命阵型")
+        self.assertEqual([child["key"] for child in filters["children"]], ["collaboration-canvas"])
         self.click(find_ui(filters, key=f"filter-member-{member['id']}"), "mention_member", slot="popover")
         self.assertEqual(find_ui(self.render()["main_view"], kind="chat_composer")["value"], "@规划者 ")
         self.assertIsNone(self.plugin.member_filter)
         self.plugin.store.append_message(group["id"], "user", "你", "讨论")
         self.plugin.group_changed()
         filters = self.render()["popover"]
-        segmented = find_ui(filters, kind="segmented")
-        self.assertEqual(segmented["selected"], "all")
-        self.assertEqual([item["label"] for item in segmented["options"]], ["全部", "主线"])
-        self.assertFalse(any(node.get("label") in {"刷新额度", "恢复全部"} for node in walk_ui(filters)))
-        self.click(segmented, "set_view_mode", slot="popover", value="main")
-        filters = self.render()["popover"]
-        self.assertEqual(find_ui(filters, kind="segmented")["selected"], "main")
+        self.assertFalse(any(n["kind"] == "segmented" or n.get("action_id") == "expand_surface"
+                             for n in walk_ui(filters)))
+        self.click(find_ui(filters, key=f"filter-member-{member['id']}"), "set_view_mode", slot="popover")
+        self.assertEqual(self.plugin.view_mode, "main")
+        self.render()
         self.slot_visible("popover", False)
         button = find_ui(self.render()["header_tools"], action_id="view_options")
         self.assertEqual((button["tone"], button["tooltip"]), ("secondary", "协作画布（当前筛选：主线）"))
@@ -3389,7 +3560,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.plugin.view_mode, "main")
         self.click(find_ui(roots["main_view"], key="filter-banner"), "set_view_mode")
         roots = self.render()
-        self.assertEqual(find_ui(roots["popover"], kind="segmented")["selected"], "all")
+        self.assertEqual(self.plugin.view_mode, "all")
         self.assertIsNone(self.plugin.member_filter)
         self.slot_visible("popover", False)
         button = find_ui(self.render()["header_tools"], action_id="view_options")
@@ -3554,7 +3725,7 @@ class ProtocolTests(unittest.TestCase):
         panel = self.render()["right_panel"]
         self.assertEqual(find_ui(panel, value="第二执行器 · deep-model · 最大 xhigh")["tone"], "muted")
         self.assertEqual({node["label"] for node in walk_ui(panel) if node["kind"] == "badge"},
-                         {"Lead", "工作区自动", "Fast"})
+                         {"Lead", "Fast"})
         self.click(panel, "edit_member", slot="right_panel")
         self.assertFalse(any(frame.get("method") == "ui.show_dialog" for frame in self.frames()))
         form = find_ui(self.render()["right_panel"], key="panel-member-form")
@@ -3754,7 +3925,7 @@ class ProtocolTests(unittest.TestCase):
                 member, = store.list_members(group_id)
                 self.assertEqual(member["model"], selection)
 
-    def test_cards_show_explicit_standard_for_model_with_default_fast(self):
+    def test_only_template_shows_explicit_standard_for_model_with_default_fast(self):
         store = self.plugin.store
         self.plugin.runners["runner"].update(
             default_model="model", model_default_service_tiers={"model": "priority"},
@@ -3769,10 +3940,10 @@ class ProtocolTests(unittest.TestCase):
         panel = self.render()["right_panel"]
         card = find_ui(panel, key=f"panel-member-{standard['id']}")
         self.assertTrue(find_ui(card, value="执行器 · model · 最大 high", style="mono")["truncate"])
-        find_ui(card, kind="badge", label="标准")
+        self.assertEqual([node["label"] for node in walk_ui(card) if node["kind"] == "badge"], ["执行"])
         implicit_card = find_ui(panel, key=f"panel-member-{implicit['id']}")
         find_ui(implicit_card, value="执行器 · model · 最大 high")
-        self.assertEqual([node["label"] for node in walk_ui(implicit_card) if node["kind"] == "badge"], [])
+        self.assertEqual([node["label"] for node in walk_ui(implicit_card) if node["kind"] == "badge"], ["审核"])
         find_ui(implicit_card, value="待命")
         self.action("open_member_templates", slot="left_sidebar")
         panel = self.render()["modal"]
@@ -4004,14 +4175,15 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         panel = self.render()["right_panel"]
         self.assertNotIn("本群累计 Token", json.dumps(panel, ensure_ascii=False))
-        self.assertFalse(any(node["kind"] == "divider" for node in walk_ui(panel)))
+        self.assertEqual(sum(node["kind"] == "divider" for node in walk_ui(panel)), 1)
         card = find_ui(panel, key=f"panel-member-{lead['id']}")
         self.assertEqual([card[prop] for prop in ("kind", "surface", "border", "radius", "padding", "gap")],
-                         ["box", "surface", True, "md", "sm", "xs"])
+                         ["box", "surface", True, "md", "sm", "sm"])
         self.assertNotIn("跟随全局", json.dumps(card, ensure_ascii=False))
         heading = card["children"][0]
         find_ui(heading, kind="badge", label="Lead")
-        menu, = [node for node in walk_ui(heading) if node["kind"] == "button"]
+        mention, menu = [node for node in walk_ui(heading) if node["kind"] == "button"]
+        self.assertEqual((mention["action_id"], mention["label"]), ("mention_member", "@"))
         self.assertEqual(menu["icon"], "ellipsis")
         self.assertEqual([item["action_id"] for item in menu["menu_items"]],
                          ["edit_member", "save_member_as_template", "remove_member"])
@@ -4026,12 +4198,15 @@ class ProtocolTests(unittest.TestCase):
         card = find_ui(panel, key=f"panel-member-{worker['id']}")
         find_ui(card, value="执行器 · model · 最大 high · ×5")
         find_ui(card, kind="badge", label="只读")
-        find_ui(card, value="已创建 2/5")
+        find_ui(card, kind="badge", label="执行")
+        self.assertNotIn("已创建", json.dumps(card, ensure_ascii=False))
+        self.assertEqual(card["children"][-1]["surface"], "inset")
         find_ui(card, kind="dot", pulse=True)
         self.assertTrue(find_ui(card, action_id="remove_member")["disabled"])
         for slot, action in [(1, "stop_member"), (2, "reset_member")]:
             row = find_ui(card, key=f"panel-instance-{worker['id']}#{slot}")
             find_ui(row, value=f"槽位 {slot}")
+            self.assertEqual(find_ui(row, action_id="open_session")["payload"]["session_id"], f"slot{slot}")
             meter = find_ui(row, kind="chart", variant="meter")["items"][0]
             self.assertEqual(meter["value"], 0.72 if slot == 1 else 0.41)
             self.assertEqual(meter["color"], "$status.warning" if slot == 1 else "$accent")
@@ -4051,6 +4226,10 @@ class ProtocolTests(unittest.TestCase):
         triggers = [node for node in walk_ui(header) if node.get("right_panel_trigger")]
         self.assertEqual([node["action_id"] for node in triggers], ["view_options", "members"])
         self.click(header, "members", slot="header_tools")
+        self.assertNotIn("popover_trigger", triggers[-1])
+        state, = self.frames()
+        self.reply(state, {"right_surface": {"plugin_id": "agent-group", "entry_id": "members",
+                                             "mode": "panel", "visible": True}})
         request, = self.frames()
         self.assertEqual((request["method"], request["params"]), ("ui.set_surface", {"entry_id": "members", "open": False, "mode": "panel"}))
         self.reply(request, {})
@@ -4060,14 +4239,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state_request["method"], "app.get_state")
         self.reply(state_request, {"right_surface": None})
         request, = self.frames()
-        self.assertEqual((request["method"], request["params"]), ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "card"}))
+        self.assertEqual((request["method"], request["params"]), ("ui.set_surface", {"entry_id": "members", "open": True, "mode": "panel"}))
         self.reply(request, {})
-        self.surface("members", "card")
-        self.click(self.render()["popover"], "expand_surface", slot="popover")
-        request, = self.frames()
-        self.assertEqual(request["params"], {"entry_id": "members", "open": True, "mode": "panel"})
-        self.reply(request, {})
-        self.surface("members", "card", False)
         self.surface("members", "panel")
         self.click(roots["right_panel"], "switch_panel_tab", slot="right_panel", value="settings")
         panel = self.render()["right_panel"]
@@ -4079,15 +4252,21 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("群简介", json.dumps(settings, ensure_ascii=False))
         history = find_ui(settings, kind="box", action_id="open_history")
         find_ui(history, value="历史话题与记录")
-        find_ui(history, value="共 1 个话题")
+        find_ui(history, value="共 0 个归档")
         self.assertEqual([node["name"] for node in walk_ui(history) if node["kind"] == "icon"],
                          ["messages-square", "chevron-right"])
-        save, divider, archive_row = settings["children"][-3:]
-        archive = find_ui(archive_row, action_id="archive_group")
-        self.assertEqual(divider["kind"], "divider")
-        for node, label, icon, tone in [(save, "保存更改", "check", "primary"), (archive, "归档群聊", "archive", "ghost")]:
+        self.assertEqual([section["children"][0]["value"] for section in settings["children"]],
+                         ["基本信息与工作区", "协作规则与看门狗", "历史与归档"])
+        save = find_ui(settings, action_id="save_group_settings")
+        archive = find_ui(settings, action_id="archive_group")
+        for node, label, icon, tone in [(save, "保存群聊设置", "check", "primary"), (archive, "归档此群聊", "archive", "ghost")]:
             self.assertEqual((node["label"], node["icon"], node["tone"], node["icon_only"]), (label, icon, tone, False))
-        inputs = {"gs_name": "发布"}
+            self.assertTrue(node["full_width"])
+        self.click(settings, "gs_follow_up_mode", slot="right_panel", value="queue")
+        inputs = {"gs_name": "发布", "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90"}
+        self.click(settings, "save_group_settings", slot="right_panel", inputs={**inputs, "gs_context_warn_percent": "99"})
+        self.assertEqual(self.frames()[0]["params"]["tone"], "warning")
+        self.assertEqual(store.get_group(group_id)["name"], "研发")
         self.assertEqual(find_ui(settings, action_id="save_group_settings")["include_input_keys"], list(inputs))
         self.click(settings, "save_group_settings", slot="right_panel", inputs=inputs)
         saved = self.frames()
@@ -4095,7 +4274,13 @@ class ProtocolTests(unittest.TestCase):
         group = store.get_group(group_id)
         self.assertEqual((group["name"], group["description"], group["workspace_id"]),
                          ("发布", "旧群简介", "second"))
+        reloaded = Store(self.directory.name)
+        self.addCleanup(reloaded.close)
+        self.assertEqual(reloaded.get_group(group_id)["rules"],
+                         {"context_warn_percent": 80, "watchdog_idle_seconds": 90, "follow_up_mode": "queue"})
+        self.assertEqual(self.plugin.settings["follow_up_mode"], "steer")
         settings = self.render()["right_panel"]
+        self.assertEqual(find_ui(settings, key="gs_follow_up_mode")["selected"], "queue")
         self.click(settings, "clear_summary", slot="right_panel")
         dialog, = self.frames()
         self.assertEqual(dialog["method"], "ui.show_dialog")
@@ -4442,15 +4627,15 @@ class ProtocolTests(unittest.TestCase):
             status = find_ui(filters, key=f"filter-member-{member_id}")
             self.assertEqual(find_ui(status, kind="dot")["tone"], tone)
             self.assertEqual(find_ui(status, kind="dot")["pulse"], member_id == a)
-        self.surface("members", "card")
-        card = self.render()["popover"]
-        self.assertFalse(any(n.get("action_id") == "filter_member" or n["kind"] == "scroll" for n in walk_ui(card)))
+        self.surface("members", "panel")
+        card = self.render()["right_panel"]
+        self.assertFalse(any(n.get("action_id") == "filter_member" for n in walk_ui(card)))
         stops = [node["payload"]["member_id"] for node in walk_ui(card) if node.get("action_id") == "stop_member"]
         self.assertEqual(stops, [a, b, c])
-        row = find_ui(card, key=f"member-preview-{a}")
-        self.click(row, "mention_member", slot="popover")
+        row = find_ui(card, key=f"panel-member-{a}")
+        self.click(row, "mention_member", slot="right_panel")
         self.assertEqual(self.plugin.composer_draft, f"@{store.get_member(a)['display_name']} ")
-        self.click(row, "stop_member", slot="popover")
+        self.click(row, "stop_member", slot="right_panel")
         removed, cancelled = self.frames()
         self.assertEqual((removed["method"], removed["params"]),
                          ("core.remove_queued", {"session_id": "session-a", "queued_id": "queued-a"}))
@@ -4467,7 +4652,7 @@ class ProtocolTests(unittest.TestCase):
         find_ui(find_ui(roots["header_tools"], key="member-overview"), kind="dot", pulse=True)
         stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
         self.assertEqual(stops, [])
-        self.assertEqual([node["payload"]["member_id"] for node in walk_ui(roots["popover"])
+        self.assertEqual([node["payload"]["member_id"] for node in walk_ui(roots["right_panel"])
                           if node.get("action_id") == "stop_member"], [b, c])
 
         self.plugin.handle_frame({"event": "core.approval_updated", "params": {

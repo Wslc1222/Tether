@@ -104,7 +104,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 | RPC 与参数 | 行为和结果 |
 | --- | --- |
-| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, view_context, right_panel_width, popover_size, popover_header, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
+| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, view_context, right_panel_width, popover_size, popover_header, panel_header, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
 | `plugins.get_views({plugin_id,slots?,ensure_started?})` | 返回 `{plugin_id,views,rail_badge,header_badges,status_items}`，views 按槽位名映射到 UiNode。省略 slots 取全部，ensure_started 默认 false，启用时按需启动已启用的插件。启动后首帧可通过事件异步到达。 |
 | `plugins.set_slot_visible({plugin_id,slot,visible,surface_id?})` | 仅接受目标声明的槽位。显示时按需启动已启用的插件，返回 `{visible,merged_visible}`。 |
 | `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?,surface_id?})` | 与桌面一样投递 ui.action。source 默认 slot，payload 默认 null。返回 `{ok:true}`。 |
@@ -388,7 +388,9 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
-业务浮卡 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，已打开的业务浮卡自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
+清单顶层 `panel_header` 默认为 `true`，宿主提供右侧面板标题、关闭按钮及声明式内容的外层滚动。设为 `false` 后，插件须自行提供关闭入口（如 `ui.set_right_panel({open:false})`）。桌面宿主在内容就绪后移除通用顶栏、外层内边距与外层滚动，插件可用 `grow: true` 的根容器组织固定顶栏和内部 `scroll`。边缘缩放与底部形态切换仍由宿主提供。占位、加载失败、崩溃或需要在 WebView 顶栏显示通知时保留宿主顶栏和关闭按钮。
+
+桌面右侧业务浮卡 `popover` 的停靠和悬浮宽度统一为 340px，极窄视口仍限制最大宽度。清单 `popover_size` 保留兼容，桌面仅系统浮卡按 `sm`、`md`、`lg` 分别使用 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，已打开的业务浮卡自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
 
 `[[entries.header_actions]]` 通过 `placement` 和 `requires` 声明入口，宿主统一渲染图标、提示、角标与选中态。
 
@@ -407,7 +409,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 宽窗首次进入视图或恢复停靠条件时，宿主从满足业务焦点和宽度要求的动作中自动展开一张业务浮卡，并派发一次对应的 `ui.action`。优先恢复当前视图最近打开的动作，其次选择该插件主视图的私有浮卡，同优先级按插件 ID 和清单顺序选择。已有浮卡、右侧面板、插件弹窗或表单可见时暂停自动展开。
 
-主动关闭业务浮卡后，宿主保留该视图的动作偏好并暂停自动展开。再次显式打开业务浮卡会解除当前视图的暂停状态。从不可停靠变为可停靠时，宿主清除所有视图的关闭记录并重新选择浮卡。当前视图没有候选动作时，按导航栏、次级侧栏和 288px 浮卡计算阈值。
+主动关闭业务浮卡后，宿主保留该视图的动作偏好并暂停自动展开。再次显式打开业务浮卡会解除当前视图的暂停状态。从不可停靠变为可停靠时，宿主清除所有视图的关闭记录并重新选择浮卡。当前视图没有候选动作时，按导航栏、次级侧栏和 340px 浮卡计算阈值。
 
 显式声明 card 和 panel 的业务入口可通过底部把手下拉展开、上拉回缩，松手阈值为 56px，双击也可切换。每次切换都会重新检查入口资格。
 
@@ -467,7 +469,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `leading_actions`、`trailing_actions` 和 `footer` 分别承载输入框左侧动作、右侧动作与底栏。可用 `ui.render_patch` 按 `key` 更新各插槽及控制卡的 `extra_actions`，保留其余节点及在用的输入状态。
 - `chat_message` 与指挥台共用消息渲染。必填 `role: "user" | "assistant" | "system"`，可选 `key` 用于按键更新。`appearance` 接受 `plain`、`compact`、`danger`、`warning`。用户普通消息使用右对齐气泡，设置 `copy_text` 后显示悬浮复制按钮。可选 `sender` 包含 `name`、`avatar_tone`、`icon`、`subtitle`、`model` 和 `badges: [{label,tone?,dot?}]`。`directions` 提供指向文本，`reply_to: {label}` 提供引用摘要。
 - `content_format` 接受 `plain` 与 `markdown`，助手正文默认 Markdown，用户正文默认可选择纯文本。`images: [{path,media_type?,alt?}]` 显示本地缩略图。`collapsed: true` 展示 `collapsed_preview` 的三行摘要，并隐藏过程、正文、图片和文件。插件通过 `actions` 声明展开或收起动作，宿主渲染 `timestamp`、`status_detail`、`status_tone` 与 `tags`。语义色接受 `muted`、`accent`、`info`、`success`、`warning`、`danger`、`bot`。
-- `process_groups: [{id,live?,at_tail?,items}]` 显式声明过程组。过程项为 `{kind:"thought",id?,text}` 或 `{kind:"tool_call",id?,tool_name,summary,ok?}`。工具执行结果未确定时省略 `ok`。`changed_files` 提供路径数组。可同时使用 `source_turn: {session_id,request_id}` 引用已知本地会话。宿主分别为省略或传 null 的过程组、改动文件字段读取相应内核事件，显式空数组独立关闭该项投影。来源工作区优先用于解析相对文件路径。显式来源不可用时，绝对路径仍可使用，相对文件入口禁用。折叠的来源消息在展开时加载需要的历史。过程展开状态由宿主按消息与步骤键保留，消息移除或槽位隐藏后清理。
+- `process_groups: [{id,live?,at_tail?,items}]` 显式声明过程组。过程项为 `{kind:"thought",id?,text}` 或 `{kind:"tool_call",id?,tool_name,summary,ok?}`。工具执行结果未确定时省略 `ok`。`changed_files` 提供路径数组。可同时使用 `source_turn: {session_id,request_id}` 引用已知本地会话。宿主分别为省略或传 null 的过程组、改动文件字段读取相应内核事件，显式空数组独立关闭该项投影。来源工作区优先用于解析相对文件路径。显式来源不可用时，绝对路径仍可使用，相对文件入口禁用。桌面端仅对运行中会话最新请求的未折叠助手消息补充思考占位。须省略过程组或传 null，且无可见过程、正文、引用、图片或变更文件。占位优先显示 `status_detail`，缺省为「正在思考…」。过程出现后默认占位消失，显式业务状态仍予保留。没有可见内容和动作的消息只保留头部、方向与标签。折叠的来源消息在展开时加载需要的历史。过程展开状态由宿主按消息与步骤键保留，消息移除或槽位隐藏后清理。
 - `actions` 与 `tags` 接收任意声明式节点，可通过 `ui.render_patch` 按键更新各插槽及整条消息。引用会话事件由宿主直接读取，插件进程继续通过既有核心 RPC 获取其所需数据。
 - `chat_timeline` 与指挥台共用聊天阅读区。必填 `items`，接收消息、日期分隔及其他声明式节点。可选 `header`、`footer` 接收分页或状态节点，`empty_state` 在没有条目时居中展示。可按 `key` 更新整条时间线、各插槽或其中的消息。
 - 时间线按可用宽度将助手头像置于阅读列左侧或标题行内。相邻同名助手消息省略重复标题，告警和独立引用保留标题。空 `directions` 不占位。

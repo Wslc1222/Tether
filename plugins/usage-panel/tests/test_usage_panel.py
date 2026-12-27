@@ -821,9 +821,12 @@ class SurfaceAndSchemaTests(unittest.TestCase):
             import tomllib
             data = tomllib.loads(raw)
             slots = data["slots"]
+            panel_header = data.get("panel_header", True)
             action = data["entries"]["header_actions"][0]
         except ModuleNotFoundError:
             slots = re.findall(r'"([^"]+)"', re.search(r'^slots\s*=\s*\[([^\]]+)\]', raw, re.M).group(1))
+            match = re.search(r'^panel_header\s*=\s*(true|false)', raw, re.M)
+            panel_header = (match.group(1) == "true") if match else True
             block = re.search(r'\[\[entries\.header_actions\]\](.*?)(?=\n\[|\Z)', raw, re.S).group(1)
             action = {
                 "id": re.search(r'^id\s*=\s*"([^"]+)"', block, re.M).group(1),
@@ -833,6 +836,7 @@ class SurfaceAndSchemaTests(unittest.TestCase):
                 "surfaces": re.findall(r'"([^"]+)"', re.search(r'^surfaces\s*=\s*\[([^\]]+)\]', block, re.M).group(1)),
             }
         self.assertEqual(slots, ["popover", "right_panel", "command_tab"])
+        self.assertFalse(panel_header)
         self.assertEqual(action["id"], "usage_summary")
         self.assertEqual(action["mode"], "popover")
         self.assertEqual(action["scope"], "context")
@@ -873,6 +877,18 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         self.assertEqual(frames[0]["params"]["slot"], "right_panel")
         panel_root = frames[0]["params"]["root"]
         panel_nodes = validate_tree(panel_root, self)
+        self.assertTrue(panel_root.get("grow"))
+        self.assertEqual(panel_root.get("node_style", {}).get("gap"), 0)
+        self.assertEqual(len(panel_root["children"]), 3)
+        panel_header, divider, scroll = panel_root["children"]
+        self.assertEqual(panel_header["key"], "right-panel-header")
+        self.assertEqual(panel_header["node_style"]["height"], 42)
+        self.assertEqual(panel_header["node_style"]["flex_shrink"], 0)
+        self.assertTrue(any(n.get("action_id") == "close_right_panel" for n in panel_header["children"]))
+        self.assertEqual(divider["kind"], "divider")
+        self.assertEqual(scroll["kind"], "scroll")
+        self.assertTrue(scroll.get("grow"))
+        self.assertEqual(scroll["children"][0]["node_style"]["padding"], [12, 12, 16, 12])
         rings = [n for n in panel_nodes if n["kind"] == "chart" and n["variant"] == "ring"]
         bars = [n for n in panel_nodes if n["kind"] == "chart" and n["variant"] == "bar"]
         meters = [n for n in panel_nodes if n["kind"] == "chart" and n["variant"] == "meter"]

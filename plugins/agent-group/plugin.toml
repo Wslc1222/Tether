@@ -9,6 +9,7 @@ subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runne
 slots = ["left_sidebar", "main_view", "main_header", "header_tools", "right_panel", "command_tab", "modal", "popover"]
 popover_size = "lg"
 right_panel_width = 400
+panel_header = false
 
 [entries]
 session_tags = true
@@ -35,9 +36,9 @@ surfaces = ["card", "panel", "tab"]
 id = "members"
 icon = "bot"
 label = "群聊成员与设置"
-mode = "popover"
+mode = "action"
 scope = "view_local"
-surfaces = ["card", "panel"]
+surfaces = ["panel"]
 
 [mcp]
 targets = ["bots", "runners"]

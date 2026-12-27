@@ -45,7 +45,7 @@ use crate::{
 use super::{
     chat::{
         composer,
-        message::{attachment_thumbnail, badge, sender_header, Message},
+        message::{attachment_thumbnail, badge, sender_header, thinking_indicator, Message},
         minimap::{ChatMinimapEntry, Jump},
         process::{self, process_run},
         timeline::{
@@ -1965,20 +1965,9 @@ impl TetherWindow {
             .collect();
         let footer = show_thinking
             .then(|| {
-                h_flex()
+                thinking_indicator("正在思考…", palette.text_secondary, cx)
                     .debug_selector(|| "timeline-thinking".into())
                     .mt_3()
-                    .items_center()
-                    .gap_2()
-                    .child(running_dot(palette.accent, cx))
-                    .child(super::motion::shimmer_text(
-                        "正在思考…".into(),
-                        StyleRefinement::default()
-                            .text_sm()
-                            .text_color(palette.text_secondary),
-                        palette.text_secondary,
-                        cx,
-                    ))
                     .into_any_element()
             })
             .into_iter()

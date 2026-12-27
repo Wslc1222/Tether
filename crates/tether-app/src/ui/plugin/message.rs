@@ -75,10 +75,15 @@ impl PluginRenderer<'_, '_> {
         message.collapsed = node.collapsed.unwrap_or(false);
         message.collapsed_preview = node.collapsed_preview.as_deref();
         message.directions = &node.directions;
-        message.quote = node.reply_to.as_ref().map(|quote| quote.label.as_str());
+        message.quote = node
+            .reply_to
+            .as_ref()
+            .map(|quote| quote.label.as_str())
+            .filter(|text| !text.trim().is_empty());
         message.status = node
             .status_detail
             .as_deref()
+            .filter(|text| !text.trim().is_empty())
             .map(|text| (text, node.status_tone.unwrap_or(Tone::Muted)));
         message.timestamp = node.timestamp.as_deref().filter(|_| !continuation);
         message.copy_text = node.copy_text.as_deref();
@@ -215,6 +220,14 @@ impl PluginRenderer<'_, '_> {
                     }
                     remaining = rest;
                 }
+                // 显式 process_groups（包括空数组）由插件自行控制，不补投影或占位。
+                message.streaming_placeholder = live
+                    && node.role == tether_plugins::ui::ChatMessageRole::Assistant
+                    && message.processes.is_empty()
+                    && message.content.is_none_or(|text| text.trim().is_empty())
+                    && message.images.is_empty()
+                    && message.changed_files.is_empty()
+                    && message.quote.is_none();
             }
         }
 

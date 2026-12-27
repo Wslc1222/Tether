@@ -145,13 +145,13 @@ def context_panel(usage, warn):
         "direction": "row",
         "align": "center",
         "gap": "sm",
-        "node_style": hero_card_style(padding=(8, 10), radius=10, tone=tone),
+        "node_style": hero_card_style(padding=(10, 12), radius=10, tone=tone),
         "children": [
             ring_chart(
                 "ctx-ring",
                 percent,
                 tone_color(tone),
-                size=72,
+                size=76,
                 ring_width=7,
                 value_label=ring_value_label,
                 subtitle=ring_subtitle,
@@ -180,7 +180,7 @@ def context_panel(usage, warn):
     totals_card = {
         "kind": "box",
         "direction": "column",
-        "node_style": kpi_tile_style(padding=(6, 10), radius=8),
+        "node_style": kpi_tile_style(padding=(8, 12), radius=8),
         "children": [key_value(*rows)],
     }
     return [hero, totals_card]
@@ -206,13 +206,13 @@ def cache_panel(usage):
         "direction": "row",
         "align": "center",
         "gap": "sm",
-        "node_style": hero_card_style(padding=(8, 10), radius=10),
+        "node_style": hero_card_style(padding=(10, 12), radius=10),
         "children": [
             ring_chart(
                 "cache-ring",
                 percent,
                 tone_color(tone),
-                size=72,
+                size=76,
                 ring_width=7,
                 subtitle="命中",
             ),
@@ -235,7 +235,7 @@ def cache_panel(usage):
     totals_card = {
         "kind": "box",
         "direction": "column",
-        "node_style": kpi_tile_style(padding=(6, 10), radius=8),
+        "node_style": kpi_tile_style(padding=(8, 12), radius=8),
         "children": [key_value(*totals)],
     }
     return [hero, totals_card]
@@ -275,7 +275,7 @@ def performance_panel(usage):
                 {
                     "kind": "box",
                     "direction": "column",
-                    "node_style": kpi_tile_style(padding=(8, 10), radius=8, interactive=True),
+                    "node_style": kpi_tile_style(padding=(10, 12), radius=8, interactive=True),
                     "children": [stat],
                 }
                 for stat in kpis
@@ -286,7 +286,7 @@ def performance_panel(usage):
         nodes.append({
             "kind": "box",
             "direction": "column",
-            "node_style": kpi_tile_style(padding=(6, 10), radius=8),
+            "node_style": kpi_tile_style(padding=(8, 12), radius=8),
             "children": [key_value(*rows)],
         })
     nodes.append(text("净速率已扣除工具与等待耗时", "caption", "muted"))
@@ -324,7 +324,7 @@ def quota_card_nodes(name, account, runner_id, *, compact=False, meter_items=Non
                 worst_tone = "warning"
         resolved = meter_items if meter_items is not None else quota_meter_items(limits)
         items.append(meter_chart(f"{key_prefix}-meter-{runner_id}", resolved, compact=compact))
-    style = panel_card_style(padding=(4 if compact else 8, 10), radius=10, tone=worst_tone)
+    style = panel_card_style(padding=(4 if compact else 10, 12), radius=10, tone=worst_tone)
     if compact:
         style["gap"] = 2
     return {
@@ -793,11 +793,18 @@ class UsagePanel:
 
         header = {
             "kind": "box",
+            "key": "right-panel-header",
             "direction": "row",
             "align": "center",
             "gap": "xs",
+            "node_style": {
+                "height": 42,
+                "padding": [0, 10, 0, 12],
+                "flex_shrink": 0,
+                "bg": "$surface.island",
+            },
             "children": [
-                text("用量纵览", "label"),
+                text("用量纵览", "label", node_style={"text_color": "$text.primary"}),
                 {"kind": "spacer", "size": "flex"},
                 {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
                  "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs",
@@ -962,7 +969,7 @@ class UsagePanel:
                 "kind": "box",
                 "direction": "column",
                 "gap": "sm",
-                "node_style": {"padding": [2, 2]},
+                "node_style": {"padding": [12, 12, 16, 12]},
                 "children": sections,
             }],
         }
@@ -970,8 +977,8 @@ class UsagePanel:
             "kind": "box",
             "direction": "column",
             "grow": True,
-            "gap": "sm",
-            "children": [header, body],
+            "node_style": {"gap": 0},
+            "children": [header, {"kind": "divider"}, body],
         }
         notify("ui.render", slot="right_panel", root=root)
 

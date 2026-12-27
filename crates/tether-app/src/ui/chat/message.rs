@@ -59,6 +59,7 @@ pub(in crate::ui) struct Message<'a> {
     pub images: Vec<AnyElement>,
     pub processes: Vec<AnyElement>,
     pub changed_files: &'a [String],
+    pub streaming_placeholder: bool,
     pub status: Option<(&'a str, Tone)>,
     pub timestamp: Option<&'a str>,
     pub copy_text: Option<&'a str>,
@@ -92,6 +93,7 @@ impl<'a> Message<'a> {
             images: Vec::new(),
             processes: Vec::new(),
             changed_files: &[],
+            streaming_placeholder: false,
             status: None,
             timestamp: None,
             copy_text: None,
@@ -113,6 +115,8 @@ impl<'a> Message<'a> {
             && self.format.is_none()
             && self.header.is_none()
             && self.status.is_none()
+            && !self.streaming_placeholder
+            && self.content.is_some_and(|text| !text.trim().is_empty())
             && self.directions.is_empty()
             && self.quote.is_none()
             && self.images.is_empty()
@@ -141,20 +145,23 @@ impl<'a> Message<'a> {
         }
 
         let body = if self.collapsed {
-            self.collapsed_preview.or(self.content).map(|preview| {
-                div()
-                    .id("message-preview")
-                    .focusable()
-                    .role(Role::Label)
-                    .aria_value(preview.to_owned())
-                    .w_full()
-                    .min_w_0()
-                    .line_clamp(self.preview_lines)
-                    .text_ellipsis()
-                    .child(SelectableText::new("message-preview", preview.to_owned()))
-                    .test_text(preview.to_owned())
-                    .into_any_element()
-            })
+            self.collapsed_preview
+                .or(self.content)
+                .filter(|text| !text.trim().is_empty())
+                .map(|preview| {
+                    div()
+                        .id("message-preview")
+                        .focusable()
+                        .role(Role::Label)
+                        .aria_value(preview.to_owned())
+                        .w_full()
+                        .min_w_0()
+                        .line_clamp(self.preview_lines)
+                        .text_ellipsis()
+                        .child(SelectableText::new("message-preview", preview.to_owned()))
+                        .test_text(preview.to_owned())
+                        .into_any_element()
+                })
         } else {
             self.content
                 .filter(|text| !text.trim().is_empty())
@@ -236,6 +243,42 @@ impl<'a> Message<'a> {
                     .truncate()
                     .text_color(palette.text_secondary)
             });
+        let shell = v_flex()
+            .group("chat-message-body")
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .children(heading)
+            .children(directions);
+        let tags =
+            (!self.tags.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(self.tags));
+        let show_images = !self.images.is_empty()
+            && (!self.collapsed || (compact && self.role == ChatMessageRole::User));
+        let show_files = !self.collapsed && !self.changed_files.is_empty();
+        let has_body = self.quote.is_some()
+            || (!self.collapsed && !self.processes.is_empty())
+            || body.is_some()
+            || show_images
+            || show_files;
+        let status = self.status.or(self
+            .streaming_placeholder
+            .then_some(("正在思考…", Tone::Muted)));
+        let footer = (!self.actions.is_empty()).then(|| {
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .min_w_0()
+                .w_full()
+                .when(user_bubble, |row| row.justify_end())
+                .when(self.hover_actions, |row| {
+                    row.invisible()
+                        .group_hover("chat-message-body", |row| row.visible())
+                })
+                .children(self.actions)
+        });
+        if !has_body && status.is_none() {
+            return shell.children(footer).children(tags);
+        }
         let content = v_flex()
             .min_w_0()
             .debug_selector(|| "chat-message-body".into())
@@ -307,12 +350,10 @@ impl<'a> Message<'a> {
             }))
             .when(!self.collapsed, |el| el.children(self.processes))
             .children(body)
-            .when(
-                !self.images.is_empty()
-                    && (!self.collapsed || (compact && self.role == ChatMessageRole::User)),
-                |el| el.child(h_flex().flex_wrap().gap_2().children(self.images)),
-            )
-            .when(!self.collapsed && !self.changed_files.is_empty(), |el| {
+            .when(show_images, |el| {
+                el.child(h_flex().flex_wrap().gap_2().children(self.images))
+            })
+            .when(show_files, |el| {
                 el.child(changed_files(
                     self.changed_files,
                     self.workspace,
@@ -322,34 +363,23 @@ impl<'a> Message<'a> {
                     cx,
                 ))
             })
-            .children(self.status.map(|(text, tone)| {
-                Label::new(text.to_owned()).mt_3().text_sm().text_color(
-                    super::super::plugin::tone_color(Some(tone.as_str()), cx)
-                        .unwrap_or(palette.text_secondary),
-                )
-            }));
-        let footer = (!self.actions.is_empty()).then(|| {
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .min_w_0()
-                .w_full()
-                .when(user_bubble, |row| row.justify_end())
-                .when(self.hover_actions, |row| {
-                    row.invisible()
-                        .group_hover("chat-message-body", |row| row.visible())
-                })
-                .children(self.actions)
-        });
-        let shell = v_flex()
-            .group("chat-message-body")
-            .w_full()
-            .min_w_0()
-            .gap(px(6.))
-            .children(heading)
-            .children(directions);
-        let tags =
-            (!self.tags.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(self.tags));
+            .when_some(status, |el, (text, tone)| {
+                let color = super::super::plugin::tone_color(Some(tone.as_str()), cx)
+                    .unwrap_or(palette.text_secondary);
+                if self.streaming_placeholder {
+                    el.child(
+                        thinking_indicator(text, color, cx)
+                            .debug_selector(|| "chat-message-thinking".into()),
+                    )
+                } else {
+                    el.child(
+                        Label::new(text.to_owned())
+                            .when(has_body, |label| label.mt_3())
+                            .text_sm()
+                            .text_color(color),
+                    )
+                }
+            });
         if user_bubble {
             shell
                 .items_end()
@@ -397,10 +427,28 @@ impl<'a> Message<'a> {
                 )
                 .children(footer)
                 .children(tags)
+        } else if self.hover_actions {
+            shell.child(content).children(footer).children(tags)
         } else {
             shell.child(content.children(footer)).children(tags)
         }
     }
+}
+
+pub(in crate::ui) fn thinking_indicator(text: &str, color: Hsla, cx: &App) -> Div {
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(super::super::motion::running_dot(
+            Palette::current(cx).accent,
+            cx,
+        ))
+        .child(super::super::motion::shimmer_text(
+            text.to_owned().into(),
+            StyleRefinement::default().text_sm().text_color(color),
+            color,
+            cx,
+        ))
 }
 
 pub(in crate::ui) fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {

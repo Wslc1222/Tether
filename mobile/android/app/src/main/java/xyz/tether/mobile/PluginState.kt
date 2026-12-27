@@ -42,6 +42,7 @@ data class PluginSummary(
     val webview: JsonObject? = null,
     @SerialName("view_context") val viewContext: PluginViewContext? = null,
     @SerialName("right_panel_width") val panelWidth: Int? = null,
+    @SerialName("panel_header") val panelHeader: Boolean = true,
     @SerialName("popover_header") val popoverHeader: Boolean = true,
     @SerialName("popover_size") val popoverSize: String? = null,
     @SerialName("rail_badge") val railBadge: JsonObject? = null,

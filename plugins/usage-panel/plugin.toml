@@ -9,6 +9,7 @@ subscribe = ["sessions", "usage", "runners", "accounts", "workspaces", "focus"]
 slots = ["popover", "right_panel", "command_tab"]
 popover_size = "md"
 popover_header = false
+panel_header = false
 
 [entries]
 composer_footer = true

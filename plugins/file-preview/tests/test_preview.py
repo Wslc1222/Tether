@@ -346,6 +346,7 @@ class PreviewTests(unittest.TestCase):
         self.assertIn('scope = "context"', top)
         self.assertIn('requires = ["workspace"]', top)
         self.assertIn('surfaces = ["card", "panel", "tab"]', top)
+        self.assertNotIn("panel_header = false", top)
 
     def test_popover_card_empty_and_with_recent_files(self):
         plugin = Plugin()
@@ -359,6 +360,8 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(hero["node_style"]["border_color"], "$border.highlight")
         self.assertEqual(hero["node_style"]["gradient"]["from"], "$surface.island")
         self.assertEqual(hero["node_style"]["gradient"]["to"], "$tint.soft")
+        ws_title = hero["children"][0]["children"][1]
+        self.assertEqual(ws_title["node_style"], {"flex_grow": 1, "min_width": 0})
         self.assertIn("向下拉横条进入完整 WebView 预览", json.dumps(empty_card, ensure_ascii=False))
 
         paths = [self.put(f"f{i}.py", "x" * (i + 10)) for i in range(5)]

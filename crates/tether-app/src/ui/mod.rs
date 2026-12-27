@@ -1337,15 +1337,6 @@ impl TetherWindow {
         px(GAP + RAIL_WIDTH + self.sidebar_extent())
     }
 
-    fn popover_can_dock(&self, window: &Window, width: Pixels) -> bool {
-        window.viewport_size().width
-            >= Self::popover_docking_threshold(self.left_chrome_width(), width)
-    }
-
-    fn popover_docking_threshold(left_chrome: Pixels, width: Pixels) -> Pixels {
-        left_chrome + width + px(MIN_MAIN_WIDTH + GAP * 2.)
-    }
-
     fn panel_limit(&self, window: &Window) -> f32 {
         let available = f32::from(window.viewport_size().width - self.left_chrome_width()) - GAP;
         (available * 0.60).floor().clamp(260., 600.)
@@ -1577,14 +1568,7 @@ impl TetherWindow {
         .into()
     }
 
-    fn chrome(&self, tools: Option<Div>, cx: &Context<Self>) -> Div {
-        let p = Palette::current(cx);
-        let collapsed = self.sidebar_hidden();
-        let (icon, label) = if collapsed {
-            (AppIcon::PanelLeftOpen, "展开侧栏")
-        } else {
-            (AppIcon::PanelLeftClose, "收起侧栏")
-        };
+    fn chrome(&self, tools: Option<Div>) -> Div {
         h_flex()
             .h(px(CHROME_TOP))
             .flex_shrink_0()
@@ -1606,23 +1590,18 @@ impl TetherWindow {
                             .size(px(22.))
                             .rounded(px(7.))
                             .justify_center()
-                            .bg(p.accent)
+                            .bg(linear_gradient(
+                                135.,
+                                linear_color_stop(rgb(0x29364a), 0.),
+                                linear_color_stop(rgb(0x121724), 1.),
+                            ))
                             .child(
-                                Icon::new(AppIcon::Layers)
-                                    .size(px(14.))
-                                    .text_color(p.accent_foreground),
+                                Icon::new(AppIcon::TetherLogo)
+                                    .size(px(17.))
+                                    .text_color(rgb(0x8ff2de)),
                             ),
                     )
                     .child(Label::new("Tether").text_size(px(13.)).font_semibold()),
-            )
-            .child(
-                div()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                    .child(
-                        icon_button("toggle-sidebar", icon, label)
-                            .debug_selector(|| "toggle-sidebar".into())
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
-                    ),
             )
             .child(div().flex_1().min_w(px(20.)))
             .children(tools.map(|row| {
@@ -2130,7 +2109,6 @@ impl Render for TetherWindow {
         .then(|| {
             let panel = self
                 .plugin_panel(overlay_panel, window, cx)
-                .pl(px(5.))
                 .overflow_hidden()
                 .h_full()
                 .bg(palette.island_bg);
@@ -2562,12 +2540,9 @@ impl Render for TetherWindow {
             });
         let root = root
             .relative()
-            .child(
-                self.chrome(tools, cx)
-                    .when(overlay_mode && show_panel, |bar| {
-                        bar.mr(panel_width + px(GAP * 2.))
-                    }),
-            )
+            .child(self.chrome(tools).when(overlay_mode && show_panel, |bar| {
+                bar.mr(panel_width + px(GAP * 2.))
+            }))
             .child(
                 h_flex()
                     .flex_1()

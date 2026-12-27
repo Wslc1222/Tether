@@ -47,6 +47,8 @@ pub struct PluginManifest {
     pub popover_size: PopoverSize,
     #[serde(default = "default_popover_header")]
     pub popover_header: bool,
+    #[serde(default = "default_panel_header")]
+    pub panel_header: bool,
     #[serde(default)]
     pub settings_section_position: SettingsSectionPosition,
     #[serde(default)]
@@ -89,6 +91,10 @@ impl PluginWebViewSpec {
 }
 
 fn default_popover_header() -> bool {
+    true
+}
+
+fn default_panel_header() -> bool {
     true
 }
 

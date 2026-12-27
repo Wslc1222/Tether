@@ -46,13 +46,13 @@ pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
     })
 }
 
-const DEFAULT_POPOVER_WIDTH: f32 = 288.;
+const BUSINESS_POPOVER_WIDTH: f32 = 340.;
 
 impl PluginCard {
-    fn popover_width(&self) -> Pixels {
+    fn system_popover_width(&self) -> Pixels {
         px(match self.snapshot.manifest.popover_size {
             PopoverSize::Sm => 260.,
-            PopoverSize::Md => DEFAULT_POPOVER_WIDTH,
+            PopoverSize::Md => 288.,
             PopoverSize::Lg => 340.,
         })
     }
@@ -101,6 +101,11 @@ impl TetherWindow {
                     .and_then(|c| c.snapshot.view_context.as_ref())
                     .is_some_and(|focus| !focus.runner_ids.is_empty()),
             })
+    }
+
+    fn popover_can_dock(window: &Window, left_chrome: Pixels) -> bool {
+        window.viewport_size().width
+            >= left_chrome + px(BUSINESS_POPOVER_WIDTH + MIN_MAIN_WIDTH + GAP * 2.)
     }
 
     fn overlay_only(action: &HeaderActionSpec) -> bool {
@@ -622,15 +627,14 @@ impl TetherWindow {
         let mut available = window.viewport_size().width - self.left_chrome_width();
         if self.plugin_panel_visible(window) {
             available -= self.right_panel_width(window) + px(GAP);
-        } else if let Some(card) = self
+        } else if self
             .plugins
             .right
             .popover
             .as_ref()
-            .filter(|p| p.docked)
-            .and_then(|p| self.plugins.cards.get(&p.plugin_id))
+            .is_some_and(|p| p.docked)
         {
-            available -= card.popover_width() + px(GAP * 2.);
+            available -= px(BUSINESS_POPOVER_WIDTH + GAP * 2.);
         }
         let show_hint = available >= px(MIN_MAIN_WIDTH);
         (show_hint || !items.is_empty()).then(|| {
@@ -782,7 +786,7 @@ impl TetherWindow {
         {
             return true;
         }
-        let docked = !system && self.popover_can_dock(window, card.popover_width());
+        let docked = !system && Self::popover_can_dock(window, self.left_chrome_width());
         let popover = PluginPopoverState {
             plugin_id: plugin.into(),
             action_id: action_id.into(),
@@ -1314,25 +1318,12 @@ impl TetherWindow {
         }) {
             self.close_plugin_popover(cx);
         }
-        let viewport_width = window.viewport_size().width;
-        let left_chrome = self.left_chrome_width();
-        let cards = &self.plugins.cards;
-        let can_dock = |plugin: &String| {
-            viewport_width
-                >= Self::popover_docking_threshold(left_chrome, cards[plugin].popover_width())
+        let left_chrome = if self.automatic_popovers().next().is_some() {
+            self.left_chrome_width()
+        } else {
+            px(RAIL_WIDTH + SIDEBAR_WIDTH + GAP)
         };
-        let dockable = {
-            let mut actions = self.automatic_popovers().peekable();
-            if actions.peek().is_some() {
-                actions.any(|(plugin, _)| can_dock(plugin))
-            } else {
-                viewport_width
-                    >= Self::popover_docking_threshold(
-                        px(RAIL_WIDTH + SIDEBAR_WIDTH + GAP),
-                        px(DEFAULT_POPOVER_WIDTH),
-                    )
-            }
-        };
+        let dockable = Self::popover_can_dock(window, left_chrome);
         // 旧 v3 将窗口重新拉宽视作恢复所有视图自动展开的显式操作。
         if self.plugins.right.was_dockable.replace(dockable) == Some(false) && dockable {
             for state in self.plugins.right.views.values_mut() {
@@ -1364,20 +1355,17 @@ impl TetherWindow {
         let remembered = state.last_entry.clone();
         let remembered = remembered.as_ref();
         // 同优先级保留插件 ID 和清单顺序。首次进入主视图先展示它自己的私有浮卡。
-        let preferred = self
-            .automatic_popovers()
-            .filter(|(plugin, _)| can_dock(plugin))
-            .min_by_key(|(plugin, action)| {
-                if remembered.is_some_and(|(id, key)| id == *plugin && key == &action.id) {
-                    0
-                } else if matches!(&self.view, View::Plugin(owner) if owner == *plugin)
-                    && action.requires.is_empty()
-                {
-                    1
-                } else {
-                    2
-                }
-            });
+        let preferred = self.automatic_popovers().min_by_key(|(plugin, action)| {
+            if remembered.is_some_and(|(id, key)| id == *plugin && key == &action.id) {
+                0
+            } else if matches!(&self.view, View::Plugin(owner) if owner == *plugin)
+                && action.requires.is_empty()
+            {
+                1
+            } else {
+                2
+            }
+        });
         if let Some((plugin, action)) = preferred {
             let (plugin, action) = (plugin.clone(), action.id.clone());
             self.activate_plugin_header_action(&plugin, &action, true, window, cx);
@@ -1546,13 +1534,17 @@ impl TetherWindow {
         let popover = self.popover_layer(system)?;
         let plugin = popover.plugin_id.clone();
         let action_id = popover.action_id.clone();
-        let width = self.plugins.cards.get(&plugin)?.popover_width();
+        let width = if system {
+            self.plugins.cards.get(&plugin)?.system_popover_width()
+        } else {
+            px(BUSINESS_POPOVER_WIDTH)
+        };
         let overlay_id = if system {
             "plugin-system-popover"
         } else {
             "plugin-popover"
         };
-        let docked = !system && self.popover_can_dock(window, width);
+        let docked = !system && Self::popover_can_dock(window, self.left_chrome_width());
         let progressive = !system
             && (self.promoted_entry(SurfaceMode::Panel).is_some()
                 || self.promoted_entry(SurfaceMode::Tab).is_some());
@@ -1971,7 +1963,7 @@ impl TetherWindow {
                         .system_popover
                         .as_ref()
                         .and_then(|p| self.plugins.cards.get(&p.plugin_id))
-                        .map(|card| px(RAIL_WIDTH) + card.popover_width());
+                        .map(|card| px(RAIL_WIDTH) + card.system_popover_width());
                     let view = cx.weak_entity();
                     let window_cx = window.to_async(cx);
                     let dispatch = std::rc::Rc::new(

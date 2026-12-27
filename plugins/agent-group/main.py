@@ -85,8 +85,7 @@ class AgentGroupPlugin:
         self.visible = False
         self.slot_visibility = {}
         self.group_query = ""
-        self.archive_query = ""
-        self.archive_limit = TOPICS_PAGE_SIZE
+        self.archive = HistoryView()
         self.relay_page = 0
         self.canvas_page = 0
         self.decision_picks = {}
@@ -393,8 +392,7 @@ class AgentGroupPlugin:
             if self.modal_kind is not None:
                 self.reset_modal()
                 self.rpc("ui.set_modal", {"open": False})
-            self.archive_query = ""
-            self.archive_limit = TOPICS_PAGE_SIZE
+            self.archive = HistoryView()
             self.relay_page = 0
             self.canvas_page = 0
             self.decision_picks.clear()
@@ -501,6 +499,7 @@ class AgentGroupPlugin:
                         topic_states[topic["id"]] = tone
                 if item["id"] == self.group_id:
                     topics = item_topics
+        rules = self.settings | group["rules"] if group else self.settings
         executions, member_states = [], {}
         topic_id = self.topic_id
         if group:
@@ -614,7 +613,7 @@ class AgentGroupPlugin:
                 composer_revision=self.composer_revision, composer_initial_value=self.composer_initial_value,
                 reply_to=reply_to,
                 recipient_name=execution_name(recipient, recipient_slot) if recipient else None,
-                reply_target=reply_target, recipient_busy=self.composer_busy, follow_up_mode=self.settings["follow_up_mode"],
+                reply_target=reply_target, recipient_busy=self.composer_busy, follow_up_mode=rules["follow_up_mode"],
                 referenced_messages=references, expanded_messages=self.expanded_messages,
                 earlier_count=earlier_count, has_later=self.before_id is not None,
                 reading_revision=self.reading_revision,
@@ -657,9 +656,26 @@ class AgentGroupPlugin:
             self.send_render("ui.render", {"slot": "main_view", "root": main})
             self.dirty_slots.remove("main_view")
         events = self.store.collaboration_events(topic_id) if group and filters else []
-        archives = []
-        if group and any(entry == "view_options" and slot != "popover" for slot, entry in surfaces.items()):
-            archives = self.store.archived_topics(self.group_id, self.archive_query.strip(), self.archive_limit + 1)
+        archive_body, archive_count = [], 0
+        show_history = surfaces.get("command_tab") == "view_options" or (
+            surfaces.get("right_panel") == "view_options" and not self.member_filter
+            and not (group and self.view_mode == "main" and group["lead_member_id"])
+        )
+        if group and (show_history or (panel_visible and self.panel_tab == "settings")):
+            archive_count = self.store.archived_topic_count(self.group_id)
+        if group and show_history:
+            archive = self.archive
+            if archive.topic_id:
+                topic = self.store.get_topic(archive.topic_id)
+                archive_body = ui.build_archive_page(group, topic, archive.anchor_id, *self.history_page(archive))
+            else:
+                query = archive.query.strip()
+                senders = self.store.history_member_names(self.group_id)
+                if archive.mode == "topics":
+                    archives = self.store.archived_topics(self.group_id, query, archive.topic_limit + 1)
+                else:
+                    archives = self.store.archive_messages(self.group_id, query, archive.sender, archive.topic_limit + 1)
+                archive_body = ui.build_archive_list(group, archive, archives, senders, archive_count)
         if group and surfaces:
             for key in queued_keys:
                 state = member_states.setdefault(key, {})
@@ -674,8 +690,8 @@ class AgentGroupPlugin:
                 state = member_states.setdefault(key, {})
                 if state.get("status", "idle") == "idle" and message["status"] == "failed":
                     state.update(status="failed", status_hint="失败")
-                if not state.get("session_id"):
-                    state["session_id"] = message["session_id"]
+                # 重置后仍可查看历史会话，但不能用历史消息恢复当前绑定。
+                state["history_session_id"] = message["session_id"]
             # 并发成员的概览显示最需关注的槽位，明细仍按槽位独立呈现。
             priority = {"waiting": 4, "running": 3, "queued": 2, "failed": 1}
             for member in members:
@@ -687,24 +703,23 @@ class AgentGroupPlugin:
                 if candidates:
                     member_states[mid] = max(candidates, key=lambda state: (
                         priority.get(state.get("status"), 0), state.get("context_percent") or 0,
+                        bool(state.get("session_id")), bool(state.get("history_session_id")),
                     ))
         for slot, entry in surfaces.items():
             if entry == "view_options":
                 root = ui.build_view_options(
                     group, members, member_states, events, self.view_mode, self.member_filter, surface=slot,
-                    threshold=self.settings["context_warn_percent"], archives=archives, query=self.archive_query,
-                    archive_limit=self.archive_limit, relay_page=self.relay_page, canvas_page=self.canvas_page,
+                    threshold=rules["context_warn_percent"], archive=archive_body, runners=self.runners,
+                    relay_page=self.relay_page, canvas_page=self.canvas_page,
                 )
-            elif slot == "popover":
-                root = ui.build_members_card(group, members, member_states)
             else:
                 root = ui.build_right_panel(
                     group, members, workspaces=self.workspaces, runners=self.runners,
                     member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
-                    group_settings=self.panel_group_settings, revision=self.panel_revision,
-                    context_warn_percent=self.settings["context_warn_percent"],
-                    executions=executions, templates=templates,
-                    topic_count=len(self.store.list_topics(self.group_id)) if group and self.panel_tab == "settings" else 0,
+                    group_settings=rules | self.panel_group_settings, revision=self.panel_revision,
+                    context_warn_percent=rules["context_warn_percent"],
+                    templates=templates,
+                    archive_count=archive_count,
                 )
             self.send_render("ui.render", {"slot": slot, "root": root})
             self.dirty_slots.remove(slot)
@@ -713,6 +728,29 @@ class AgentGroupPlugin:
             self.send_render("ui.render", {"slot": "modal", "root": modal})
         elif self.modal_kind == "history" and (sidebar or "modal" in self.dirty_slots):
             self.render_history()
+
+    def history_page(self, history):
+        group_id, topic_id = self.group_id, history.topic_id
+        if history.anchor_id is not None:
+            anchor = self.store.get_message(history.anchor_id)
+            older = self.store.list_messages(group_id, before_id=anchor["id"], limit=4, latest=True, topic_id=topic_id)
+            newer = self.store.list_messages(group_id, after_id=anchor["id"], limit=4, topic_id=topic_id)
+            # 保证命中消息始终保留，并优先保留紧邻的前后文。
+            _, _, budget = self._slice_page([anchor])
+            older, _, older_budget = self._slice_page(older, remaining_bytes=budget // 2, allow_empty=True)
+            newer_budget = budget - (budget // 2 - older_budget)
+            newer, _, _ = self._slice_page(newer[::-1], remaining_bytes=newer_budget, allow_empty=True)
+            messages = [*older, anchor, *reversed(newer)]
+        elif history.after_id is not None:
+            newer = self.store.list_messages(group_id, after_id=history.after_id, limit=PAGE_SIZE, topic_id=topic_id)
+            page, _, _ = self._slice_page(newer[::-1])
+            messages = page[::-1]
+        else:
+            page = self.store.list_messages(group_id, before_id=history.before_id, limit=PAGE_SIZE, latest=True, topic_id=topic_id)
+            messages, _, _ = self._slice_page(page)
+        earlier = self.store.count_messages(group_id, before_id=messages[0]["id"], topic_id=topic_id) if messages else 0
+        later = self.store.count_messages(group_id, after_id=messages[-1]["id"], topic_id=topic_id) if messages else 0
+        return messages, earlier, later
 
     def render_history(self):
         self.dirty_slots.discard("modal")
@@ -739,26 +777,7 @@ class AgentGroupPlugin:
                 has_more_results=history.search_offset + len(entries) < total,
             )
         else:
-            topic_id = topic["id"]
-            if history.anchor_id is not None:
-                anchor = self.store.get_message(history.anchor_id)
-                older = self.store.list_messages(group_id, before_id=anchor["id"], limit=4, latest=True, topic_id=topic_id)
-                newer = self.store.list_messages(group_id, after_id=anchor["id"], limit=4, topic_id=topic_id)
-                # 保证命中消息始终保留，并优先保留紧邻的前后文。
-                _, _, budget = self._slice_page([anchor])
-                older, _, older_budget = self._slice_page(older, remaining_bytes=budget // 2, allow_empty=True)
-                newer_budget = budget - (budget // 2 - older_budget)
-                newer, _, _ = self._slice_page(newer[::-1], remaining_bytes=newer_budget, allow_empty=True)
-                messages = [*older, anchor, *reversed(newer)]
-            elif history.after_id is not None:
-                newer = self.store.list_messages(group_id, after_id=history.after_id, limit=PAGE_SIZE, topic_id=topic_id)
-                page, _, _ = self._slice_page(newer[::-1])
-                messages = page[::-1]
-            else:
-                page = self.store.list_messages(group_id, before_id=history.before_id, limit=PAGE_SIZE, latest=True, topic_id=topic_id)
-                messages, _, _ = self._slice_page(page)
-            earlier = self.store.count_messages(group_id, before_id=messages[0]["id"], topic_id=topic_id) if messages else 0
-            later = self.store.count_messages(group_id, after_id=messages[-1]["id"], topic_id=topic_id) if messages else 0
+            messages, earlier, later = self.history_page(history)
             references = {
                 reply_id: self.store.get_message(reply_id)
                 for reply_id in {message["reply_to_msg_id"] for message in messages} - {None}
@@ -811,7 +830,9 @@ class AgentGroupPlugin:
             if group is not None:
                 self.send_render("ui.render_patch", {
                     "slot": "main_view", "key": "composer-actions",
-                    "node": ui.build_composer_send_actions(group, self.composer_busy, self.settings["follow_up_mode"]),
+                    "node": ui.build_composer_send_actions(
+                        group, self.composer_busy, group["rules"].get("follow_up_mode", self.settings["follow_up_mode"]),
+                    ),
                 })
         if self.patch_ids and self.clock() >= self.next_patch_at:
             self.next_patch_at = self.clock() + PATCH_INTERVAL
@@ -1113,7 +1134,23 @@ class AgentGroupPlugin:
                 raise ValueError("请选择可用的工作区")
             if self.store.group_session_ids(group_id):
                 raise ValueError("已创建成员会话的群聊无法更换工作区")
-        self.store.update_group(group_id, name=inputs["gs_name"], workspace_id=workspace_id)
+        rules = group["rules"].copy()
+        if "follow_up_mode" in settings:
+            rules["follow_up_mode"] = settings["follow_up_mode"]
+        for key, minimum, maximum, label in (
+            ("context_warn_percent", 50, 95, "上下文预警阈值须为 50 到 95 的整数"),
+            ("watchdog_idle_seconds", 30, None, "看门狗超时须为至少 30 秒的整数"),
+        ):
+            value = inputs[f"gs_{key}"].strip()
+            if not value.isdecimal():
+                raise ValueError(label)
+            number = int(value)
+            if number == self.settings[key] and key not in rules:
+                continue
+            if number < minimum or (maximum is not None and number > maximum):
+                raise ValueError(label)
+            rules[key] = number
+        self.store.update_group(group_id, name=inputs["gs_name"], workspace_id=workspace_id, rules=rules)
         self.sync_session_tags()
         mcp.register_resources(self)
         self.toast("群设置已保存", "success")
@@ -1236,7 +1273,24 @@ class AgentGroupPlugin:
         action = params["action_id"]
         slot = params.get("slot")
         payload = params.get("payload") or {}
-        if action in ("view_options", "members"):
+        if action == "close_right_panel" and slot == "right_panel":
+            self.rpc("ui.set_right_panel", {"open": False})
+        elif action == "members":
+            target_group_id = self.group_id
+            if payload.get("group_id", target_group_id) != target_group_id:
+                return
+
+            def toggle_members(ok, result, _error):
+                if self.group_id != target_group_id:
+                    return
+                surface = result.get("right_surface") if ok else None
+                visible = (surface and surface.get("plugin_id") == "agent-group"
+                           and surface.get("entry_id") == "members" and surface.get("mode") == "panel"
+                           and surface.get("visible"))
+                self.set_surface("members", not visible, "panel")
+
+            self.rpc("app.get_state", {}, toggle_members)
+        elif action == "view_options":
             if slot == "header_tools":
                 if payload.get("group_id", self.group_id) != self.group_id:
                     return
@@ -1262,7 +1316,7 @@ class AgentGroupPlugin:
 
                     self.rpc("app.get_state", {}, open_from_state)
             # 宿主入口已完成切换，不能再反向开关一次。
-            elif slot in self.surfaces and (slot != "command_tab" or action == "view_options"):
+            elif slot in self.surfaces:
                 self.surfaces[slot] = action
                 self.dirty_slots.update((slot, "header_tools"))
         elif action == "reorder_topics" and slot == "main_header" and self.group_id:
@@ -1388,16 +1442,34 @@ class AgentGroupPlugin:
                 return
             if action == "expand_surface":
                 entry = payload["entry_id"]
-                if self.surfaces.get(slot) == entry:
+                if entry == "view_options" and self.surfaces.get(slot) == entry:
                     self.set_surface(entry, True, "tab" if slot == "right_panel" else "panel")
                 return
-            elif action == f"archive_search:{group_id}":
-                self.archive_query = payload["value"]
-                self.archive_limit = TOPICS_PAGE_SIZE
+            elif action in (f"archive_search:{group_id}", "archive_mode", "archive_sender", "archive_clear"):
+                if action == "archive_mode":
+                    if payload["value"] not in ("topics", "search"):
+                        return
+                    self.archive.mode = payload["value"]
+                elif action == "archive_sender":
+                    self.archive.sender = payload["value"]
+                    self.archive.mode = "search"
+                else:
+                    self.archive.query = "" if action == "archive_clear" else payload["value"]
+                self.archive.topic_limit = TOPICS_PAGE_SIZE
+                self.dirty_slots.update(("right_panel", "command_tab"))
+                return
+            elif action in ("archive_back", "archive_earlier", "archive_later"):
+                if payload.get("target_topic_id") != self.archive.topic_id:
+                    return
+                if action == "archive_back":
+                    self.archive.topic_id = None
+                self.archive.anchor_id = None
+                self.archive.before_id = payload["cursor"] if action == "archive_earlier" else None
+                self.archive.after_id = payload["cursor"] if action == "archive_later" else None
                 self.dirty_slots.update(("right_panel", "command_tab"))
                 return
             elif action == "more_archives":
-                self.archive_limit += TOPICS_PAGE_SIZE
+                self.archive.topic_limit += TOPICS_PAGE_SIZE
                 self.dirty_slots.update(("right_panel", "command_tab"))
                 return
             elif action == "canvas_page" and slot == "popover":
@@ -1466,7 +1538,11 @@ class AgentGroupPlugin:
                         self.open_template_form(member=member)
                         self.open_templates_modal()
                     elif action == "reset_member":
-                        self.orchestrator.reset_member(member["id"], payload.get("instance_slot"), topic_id=topic_id)
+                        slot_index = payload.get("instance_slot")
+                        for execution in self.orchestrator.group_executions(group_id, [member], topic_id=topic_id):
+                            index = execution.get("instance_slot")
+                            if execution["session_id"] and (slot_index is None or slot_index == index):
+                                self.orchestrator.reset_member(member["id"], index, topic_id=topic_id)
                     else:
                         def remove(_values):
                             current = self.store.get_member(member["id"])
@@ -1500,24 +1576,42 @@ class AgentGroupPlugin:
                 form.update({key: template[key] for key in MEMBER_CONFIG_FIELDS}, display_name=template["name"])
                 form.pop("multi_limit", None)
                 self.panel_revision += 1
-            elif action == "open_history":
+            elif action in ("open_history", "restore_archive"):
+                # topic_id 是发起操作的当前话题。检索结果可指向本群的其他话题。
+                target_id = payload.get("target_topic_id")
+                if target_id:
+                    target = self.store.get_topic(target_id)
+                    if not target or target["group_id"] != group_id:
+                        return
+                if action == "restore_archive":
+                    if target_id and target["status"] == "archived":
+                        self.store.reopen_topic(group_id, target_id)
+                        self.select_group(group_id, target_id)
+                        if slot == "command_tab":
+                            self.set_surface("view_options", True, "panel")
+                    return
+                anchor = payload.get("msg_id")
+                if anchor:
+                    target_id = target_id or topic_id
+                    message = self.store.get_message(anchor)
+                    if not message or message["topic_id"] != target_id:
+                        return
+                if payload.get("target_topic_id"):
+                    self.archive.topic_id = target_id
+                    self.archive.anchor_id = anchor
+                    self.archive.before_id = self.archive.after_id = None
+                    self.dirty_slots.update(("right_panel", "command_tab"))
+                    return
                 group = self.store.get_group(group_id)
                 self.modal_template_form = None
-                archive_id = payload.get("archive_id")
-                anchor = payload.get("msg_id")
-                if archive_id:
-                    archive = self.store.get_topic(archive_id)
-                    if not archive or archive["group_id"] != group_id:
-                        return
-                if anchor:
-                    message = self.store.get_message(anchor)
-                    if not message or message["topic_id"] != topic_id:
-                        return
-                self.history = HistoryView(topic_id=topic_id if anchor else archive_id, anchor_id=anchor)
+                self.history = HistoryView(topic_id=target_id, anchor_id=anchor)
                 self.history_revision += 1
                 self.open_modal("history", f"聊天记录 · {group['name']}", "lg")
                 self.dirty_slots.add("modal")
                 return
+            elif action == "gs_follow_up_mode" and self.panel_tab == "settings":
+                if payload["value"] in ("steer", "queue"):
+                    self.panel_group_settings["follow_up_mode"] = payload["value"]
             elif action == "gs_workspace" and self.panel_tab == "settings":
                 self.panel_group_settings["workspace_id"] = payload["value"]
             elif action == "save_group_settings" and self.panel_tab == "settings":
@@ -1725,7 +1819,7 @@ class AgentGroupPlugin:
             elif event == "ui.surface_changed":
                 slot = {"card": "popover", "panel": "right_panel", "tab": "command_tab"}.get(params["mode"])
                 entry = params["entry_id"]
-                if slot and (entry == "view_options" or (entry == "members" and slot != "command_tab")):
+                if slot and (entry == "view_options" or (entry == "members" and slot == "right_panel")):
                     if params["visible"]:
                         self.surfaces[slot] = entry
                         self.dirty_slots.update(("header_tools", slot))

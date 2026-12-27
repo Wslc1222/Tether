@@ -670,7 +670,7 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
 }
 
 #[test]
-fn popover_header_defaults_to_visible_and_accepts_only_booleans() {
+fn surface_headers_default_to_visible_and_accept_only_booleans() {
     let schema = serde_json::from_str(include_str!(
         "../../../schemas/plugin-manifest-v3.schema.json"
     ))
@@ -678,20 +678,25 @@ fn popover_header_defaults_to_visible_and_accepts_only_booleans() {
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     let mut manifest = json!({
         "protocol_version":3, "id":"card", "name":"卡片", "version":"1.0.0", "entry":"python3 main.py",
-        "slots":["popover"],
+        "slots":["popover","right_panel"],
         "entries":{"header_actions":[{"id":"show","mode":"popover","icon":"list","label":"显示"}]}
     });
     for (header, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
         if let Some(header) = header {
             manifest["popover_header"] = json!(header);
+            manifest["panel_header"] = json!(header);
         }
         validator.validate(&manifest).unwrap();
         let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
         assert_eq!(parsed.popover_header, expected);
+        assert_eq!(parsed.panel_header, expected);
     }
-    manifest["popover_header"] = json!("false");
-    assert!(!validator.is_valid(&manifest));
-    assert!(serde_json::from_value::<PluginManifest>(manifest).is_err());
+    for field in ["popover_header", "panel_header"] {
+        let mut invalid = manifest.clone();
+        invalid[field] = json!("false");
+        assert!(!validator.is_valid(&invalid));
+        assert!(serde_json::from_value::<PluginManifest>(invalid).is_err());
+    }
 }
 
 #[test]

@@ -1250,7 +1250,10 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(seg["action_id"], "overview.category")
         self.assertEqual(seg["selected"], "all")
         self.assertEqual([opt["value"] for opt in seg["options"]], ["all", "modified", "added", "other"])
-        self.assertIn("已删除 1", [opt["label"] for opt in seg["options"]])
+        self.assertEqual(
+            [opt["label"] for opt in seg["options"]],
+            ["全部 7", "修改 1", "新增 5", "已删除 1"],
+        )
 
         # 全部 7 项（1 M + 5 ? + 1 D）分 2 页，每页最多 4 个文件微卡。
         rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]

@@ -29,8 +29,9 @@
     "description": {"type": "string"},
     "icon": {"type": "string"},
     "settings_section_position": {"enum": ["top", "bottom"], "default": "bottom"},
+    "panel_header": {"type": "boolean", "default": true, "description": "显示宿主右侧面板标题与关闭按钮。设为 false 时由插件提供标题、关闭入口与内部滚动区。"},
     "popover_header": {"type": "boolean", "default": true, "description": "显示宿主浮卡标题和关闭按钮。设为 false 时由插件提供首行。"},
-    "popover_size": {"enum": ["sm", "md", "lg"], "description": "浮卡宽度分别为 260、288 和 340px。"},
+    "popover_size": {"enum": ["sm", "md", "lg"], "description": "桌面系统浮卡宽度分别为 260、288 和 340px。右侧业务浮卡统一为 340px。"},
     "right_panel_width": {"type": "integer", "minimum": 280, "maximum": 720, "default": 280},
     "entries": {
       "type": "object",

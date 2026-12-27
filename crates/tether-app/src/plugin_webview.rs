@@ -291,6 +291,10 @@ impl PluginWebViewHost {
         }
     }
 
+    pub(crate) fn document_ready(&self) -> bool {
+        self.document_loaded && self.document.is_some() && !self.failed
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
@@ -771,6 +775,9 @@ define_class!(
                     host.reset_guard();
                     host.document = None;
                     host.document_loaded = false;
+                    if let Some(redraw) = &host.redraw {
+                        redraw();
+                    }
                 }
             }
         }
@@ -788,6 +795,9 @@ define_class!(
                 {
                     host.document_loaded = true;
                     host.flush_loading_events();
+                    if let Some(redraw) = &host.redraw {
+                        redraw();
+                    }
                 }
             }
         }

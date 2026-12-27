@@ -205,9 +205,6 @@ pub(super) struct CommandTab {
 }
 
 #[derive(Clone)]
-struct ResizeRightPanel;
-
-#[derive(Clone)]
 pub(super) struct PluginPopoverState {
     pub(super) plugin_id: String,
     action_id: String,
@@ -1152,6 +1149,11 @@ slots = ["right_panel"]
         let webview = card
             .as_ref()
             .is_some_and(|card| card.snapshot.manifest.webview_owns(PluginSlot::RightPanel));
+        let custom_header = self.startup_error.is_none()
+            && self.plugins.error.is_none()
+            && card.as_ref().is_some_and(|card| {
+                card.running() && card.snapshot.enabled && !card.snapshot.manifest.panel_header
+            });
         let content = if webview {
             id.map(|id| {
                 self.plugin_surface(&id, PluginSlot::RightPanel, window, cx)
@@ -1161,7 +1163,7 @@ slots = ["right_panel"]
             card.and_then(|card| {
                 card.render_slot(
                     PluginSlot::RightPanel,
-                    false,
+                    custom_header,
                     workspace.as_deref(),
                     &self.state,
                     &self.thumbnails,
@@ -1173,10 +1175,19 @@ slots = ["right_panel"]
                 )
             })
         };
-        let panel_toast = self
+        let web_mounted = self
             .plugin_webview_target()
-            .filter(|(_, slot)| *slot == PluginSlot::RightPanel)
-            .and_then(|_| self.toast_element(true, window, cx));
+            .is_some_and(|(_, slot)| slot == PluginSlot::RightPanel);
+        let panel_toast = web_mounted
+            .then(|| self.toast_element(true, window, cx))
+            .flatten();
+        // WebView 的加载提示也是一个元素，须等页面就绪后再交给插件提供关闭入口。
+        #[cfg(target_os = "macos")]
+        let web_ready = web_mounted && self.plugin_webview.borrow().document_ready();
+        #[cfg(not(target_os = "macos"))]
+        let web_ready = false;
+        let show_header =
+            !custom_header || content.is_none() || (webview && !web_ready) || panel_toast.is_some();
         let palette = Palette::current(cx);
         v_flex()
             .id("plugin-right-panel")
@@ -1184,46 +1195,48 @@ slots = ["right_panel"]
             .relative()
             .w(self.right_panel_width(window))
             .flex_shrink_0()
-            .child(
-                h_flex()
-                    .debug_selector(|| "plugin-panel-header".into())
-                    // 浮层从窗口顶部开始，跨过内侧描边与全局顶栏对齐。
-                    .when(overlay, |header| header.mt(px(-1.)))
-                    .h(px(CHROME_TOP))
-                    .flex_shrink_0()
-                    .gap_1()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(palette.hairline)
-                    .child(
-                        Label::new(title)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_medium(),
-                    )
-                    .children(
-                        panel_toast
-                            .map(|toast| toast.debug_selector(|| "plugin-panel-toast".into())),
-                    )
-                    .child(
-                        icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
-                            .debug_selector(|| "close-plugin-panel".into())
-                            .size(px(22.))
-                            .text_color(palette.text_secondary)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.dismiss_visible_panel(cx);
-                            })),
-                    ),
-            )
+            .when(show_header, |panel| {
+                panel.child(
+                    h_flex()
+                        .debug_selector(|| "plugin-panel-header".into())
+                        // 浮层从窗口顶部开始，跨过内侧描边与全局顶栏对齐。
+                        .when(overlay, |header| header.mt(px(-1.)))
+                        .h(px(CHROME_TOP))
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_2()
+                        .border_b_1()
+                        .border_color(palette.hairline)
+                        .child(
+                            Label::new(title)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_medium(),
+                        )
+                        .children(
+                            panel_toast
+                                .map(|toast| toast.debug_selector(|| "plugin-panel-toast".into())),
+                        )
+                        .child(
+                            icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
+                                .debug_selector(|| "close-plugin-panel".into())
+                                .size(px(22.))
+                                .text_color(palette.text_secondary)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.dismiss_visible_panel(cx);
+                                })),
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .id("plugin-content")
                     .flex_1()
                     .min_h_0()
                     .when_else(
-                        webview,
+                        webview || !show_header,
                         |el| el.overflow_hidden(),
                         |el| {
                             el.p_3()
@@ -1239,30 +1252,6 @@ slots = ["right_panel"]
                     })),
             )
             .children(self.surface_handle(tether_plugins::SurfaceMode::Panel, window, cx))
-            .child(
-                div()
-                    .id("resize-plugin-panel")
-                    .debug_selector(|| "resize-plugin-panel".into())
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(5.))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .on_drag(ResizeRightPanel, |_, _, _, cx| cx.new(|_| Empty))
-                    .on_drag_move(cx.listener(
-                        |view, event: &DragMoveEvent<ResizeRightPanel>, window, cx| {
-                            if let Some(id) = view.plugins.visible_panel_id().map(str::to_owned) {
-                                let width = view.clamp_panel_width(
-                                    window.viewport_size().width - event.event.position.x,
-                                    window,
-                                );
-                                view.plugins.panel_widths.insert(id, width);
-                                cx.notify();
-                            }
-                        },
-                    )),
-            )
     }
 
     fn plugin_slot_menu_open(&self, slot: PluginSlot, plugin: &str) -> bool {

@@ -63,7 +63,8 @@ async fn remote_summary_reports_background_view_context_and_invalidation() {
         "owner",
         r#"
 popover_header=false
-slots=["main_view"]
+panel_header=false
+slots=["main_view","right_panel"]
 [entries.rail]
 icon="blocks"
 label="项目"
@@ -103,6 +104,7 @@ context_actions=true
             .unwrap();
         assert_eq!(summary["view_context"], expected);
         assert_eq!(summary["popover_header"], false);
+        assert_eq!(summary["panel_header"], false);
         let event = events(&reply, "plugins.changed")
             .find(|e| e["plugin_id"] == "owner" && e["change"] == change)
             .unwrap();

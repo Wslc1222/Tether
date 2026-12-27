@@ -16,8 +16,8 @@ use tether_core::{
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    ActionScope, BridgeFuture, DialogSpec, HostBridge, MainLayout, ModalSize, PluginAppState,
-    PluginHost, PluginSlot,
+    ActionScope, BridgeFuture, DialogSpec, HeaderActionMode, HostBridge, MainLayout, ModalSize,
+    PluginAppState, PluginHost, PluginSlot,
     PluginSlot::{HeaderTools, LeftSidebar, MainHeader, MainView, Modal, Popover, RightPanel},
     PluginState, RpcFrame, SetModalParams, SetSurfaceParams, SurfaceMode, UiNode,
 };
@@ -84,7 +84,9 @@ impl HostBridge for AppBridge {
                 let entry = request.entry_id.as_deref().unwrap();
                 let mode = request.mode.unwrap();
                 assert!(matches!(entry, "members" | "view_options"));
-                assert!(matches!(mode, SurfaceMode::Card | SurfaceMode::Panel));
+                if entry == "members" {
+                    assert_eq!(mode, SurfaceMode::Panel);
+                }
                 let host = self.host.get().unwrap().upgrade().unwrap();
                 let mut calls = self.surface_calls.lock().unwrap();
                 if let Some(previous) = calls.last().filter(|p| p.open) {
@@ -357,6 +359,8 @@ impl AgentGroup {
         let actions = &original.manifest.entries.header_actions;
         assert_eq!(actions.len(), 2);
         assert_eq!(actions[1].id, "members");
+        assert_eq!(actions[1].mode, HeaderActionMode::Action);
+        assert!(!original.manifest.panel_header);
         for action in actions {
             assert_eq!(action.scope, Some(ActionScope::ViewLocal));
             assert_eq!(
@@ -364,7 +368,7 @@ impl AgentGroup {
                 Some(if action.id == "view_options" {
                     [SurfaceMode::Card, SurfaceMode::Panel, SurfaceMode::Tab].as_slice()
                 } else {
-                    [SurfaceMode::Card, SurfaceMode::Panel].as_slice()
+                    [SurfaceMode::Panel].as_slice()
                 }),
                 "{}",
                 action.id
@@ -989,6 +993,15 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             if let Some(node) = node {
                 serde_json::from_value::<UiNode>(node.clone())
                     .unwrap_or_else(|err| panic!("宿主无法解析 UI 节点：{err}\n{node}"));
+                if frame["method"] == "ui.render" && frame["params"]["slot"] == "right_panel" {
+                    assert_eq!(node["grow"], true);
+                    let children = node["children"].as_array().unwrap();
+                    let close = action(&children[0], "close_right_panel").unwrap();
+                    assert_eq!(close["icon_only"], true);
+                    assert_eq!(children[1]["kind"], "divider");
+                    assert_eq!(children[2]["kind"], "scroll");
+                    assert_eq!(children[2]["grow"], true);
+                }
                 assert!(
                     find_node(node, &|button| {
                         button["kind"] == "button"
@@ -1270,6 +1283,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(header["wrap"], false);
     let overview = action(&tools, "members").unwrap();
     assert_eq!(overview["right_panel_trigger"], true);
+    assert_ne!(overview["popover_trigger"], true);
     assert_eq!(overview["padding_x"], "sm");
     assert_eq!(overview["padding_y"], "xs");
     let avatars = &overview["children"][0];
@@ -1288,21 +1302,13 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(timeline["anchor_key"], format!("group:{group_id}:{topic}"));
     assert!(timeline.get("max_width").is_none());
     group.click_from("members", HeaderTools, None).await;
-    use SurfaceMode::{Card, Panel};
+    use SurfaceMode::Panel;
     group
         .expect_member_surfaces(&[(Panel, true), (Panel, false)])
         .await;
     group.click_from("members", HeaderTools, None).await;
     group
-        .expect_member_surfaces(&[(Panel, true), (Panel, false), (Card, true)])
-        .await;
-    let compact = group
-        .wait_view(Popover, |view| keyed(view, "members-card").is_some())
-        .await;
-    assert!(find_node(&compact, &|node| node["kind"] == "scroll").is_none());
-    group.click_from("expand_surface", Popover, None).await;
-    group
-        .expect_member_surfaces(&[(Panel, true), (Panel, false), (Card, true), (Panel, true)])
+        .expect_member_surfaces(&[(Panel, true), (Panel, false), (Panel, true)])
         .await;
 
     let panel = group.select_panel("switch_panel_tab", "settings").await;
@@ -1316,8 +1322,8 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     );
     assert!(has_text(settings, "历史话题与记录"));
     for (id, label) in [
-        ("save_group_settings", "保存更改"),
-        ("archive_group", "归档群聊"),
+        ("save_group_settings", "保存群聊设置"),
+        ("archive_group", "归档此群聊"),
     ] {
         let button = action(settings, id).unwrap();
         assert_eq!(button["label"], label);
@@ -1328,7 +1334,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         .click_from(
             "save_group_settings",
             RightPanel,
-            Some(json!({"gs_name": renamed})),
+            Some(json!({"gs_name": renamed, "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90"})),
         )
         .await;
     group
@@ -1338,6 +1344,19 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         .await;
     let saved = group.group_state(&group_id).await;
     assert_eq!(saved["group"]["name"], renamed);
+    assert_eq!(
+        keyed(settings, "gs_follow_up_mode").unwrap()["selected"],
+        "steer"
+    );
+    let updated = group
+        .wait_view(RightPanel, |view| {
+            keyed(view, "gs_context_warn_percent").is_some_and(|node| node["value"] == "80")
+        })
+        .await;
+    assert_eq!(
+        keyed(&updated, "gs_watchdog_idle_seconds").unwrap()["value"],
+        "90"
+    );
     assert_eq!(saved["group"]["description"], "");
 
     let composer = keyed(&view, "composer_input").unwrap();
@@ -1603,6 +1622,13 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     let a_session = a.request.session_id.clone();
     group.wait_view(HeaderTools, topic_running).await;
     group.no_turn().await;
+
+    let matches_turn = |node: &Value| node["source_turn"]["request_id"] == a.request.request_id;
+    let pending = group
+        .wait_main(|view| find_node(view, &matches_turn).is_some())
+        .await;
+    let empty = find_node(&pending, &matches_turn).unwrap();
+    assert!(empty["content"].is_null() && empty["status_detail"].is_null());
 
     a.delta("已读发布");
     group.wait_main(|view| has_text(view, "已读发布")).await;
@@ -2790,6 +2816,10 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         let row = keyed(&panel, &format!("panel-instance-{member_id}#{slot}")).unwrap();
         let chip = keyed(filters, &format!("filter-member-{member_id}#{slot}")).unwrap();
         assert_eq!(
+            action(row, "open_session").unwrap()["payload"]["session_id"],
+            session.as_str()
+        );
+        assert_eq!(
             action(row, "stop_member").unwrap()["payload"],
             chip["payload"]
         );
@@ -2967,8 +2997,28 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
         current_topic
     );
 
+    let canvas = group.open_filters().await;
+    let archive_key = format!("archive-{}", old_topic.as_str().unwrap());
+    let card = keyed(&canvas, &archive_key).unwrap();
+    assert!(has_text(card, "@成员 A 旧话题任务"));
+    let restore = action(card, "restore_archive").unwrap();
+    assert_eq!(restore["payload"]["topic_id"], current_topic);
+    assert_eq!(restore["payload"]["target_topic_id"], old_topic);
+    group
+        .click_node(action(card, "open_history").unwrap(), RightPanel, None)
+        .await;
+    let browser = group
+        .wait_view(RightPanel, |view| action(view, "archive_back").is_some())
+        .await;
+    assert!(has_text(&browser, "旧话题历史回复"));
+    assert!(action(&browser, "reply").is_none());
+    assert_eq!(
+        group.group_state(&group_id).await["group"]["topic_id"],
+        current_topic
+    );
+    group.click_from("members", HeaderTools, None).await;
     let settings = group.select_panel("switch_panel_tab", "settings").await;
-    assert!(has_text(&settings, "共 2 个话题"));
+    assert!(has_text(&settings, "共 1 个归档"));
     group.click_from("open_history", RightPanel, None).await;
     let archived_key = format!("history-topic-{}", old_topic.as_str().unwrap());
     let history = group

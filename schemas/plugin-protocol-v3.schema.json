@@ -2332,6 +2332,7 @@
         "view_context": {"anyOf": [{"$ref": "#/$defs/FocusContext"}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
         "settings_section_position": {"enum": ["top", "bottom"], "default": "bottom"},
+        "panel_header": {"type": "boolean", "default": true},
         "popover_header": {"type": "boolean", "default": true},
         "popover_size": {"enum": ["sm", "md", "lg"]},
         "rail_badge": {"anyOf": [{"$ref": "#/$defs/RemoteBadge"}, {"type": "null"}]},

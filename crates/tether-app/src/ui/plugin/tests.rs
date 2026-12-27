@@ -1397,6 +1397,7 @@ version = "1.0"
 protocol_version = 3
 entry = "python3 main.py"
 slots = ["popover", "right_panel"]
+panel_header = false
 [entries]
 composer_footer = true
 [[entries.header_actions]]
@@ -1491,12 +1492,56 @@ label = "打开"
     assert_eq!(footer.size.height, px(22.));
     assert!(visual.debug_bounds("plugin-panel-header").is_some());
 
+    assert!(visual.debug_bounds("close-plugin-panel").is_some());
+    // panel_header=false 仅在有可用内容时将整块高度交给插件。
+    for (state, fallback) in [
+        (PluginState::Running, false),
+        (
+            PluginState::Crashed {
+                message: "退出".into(),
+            },
+            true,
+        ),
+        (PluginState::Running, false),
+    ] {
+        handle
+            .update(&mut visual, |view, _, cx| {
+                let snapshot =
+                    Arc::make_mut(&mut view.plugins.cards.get_mut("sample").unwrap().snapshot);
+                snapshot.state = state;
+                snapshot.views.insert(PluginSlot::RightPanel, serde_json::from_value(json!({
+                "kind":"column", "grow":true, "children":[
+                    {"kind":"text","value":"自绘标题"},
+                    {"kind":"scroll","grow":true,"children":[{"kind":"text","value":"面板内容"}]}
+                ]
+            })).unwrap());
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        assert_eq!(
+            visual.debug_bounds("plugin-panel-header").is_some(),
+            fallback
+        );
+        assert_eq!(
+            visual.debug_bounds("close-plugin-panel").is_some(),
+            fallback
+        );
+        assert!(visual.debug_bounds("panel-resize").is_some());
+        if !fallback {
+            let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+            let scroll = visual.debug_bounds("plugin-node:scroll").unwrap();
+            assert!((scroll.bottom() - panel.bottom()).abs() <= px(1.));
+            assert!((scroll.left() - panel.left()).abs() <= px(1.));
+        }
+    }
+
     click(&mut visual, "plugin-status-item:sample:context");
     draw(&mut visual);
     visual.executor().advance_clock(Duration::from_millis(200));
     draw(&mut visual);
     let popover = visual.debug_bounds("plugin-popover").unwrap();
-    assert_eq!(popover.size.width, px(288.));
+    assert_eq!(popover.size.width, px(340.));
     let main = visual.debug_bounds("main-island").unwrap();
     assert_eq!(popover.bottom(), main.bottom() - px(1. + crate::ui::GAP));
     assert_eq!(popover.right(), main.right() - px(1. + crate::ui::GAP));
@@ -1638,7 +1683,7 @@ fn popover_docks_responsively_and_switches_only_by_explicit_actions(cx: &mut Tes
         fs::create_dir(&plugin).unwrap();
         let composer_footer = id == "first";
         let header = if id == "last" {
-            "popover_header = false"
+            "popover_header = false\npopover_size = 'lg'"
         } else {
             ""
         };
@@ -1718,7 +1763,7 @@ for line in sys.stdin:
     }
     let threshold = px(crate::ui::RAIL_WIDTH
         + crate::ui::SIDEBAR_WIDTH
-        + 288.
+        + 340.
         + 3. * crate::ui::GAP
         + 640.
         + 2.);
@@ -1816,6 +1861,11 @@ for line in sys.stdin:
     assert!(visual.debug_bounds("plugin-popover-header").is_none());
     assert!(visual.debug_bounds("close-plugin-popover").is_none());
     assert_docked(&mut visual, "last", "notes");
+    // 临界宽度下从默认 md 切换至 lg，主列与浮卡左沿必须保持原位。
+    assert_eq!(visual.debug_bounds("composer").unwrap(), composer);
+    let notes = visual.debug_bounds("plugin-popover").unwrap();
+    assert_eq!(notes.left(), dock.left());
+    assert_eq!(notes.size.width, px(340.));
     let close_notes = |visual: &mut VisualTestContext| {
         plugin_call(
             handle,
@@ -2126,7 +2176,7 @@ for line in sys.stdin:
     }
     let threshold = px(crate::ui::RAIL_WIDTH
         + crate::ui::SIDEBAR_WIDTH
-        + 288.
+        + 340.
         + 3. * crate::ui::GAP
         + 640.
         + 2.);
@@ -5583,7 +5633,7 @@ for line in sys.stdin:
     wait_for_plugin_text(&mut visual, "选择回传 0");
     let panel = visual.debug_bounds("plugin-right-panel").unwrap();
     let capsule = visual.debug_bounds("model-picker").unwrap();
-    assert_eq!(capsule.size.width, panel.size.width - px(2. + 5. + 24.));
+    assert_eq!(capsule.size.width, panel.size.width - px(2. + 24.));
     click(&mut visual, "model-picker");
     let popup = visual.debug_bounds("model-picker-menu").unwrap();
     let models = visual.debug_bounds("model-picker-models").unwrap();
@@ -6299,6 +6349,303 @@ hide_host_header = true
         );
         assert!(input.bottom() <= submit.top(), "输入框伸入问答提交栏");
     }
+}
+
+#[gpui_kit::test]
+fn chat_message_only_shows_thinking_for_the_current_empty_turn(cx: &mut TestAppContext) {
+    use tether_core::{RuntimeEvent, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("chat");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="chat"
+name="对话"
+version="1"
+entry="python3 main.py"
+slots=["main_view"]
+[entries.rail]
+icon="file"
+label="对话"
+target="main_view"
+"#,
+    )
+    .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime.register_runner(Arc::new(SettingsRunner));
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "settings-runner",
+            SessionOrigin::Local,
+            "来源",
+            None,
+            None,
+        )
+        .unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        runtime.clone(),
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut snapshot = host.snapshot("chat").unwrap();
+    snapshot.state = PluginState::Running;
+    let event = |id: &str, request: &str, kind| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: id.into(),
+            session_id: session.id.clone(),
+            request_id: Some(request.into()),
+            timestamp_ms: 1,
+            kind,
+        })
+    };
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1000.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugin("chat".into()), false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.select(&runtime, &session.id).unwrap();
+        view.state.active_mut().unwrap().session.status = SessionStatus::Running;
+        for request in ["old", "live"] {
+            view.state
+                .apply_event(
+                    &runtime,
+                    event(
+                        request,
+                        request,
+                        SessionEventKind::Prompt {
+                            sender: "你".into(),
+                            text: "继续".into(),
+                            images: vec![],
+                        },
+                    ),
+                    false,
+                )
+                .unwrap();
+        }
+        view.runtime = Some(runtime.clone());
+        view.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins: BTreeMap::from([("chat".into(), Arc::new(snapshot))]),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let render =
+        |visual: &mut VisualTestContext, request: &str, mut node: Value, body, thinking| {
+            node["kind"] = json!("chat_message");
+            node["role"] = json!("assistant");
+            node["card_tone"] = json!("info");
+            node["sender"] = json!({"name":"成员"});
+            node["timestamp"] = json!("11:49");
+            node["tags"] = json!([{"kind":"text","value":"消息标签"}]);
+            node["source_turn"] = json!({"session_id": session.id, "request_id": request});
+            handle
+                .update(visual, |view, _, cx| {
+                    let snapshot =
+                        Arc::make_mut(&mut view.plugins.cards.get_mut("chat").unwrap().snapshot);
+                    snapshot.views.insert(
+                        PluginSlot::MainView,
+                        serde_json::from_value(node.clone()).unwrap(),
+                    );
+                    cx.notify();
+                })
+                .unwrap();
+            draw(visual);
+            assert!(visual.debug_bounds("chat-message-header").is_some());
+            assert_eq!(
+                visual.debug_bounds("chat-message-body").is_some(),
+                body,
+                "{node}"
+            );
+            assert_eq!(
+                visual.debug_bounds("chat-message-thinking").is_some(),
+                thinking,
+                "{node}"
+            );
+        };
+    render(&mut visual, "old", json!({}), false, false);
+    wait_for_plugin_text(&mut visual, "消息标签");
+    render(&mut visual, "old", json!({"content":"  \n "}), false, false);
+    render(
+        &mut visual,
+        "live",
+        json!({"process_groups":[]}),
+        false,
+        false,
+    );
+    render(&mut visual, "live", json!({"content":"  \n "}), true, true);
+    wait_for_plugin_text(&mut visual, "正在思考…");
+    render(
+        &mut visual,
+        "live",
+        json!({"status_detail":"正在读取"}),
+        true,
+        true,
+    );
+    wait_for_plugin_text(&mut visual, "正在读取");
+    for node in [
+        json!({"images":[{"path":dir.path().join("preview.png")}]}),
+        json!({"reply_to":{"label":"上文"}}),
+        json!({"changed_files":["changed.txt"]}),
+        json!({"content":"正文"}),
+    ] {
+        render(&mut visual, "live", node, true, false);
+    }
+    render(
+        &mut visual,
+        "old",
+        json!({"actions":[{"kind":"button","label":"重试","action_id":"retry"}]}),
+        false,
+        false,
+    );
+    wait_for_plugin_text(&mut visual, "重试");
+    render(
+        &mut visual,
+        "old",
+        json!({"status_detail":"已停止"}),
+        true,
+        false,
+    );
+    let bounds = visual.debug_bounds("chat-message-body").unwrap();
+    let status = visual.update(|w, _| {
+        texts(w)
+            .into_iter()
+            .find(|t| t.text() == "已停止")
+            .unwrap()
+            .bounds()
+    });
+    assert!((bounds.center().y - status.center().y).abs() <= px(2.));
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.state
+                .apply_event(
+                    &runtime,
+                    event(
+                        "thought",
+                        "live",
+                        SessionEventKind::ThoughtDelta {
+                            text: "新思路".into(),
+                        },
+                    ),
+                    false,
+                )
+                .unwrap();
+            cx.notify();
+        })
+        .unwrap();
+    render(&mut visual, "live", json!({}), true, false);
+    render(
+        &mut visual,
+        "live",
+        json!({"status_detail":"待审批","status_tone":"warning"}),
+        true,
+        false,
+    );
+    wait_for_plugin_text(&mut visual, "待审批");
+}
+
+#[gpui_kit::test]
+fn hover_actions_stay_outside_stopped_and_empty_message_bubbles(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("messages");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "messages"
+name = "消息操作"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+target = "main_view"
+label = "消息"
+icon = "file"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json, sys
+card = {"kind":"chat_message","role":"assistant","card_tone":"info","sender":{"name":"成员"},
+        "timestamp":"11:49","status_detail":"已停止","actions_visibility":"hover","actions":[
+    {"kind":"button","label":"回复","icon":"reply","icon_only":False,"tone":"ghost","size":"xs",
+     "action_id":"reply","payload":{"group_id":"group","msg_id":1}},
+    {"kind":"button","label":"查看原会话","icon":"external-link","icon_only":False,"tone":"ghost","size":"xs",
+     "action_id":"open_session","payload":{"session_id":"source"}}
+]}
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "ui.action":
+        params = frame["params"]
+        if params["action_id"] == "reply" and params["payload"]["msg_id"] == 1:
+            del card["status_detail"]
+            card["timestamp"] = "11:50"
+        elif params["action_id"] == "open_session":
+            card["content"] = params["payload"]["session_id"]
+    elif frame.get("event") != "host.init":
+        continue
+    print(json.dumps({"event":"ui.render","params":{"slot":"main_view","root":card}}),flush=True)
+"#,
+    )
+    .unwrap();
+    let handle = start_panel_fixture(cx, dir.path(), View::Plugin("messages".into()), px(900.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "已停止");
+    let bubble = visual.debug_bounds("chat-message-body").unwrap();
+    let status = visual.update(|window, _| {
+        texts(window)
+            .into_iter()
+            .find(|item| item.text() == "已停止")
+            .unwrap()
+            .bounds()
+    });
+    assert!((bubble.center().y - status.center().y).abs() <= px(2.));
+    let hover = |visual: &mut VisualTestContext| {
+        let header = visual.debug_bounds("chat-message-header").unwrap();
+        visual.simulate_mouse_move(header.center(), None, Default::default());
+        draw(visual);
+        visual.update(|window, _| {
+            let items = snapshots(window);
+            ["回复", "查看原会话"].map(|label| {
+                items
+                    .iter()
+                    .find(|item| item.visible() && item.label() == Some(label))
+                    .unwrap()
+                    .bounds()
+            })
+        })
+    };
+    let [reply, open] = hover(&mut visual);
+    assert_eq!(visual.debug_bounds("chat-message-body"), Some(bubble));
+    assert!(reply.top() >= bubble.bottom() && open.top() >= bubble.bottom());
+    visual.simulate_mouse_move(reply.center(), None, Default::default());
+    draw(&mut visual);
+    visual.simulate_click(reply.center(), Default::default());
+    wait_for_plugin_text(&mut visual, "11:50");
+
+    let [_, open] = hover(&mut visual);
+    assert!(visual.debug_bounds("chat-message-body").is_none());
+    visual.simulate_mouse_move(open.center(), None, Default::default());
+    draw(&mut visual);
+    visual.simulate_click(open.center(), Default::default());
+    wait_for_plugin_text(&mut visual, "source");
 }
 
 #[gpui_kit::test]
@@ -7380,7 +7727,7 @@ for line in sys.stdin:
     );
     let drag = |visual: &mut VisualTestContext, x| {
         draw(visual);
-        let start = visual.debug_bounds("resize-plugin-panel").unwrap().center();
+        let start = visual.debug_bounds("panel-resize").unwrap().center();
         let end = point(px(x), start.y);
         visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
         visual.simulate_mouse_move(
@@ -7397,11 +7744,15 @@ for line in sys.stdin:
             .size
             .width
     };
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["right_panel"]["mode"],
+        "overlay"
+    );
     let limit = drag(&mut visual, 1.);
     assert!(limit > px(360.) && limit < px(720.));
     assert_eq!(drag(&mut visual, 1050.), px(260.));
     let resized = drag(&mut visual, 700.);
-    let grip = visual.debug_bounds("resize-plugin-panel").unwrap();
+    let grip = visual.debug_bounds("panel-resize").unwrap();
     assert!(
         (grip.center().x - px(700.)).abs() <= px(1.),
         "{resized:?} {grip:?}"
@@ -7423,6 +7774,10 @@ for line in sys.stdin:
             .size
             .width,
         resized
+    );
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["right_panel"]["mode"],
+        "docked"
     );
     assert_eq!(drag(&mut visual, 10.), px(600.));
     let threshold = px(crate::ui::RAIL_WIDTH
@@ -7820,6 +8175,7 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
     let mut snapshot = host.snapshot(id).unwrap();
     snapshot.enabled = true;
     snapshot.state = PluginState::Running;
+    snapshot.manifest.panel_header = false;
     let mut plain = host.snapshot("workspace-diff").unwrap();
     plain.state = PluginState::Running;
     plain.enabled = true;
@@ -9724,8 +10080,18 @@ icon="search"
         .unwrap();
         click(&mut visual, "plugin-system-action:tools:status");
         draw(&mut visual);
-        assert!(visual.debug_bounds("plugin-system-popover").is_some());
-        assert!(visual.debug_bounds("plugin-popover").is_some());
+        assert_eq!(
+            visual
+                .debug_bounds("plugin-system-popover")
+                .unwrap()
+                .size
+                .width,
+            px(288.)
+        );
+        assert_eq!(
+            visual.debug_bounds("plugin-popover").unwrap().size.width,
+            px(340.)
+        );
         assert_eq!(state(&mut visual)["popover"]["plugin_id"], "tools");
         assert_eq!(state(&mut visual)["right_surface"]["entry_id"], "people");
         visual.simulate_keystrokes("escape");
@@ -9930,6 +10296,7 @@ fn island_handles_restore_sidebar_and_reorder_equal_tabs_at_minimum_size(cx: &mu
     );
     drag(&mut visual, "sidebar-resize", -132., false);
     assert!(visual.debug_bounds("sidebar-island").is_none());
+    assert!(visual.debug_bounds("toggle-sidebar").is_none());
     assert!(visual.debug_bounds("expand-sidebar").is_some());
     let assert_selection = |v: &mut VisualTestContext| {
         assert_eq!(
