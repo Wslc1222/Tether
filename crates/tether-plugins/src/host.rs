@@ -60,6 +60,8 @@ pub struct PluginSnapshot {
     pub enabled: bool,
     pub state: PluginState,
     pub views: BTreeMap<PluginSlot, UiNode>,
+    /// 仅供宿主区分槽位快照，未进入 v3 线协议。
+    pub render_generations: BTreeMap<PluginSlot, u64>,
     pub status_items: Vec<StatusItem>,
     pub session_tags: BTreeMap<String, StatusItem>,
     pub session_notifications: BTreeMap<String, crate::SessionNotificationRoute>,
@@ -1256,6 +1258,7 @@ impl Plugin {
                         enabled,
                         state: PluginState::Stopped,
                         views: BTreeMap::new(),
+                        render_generations: BTreeMap::new(),
                         status_items: Vec::new(),
                         session_tags: BTreeMap::new(),
                         session_notifications: BTreeMap::new(),
