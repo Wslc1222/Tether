@@ -45,8 +45,7 @@ fn scripted_rpc_with_models(
     let mut input = Vec::new();
     let mut events = Vec::new();
     let result = run_rpc(
-        request,
-        models,
+        &AcpSession::new(request, models),
         &mut input,
         output,
         &RunnerControl::default(),
@@ -56,6 +55,10 @@ fn scripted_rpc_with_models(
             Ok(())
         },
     );
+    let result = result.map(|outcome| match outcome {
+        RpcOutcome::Finished(outcome) => outcome,
+        RpcOutcome::Retry(id, _) => panic!("意外请求重启会话 {id}"),
+    });
     let messages = input
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
@@ -175,8 +178,7 @@ fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
         request.model = None;
         request.thinking_level = None;
         run_rpc(
-            &request,
-            &ModelOptions::default(),
+            &AcpSession::new(&request, &ModelOptions::default()),
             RpcInput::new(input),
             output,
             &worker_control,
@@ -338,7 +340,7 @@ fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
     respond(json!({"id": 6, "result": {"stopReason": "cancelled"}}));
     assert!(matches!(
         worker.join().unwrap().unwrap(),
-        RunnerOutcome::Cancelled
+        RpcOutcome::Finished(RunnerOutcome::Cancelled)
     ));
 }
 
@@ -435,10 +437,9 @@ fn reports_effective_options_from_new_resume_and_model_selection() {
     assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(_),
-        RunnerEvent::ResolvedOptions {model: Some(previous), thinking_level: None, ..},
         RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..},
         RunnerEvent::TurnDispatched,
-    ] if previous == "active-model" && model == "new-model" && level == "low"));
+    ] if model == "new-model" && level == "low"));
 }
 
 #[test]
@@ -454,19 +455,18 @@ fn resumes_with_the_discovered_default_instead_of_the_previous_override() {
     let script = r#"
 {"id":1,"result":{}}
 {"id":2,"result":{"configOptions":[{"id":"model","currentValue":"test-model"},{"id":"thought_level","currentValue":"high"}]}}
-{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"test-model"},{"id":"thought_level","currentValue":"high"}]}}
 {"id":5,"result":{}}
 {"id":6,"result":{"stopReason":"end_turn"}}
 "#;
     let (outcome, messages, events) = scripted_rpc_with_models(&request, script, &models);
     assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
     assert_eq!(messages[1]["method"], "session/resume");
-    assert_eq!(messages[3]["method"], "session/set_config_option");
+    assert_eq!(messages[2]["method"], "session/set_config_option");
     assert_eq!(
-        messages[3]["params"],
+        messages[2]["params"],
         json!({"sessionId":"native", "configId":"thought_level", "value":"medium"})
     );
-    assert_eq!(messages[4]["method"], "session/prompt");
+    assert_eq!(messages[3]["method"], "session/prompt");
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(_),
         RunnerEvent::ResolvedOptions { thinking_level: None, .. },
@@ -777,8 +777,7 @@ fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
     let (events, received) = mpsc::channel();
     let worker = thread::spawn(move || {
         run_rpc(
-            &request,
-            &ModelOptions::default(),
+            &AcpSession::new(&request, &ModelOptions::default()),
             RpcInput::new(input),
             output,
             &worker_control,
@@ -854,7 +853,7 @@ fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
     respond(json!({"id": 6, "result": {"stopReason": "cancelled"}}));
     assert!(matches!(
         worker.join().unwrap().unwrap(),
-        RunnerOutcome::Cancelled
+        RpcOutcome::Finished(RunnerOutcome::Cancelled)
     ));
 }
 
@@ -890,8 +889,7 @@ fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
     drop(send);
     let mut updates = Vec::new();
     run_rpc(
-        &request,
-        &ModelOptions::default(),
+        &AcpSession::new(&request, &ModelOptions::default()),
         Vec::new(),
         output,
         &control,
@@ -963,4 +961,200 @@ fn normalizes_agy_input_tokens_for_both_split_and_inclusive_reports() {
         normalize_input_tokens(Some(120), Some(0), None, Some(8), Some(128)),
         Some(120)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_model_list_restarts_once_and_resumes_before_dispatch() {
+    for scenario in ["success", "missing", "legacy", "cancel"] {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = crate::runners::executable(
+            directory.path(),
+            "agy-recover",
+            r#"#!/bin/sh
+set -eu
+receive() {
+    read -r rpc || return 1
+    printf '%s\n' "$rpc" >> requests
+}
+receive
+printf '%s\n' '{"id":1,"result":{}}'
+receive
+if [ ! -f closed ] || [ "$SCENARIO" = missing ]; then
+    printf '%s\n' '{"id":2,"result":{"sessionId":"native","models":{"currentModelId":"other-low","availableModels":[]},"configOptions":[{"id":"model","options":[]}]}}'
+    receive
+    if [ "$SCENARIO" = legacy ]; then
+        printf '%s\n' '{"id":4,"error":{"code":-32601,"message":"Method not found"}}'
+        receive
+        printf '%s\n' '{"id":7,"error":{"code":-32602,"message":"Unknown model ID: test-model"}}'
+    else
+        printf '%s\n' '{"id":4,"error":{"code":-32602,"message":"Unknown model ID: test-model"}}'
+    fi
+    # 等待宿主关闭 stdin 后才允许恢复。
+    while receive; do :; done
+    touch closed
+elif [ "$SCENARIO" = legacy ]; then
+    printf '%s\n' '{"id":2,"error":{"code":-32603,"message":"Resume failed"}}'
+else
+    printf '%s\n' '{"id":2,"result":{"models":{"currentModelId":"test-model-high","availableModels":[{"modelId":"test-model-high"}]}}}'
+    receive
+    printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10}}}'
+fi
+"#,
+        );
+        let mut request = request();
+        request.workspace_path = directory.path().into();
+        request.permission_mode = PermissionMode::CliDefault;
+        request.env.insert("SCENARIO".into(), scenario.into());
+        if scenario == "missing" {
+            request.external_session_id = Some("native".into());
+        }
+        let control = RunnerControl::default();
+        let mut events = Vec::new();
+        let result = run_with_control(
+            &binary,
+            &request,
+            &ModelOptions::default(),
+            &commands::AcpCatalog::default(),
+            &control,
+            &mut |event| {
+                if scenario == "cancel" && matches!(event, RunnerEvent::ResolvedOptions { .. }) {
+                    control.cancellation().cancel();
+                }
+                events.push(event);
+                Ok(())
+            },
+        );
+        let requests: Vec<Value> = fs::read_to_string(directory.path().join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 6, "{scenario}: {requests:?}");
+        assert_eq!(
+            requests[1]["method"],
+            if scenario == "missing" {
+                "session/resume"
+            } else {
+                "session/new"
+            }
+        );
+        assert_eq!(requests[2]["params"]["configId"], "model");
+        let restart = if scenario == "legacy" { 4 } else { 3 };
+        assert_eq!(requests[restart]["method"], "initialize");
+        assert_eq!(requests[restart + 1]["method"], "session/resume");
+        assert_eq!(requests[restart + 1]["params"]["sessionId"], "native");
+        assert!(matches!(&events[0], RunnerEvent::ExternalSessionId(id) if id == "native"));
+        assert!(control.turn_ended_at.get().is_some());
+        match scenario {
+            "success" => {
+                assert!(matches!(result.unwrap(), RunnerOutcome::Completed { .. }));
+                assert_eq!(requests[5]["method"], "session/prompt");
+                assert!(matches!(&events[1..], [
+                    RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level), .. },
+                    RunnerEvent::TurnDispatched,
+                    RunnerEvent::UsageUpdated(usage)
+                ] if model == "test-model" && level == "high" && usage.model.as_ref() == Some(model)));
+            }
+            "legacy" => {
+                assert_eq!(requests[3]["method"], "session/set_model");
+                assert!(matches!(result, Err(RunnerError::Runtime(message)) if
+                    message.contains("Method not found") && message.contains("Unknown model ID") && message.contains("Resume failed")));
+            }
+            "missing" => {
+                assert!(
+                    matches!(result, Err(RunnerError::Runtime(message)) if message ==
+                    "Antigravity 未能获取可用模型列表，暂时无法选择 test-model。请稍后重试。")
+                );
+                assert_eq!(requests[5]["params"]["configId"], "model");
+                assert_eq!(events.len(), 1);
+            }
+            _ => {
+                assert!(matches!(result.unwrap(), RunnerOutcome::Cancelled));
+                assert_eq!(requests[5]["method"], "session/cancel");
+                assert!(matches!(
+                    &events[1..],
+                    [RunnerEvent::ResolvedOptions { .. }]
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn model_errors_with_a_catalog_or_after_dispatch_never_restart() {
+    let mut request = request();
+    request.permission_mode = PermissionMode::CliDefault;
+    request.external_session_id = Some("native".into());
+    for catalog in [
+        json!({"models":{"availableModels":[{"modelId":"other-high"}]}}),
+        json!({"configOptions":[{"id":"model","options":[{"value":"other"}]}]}),
+        json!({"configOptions":[{"id":"model","options":[{"group":"group","options":[{"value":"other"}]}]}]}),
+    ] {
+        let script = format!(
+            "{}\n{}\n{}",
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":catalog}),
+            json!({"id":4,"error":{"code":-32602,"message":"Unknown model ID: test-model"}})
+        );
+        let (result, messages, _) = scripted_rpc(&request, &script);
+        assert!(
+            matches!(result, Err(RunnerError::Runtime(message)) if message == "Antigravity ACP: Unknown model ID: test-model")
+        );
+        assert_eq!(messages.len(), 3);
+    }
+    let (result, messages, _) = scripted_rpc(
+        &request,
+        r#"
+{"id":1,"result":{}}
+{"id":2,"result":{}}
+{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"test-model"},{"id":"thought_level","currentValue":"high"}]}}
+{"id":6,"error":{"code":-32602,"message":"Unknown model ID: test-model"}}
+"#,
+    );
+    assert!(
+        matches!(result, Err(RunnerError::Runtime(message)) if message == "Antigravity ACP: Unknown model ID: test-model")
+    );
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[3]["method"], "session/prompt");
+}
+
+#[test]
+fn legacy_fallback_preserves_both_errors_and_rejects_unrelated_invalid_params() {
+    let mut request = request();
+    request.permission_mode = PermissionMode::CliDefault;
+    let prefix = r#"
+{"id":1,"result":{}}
+{"id":2,"result":{"sessionId":"native"}}
+"#;
+    let (result, messages, _) = scripted_rpc(
+        &request,
+        &format!(
+            r#"{prefix}
+{{"id":4,"error":{{"code":-32602,"message":"Unknown config option: model"}}}}
+{{"id":7,"error":{{"code":-32603,"message":"Model disabled"}}}}
+"#
+        ),
+    );
+    assert_eq!(messages[3]["method"], "session/set_model");
+    assert!(
+        matches!(result, Err(RunnerError::Runtime(message)) if message.contains("Unknown config option: model") && message.contains("Model disabled"))
+    );
+    for error in [
+        "Invalid model",
+        "Unknown session",
+        "session/set_config_option: Unknown session",
+        "Invalid params",
+        "Model not found",
+    ] {
+        let (result, messages, _) = scripted_rpc(
+            &request,
+            &format!(
+                "{prefix}{}",
+                json!({"id":4,"error":{"code":-32602,"message":error}})
+            ),
+        );
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(result, Err(RunnerError::Runtime(message)) if message.contains(error)));
+    }
 }

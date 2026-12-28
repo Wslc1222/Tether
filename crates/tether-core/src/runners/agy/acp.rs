@@ -41,42 +41,97 @@ pub(super) fn run_with_control(
             &["acp", "--stdio"]
         }
     };
-    let mut command = Command::new(binary);
-    command
-        .current_dir(&request.workspace_path)
-        .args(args)
-        .envs(child_proxy_environment())
-        .envs(&request.env)
-        .stdin(Stdio::piped());
-    let Some(mut process) = CliProcess::spawn(command, cancellation, CANCEL_GRACE)? else {
-        return Ok(RunnerOutcome::Cancelled);
-    };
-    let stdout = process.stdout.take().expect("已配置 stdout 管道");
-    let (send, output) = mpsc::sync_channel(32);
-    thread::Builder::new().spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if send.send(line).is_err() {
-                break;
+    let mut session = AcpSession::new(request, models);
+    let mut first_legacy_failure = None;
+    loop {
+        let mut command = Command::new(binary);
+        command
+            .current_dir(&request.workspace_path)
+            .args(args)
+            .envs(child_proxy_environment())
+            .envs(&request.env)
+            .stdin(Stdio::piped());
+        let Some(mut process) = CliProcess::spawn(command, cancellation, CANCEL_GRACE)? else {
+            control.mark_turn_ended();
+            return Ok(RunnerOutcome::Cancelled);
+        };
+        let stdout = process.stdout.take().expect("已配置 stdout 管道");
+        let (send, output) = mpsc::sync_channel(32);
+        thread::Builder::new().spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
+        let result = run_rpc(
+            &session,
+            BufWriter::new(process.stdin.as_mut().expect("已配置 stdin 管道")),
+            output,
+            control,
+            catalog,
+            emit,
+        );
+        if !matches!(result, Ok(RpcOutcome::Retry(..))) {
+            control.mark_turn_ended();
+        }
+        let exit = process.wait_for_exit(CANCEL_GRACE);
+        if cancellation.is_cancelled() {
+            control.mark_turn_ended();
+            return Ok(RunnerOutcome::Cancelled);
+        }
+        let outcome = match (result, first_legacy_failure.take()) {
+            (Err(error), Some(first)) => {
+                let detail = match error {
+                    RunnerError::Runtime(message) => message,
+                    other => other.to_string(),
+                };
+                return Err(RunnerError::Runtime(format!(
+                    "{detail}（首次尝试：{first}）"
+                )));
+            }
+            (result, _) => result?,
+        };
+        exit?;
+        match outcome {
+            RpcOutcome::Finished(outcome) => return Ok(outcome),
+            RpcOutcome::Retry(id, legacy_failure) => {
+                session.recovery_id = Some(id);
+                first_legacy_failure = legacy_failure;
             }
         }
-    })?;
-    let result = run_rpc(
-        request,
-        models,
-        BufWriter::new(process.stdin.as_mut().expect("已配置 stdin 管道")),
-        output,
-        control,
-        catalog,
-        emit,
-    );
-    control.mark_turn_ended();
-    let exit = process.wait_for_exit(CANCEL_GRACE);
-    if cancellation.is_cancelled() {
-        return Ok(RunnerOutcome::Cancelled);
+        // 首次进程已关闭 stdin 并回收。恢复同一会话，退避期间仍可取消。
+        let delay = if cfg!(test) { 2 } else { 20 };
+        for _ in 0..delay {
+            if cancellation.is_cancelled() {
+                control.mark_turn_ended();
+                return Ok(RunnerOutcome::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
-    let outcome = result?;
-    exit?;
-    Ok(outcome)
+}
+
+struct AcpSession<'a> {
+    request: &'a RunnerRequest,
+    models: &'a ModelOptions,
+    recovery_id: Option<String>,
+}
+
+impl<'a> AcpSession<'a> {
+    fn new(request: &'a RunnerRequest, models: &'a ModelOptions) -> Self {
+        Self {
+            request,
+            models,
+            recovery_id: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RpcOutcome {
+    Finished(RunnerOutcome),
+    Retry(String, Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +160,35 @@ struct RpcMessage {
 struct RpcError {
     code: i64,
     message: String,
+}
+
+impl RpcError {
+    fn requires_legacy_model(&self, reason: &str, model: &str, has_model_list: bool) -> bool {
+        // 兼容旧版对带档位完整 ID 返回的特定错误，避免泛化到任意 invalid 参数。
+        let legacy_id = !has_model_list
+            && self.code == -32603
+            && reason == "invalid model"
+            && split_model_effort(model).is_some();
+        let unsupported_config = self.code == -32601
+            || [
+                "method not found",
+                "unknown method",
+                "unsupported method",
+                "method not supported",
+                "set_config_option is not supported",
+                "unknown config option",
+                "unrecognized config option",
+                "unsupported config option",
+                "config option not found",
+                "config option not supported",
+                "config option is not supported",
+                "unknown configid",
+                "unsupported configid",
+            ]
+            .iter()
+            .any(|phrase| reason.contains(phrase));
+        unsupported_config || legacy_id
+    }
 }
 
 struct ServerRequests<'a> {
@@ -346,20 +430,19 @@ fn parse_questions(params: &Value) -> (Vec<UserQuestion>, Vec<QuestionField>) {
 }
 
 fn run_rpc(
-    request: &RunnerRequest,
-    models: &ModelOptions,
+    session: &AcpSession<'_>,
     input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
     catalog: &commands::AcpCatalog,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
-) -> Result<RunnerOutcome, RunnerError> {
+) -> Result<RpcOutcome, RunnerError> {
     let mut requests = ServerRequests {
         catalog,
         approvals: ApprovalReplies::default(),
         question: None,
     };
-    let result = drive_session(request, models, input, output, control, &mut requests, emit);
+    let result = drive_session(session, input, output, control, &mut requests, emit);
     let question = requests
         .question
         .map_or(Ok(()), |pending| pending.resolve(control, emit));
@@ -368,14 +451,15 @@ fn run_rpc(
 }
 
 fn drive_session(
-    request: &RunnerRequest,
-    models: &ModelOptions,
+    session: &AcpSession<'_>,
     mut input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
     requests: &mut ServerRequests<'_>,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
-) -> Result<RunnerOutcome, RunnerError> {
+) -> Result<RpcOutcome, RunnerError> {
+    let request = session.request;
+    let models = session.models;
     let cancellation = control.cancellation();
     let cwd = request
         .workspace_path
@@ -395,7 +479,13 @@ fn drive_session(
         }),
     )?;
 
-    let mut session_id = request.external_session_id.clone();
+    let mut session_id = session
+        .recovery_id
+        .clone()
+        .or_else(|| request.external_session_id.clone());
+    let mut has_model_list = false;
+    let mut legacy_reason = None;
+    let mut current_level = None;
     let mut available_commands = if RunnerSlashInvocation::find(&request.prompt, |_| true).is_some()
         || initial_slash_word(&request.prompt).is_some()
     {
@@ -436,11 +526,11 @@ fn drive_session(
         }
         if cancelled {
             let Some(sid) = &session_id else {
-                return Ok(RunnerOutcome::Cancelled);
+                return Ok(RpcOutcome::Finished(RunnerOutcome::Cancelled));
             };
             match cancel_deadline {
                 Some(deadline) if Instant::now() >= deadline => {
-                    return Ok(RunnerOutcome::Cancelled);
+                    return Ok(RpcOutcome::Finished(RunnerOutcome::Cancelled));
                 }
                 None => {
                     cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
@@ -596,13 +686,70 @@ fn drive_session(
                 if cancel_deadline.is_some() {
                     if pending == Request::Prompt {
                         turn.finish_usage(&message.result["usage"], emit)?;
-                        return Ok(RunnerOutcome::Cancelled);
+                        return Ok(RpcOutcome::Finished(RunnerOutcome::Cancelled));
                     }
                     continue;
                 }
                 let succeeded = message.error.is_none();
                 if let Some(error) = message.error {
                     let reason = error.message.to_ascii_lowercase();
+                    if matches!(pending, Request::Model | Request::LegacyModel) {
+                        let sid = session_id.as_deref().expect("已建立 ACP 会话");
+                        let model = model.expect("设模请求必须有目标模型");
+                        let unknown_model = reason.contains("unknown model id");
+                        if pending == Request::Model
+                            && !unknown_model
+                            && error.requires_legacy_model(&reason, model, has_model_list)
+                        {
+                            legacy_reason = Some(error.message);
+                            pending = Request::LegacyModel;
+                            send_request(
+                                &mut input,
+                                pending,
+                                "session/set_model",
+                                json!({"sessionId": sid, "modelId": model}),
+                            )?;
+                            continue;
+                        }
+                        let missing_models = !has_model_list
+                            && (unknown_model
+                                || reason.contains("failed to get model config")
+                                || reason.contains("failed to poll fetchavailablemodels"));
+                        let legacy_failure = legacy_reason.map(|first| {
+                            format!(
+                                "session/set_config_option: {first}；session/set_model: {}",
+                                error.message
+                            )
+                        });
+                        // 只有 prompt 前的设模失败可以重启，第二次失败直接报告。
+                        if missing_models && session.recovery_id.is_none() {
+                            return Ok(RpcOutcome::Retry(sid.into(), legacy_failure));
+                        }
+                        let diagnostic = if missing_models {
+                            let mut message = format!("Antigravity 未能获取可用模型列表，暂时无法选择 {model}。请稍后重试。");
+                            if let Some(detail) = legacy_failure {
+                                message.push_str(&format!("（{detail}）"));
+                            } else if [
+                                "timeout",
+                                "timed out",
+                                "connection reset",
+                                "network is unreachable",
+                                "connection refused",
+                            ]
+                            .iter()
+                            .any(|detail| reason.contains(detail))
+                            {
+                                message.push_str(&error.message);
+                            }
+                            message
+                        } else {
+                            format!(
+                                "Antigravity ACP: {}",
+                                legacy_failure.unwrap_or(error.message)
+                            )
+                        };
+                        return Err(RunnerError::Runtime(diagnostic));
+                    }
                     let unsupported = error.code == -32601
                         || [
                             "not supported",
@@ -613,19 +760,6 @@ fn drive_session(
                         ]
                         .iter()
                         .any(|phrase| reason.contains(phrase));
-                    if pending == Request::Model
-                        && (unsupported || error.code == -32602 || reason.contains("invalid"))
-                    {
-                        let sid = session_id.as_deref().expect("已建立 ACP 会话");
-                        pending = Request::LegacyModel;
-                        send_request(
-                            &mut input,
-                            pending,
-                            "session/set_model",
-                            json!({"sessionId": sid, "modelId": model}),
-                        )?;
-                        continue;
-                    }
                     if pending != Request::ThoughtLevel || !unsupported {
                         return Err(RunnerError::Runtime(format!(
                             "Antigravity ACP: {}",
@@ -659,7 +793,10 @@ fn drive_session(
                             let sid = session_id.as_deref().ok_or_else(|| {
                                 RunnerError::Runtime("Antigravity ACP 未返回会话 ID".into())
                             })?;
-                            emit(RunnerEvent::ExternalSessionId(sid.into()))?;
+                            if session.recovery_id.is_none() {
+                                emit(RunnerEvent::ExternalSessionId(sid.into()))?;
+                            }
+                            has_model_list = has_available_models(&message.result);
                             let (resolved_model, mut resolved_level) =
                                 resolved_options(&message.result, &models.model_thinking_levels);
                             turn.usage.model = resolved_model.clone();
@@ -678,20 +815,24 @@ fn drive_session(
                                         })
                                     });
                             }
-                            if default_level.is_some()
-                                || model.is_some_and(|requested| {
-                                    resolved_model.as_deref() != Some(requested)
-                                })
-                            {
-                                // 等所需的模型和档位设置完成后再回填会话配置。
-                                resolved_level = None;
-                            }
-                            if resolved_model.is_some() || resolved_level.is_some() {
-                                emit(RunnerEvent::ResolvedOptions {
-                                    model: resolved_model,
-                                    thinking_level: resolved_level,
-                                    service_tier: None,
-                                })?;
+                            // 切换模型时，旧模型的档位不能用于判断新模型是否已匹配。
+                            if model.is_none() || model == resolved_model.as_deref() {
+                                current_level = resolved_level.clone();
+                                if request
+                                    .thinking_level
+                                    .as_deref()
+                                    .or(default_level)
+                                    .is_some_and(|target| current_level.as_deref() != Some(target))
+                                {
+                                    resolved_level = None;
+                                }
+                                if resolved_model.is_some() || resolved_level.is_some() {
+                                    emit(RunnerEvent::ResolvedOptions {
+                                        model: resolved_model,
+                                        thinking_level: resolved_level,
+                                        service_tier: None,
+                                    })?;
+                                }
                             }
                             let mode = match request.permission_mode {
                                 PermissionMode::CliDefault => None,
@@ -715,9 +856,11 @@ fn drive_session(
                             let (model, thinking_level) =
                                 resolved_options(&message.result, &models.model_thinking_levels);
                             turn.usage.model = model.clone().or_else(|| request.model.clone());
-                            if default_level.is_none()
-                                && request.thinking_level.is_none()
+                            current_level = thinking_level.clone();
+                            if request.thinking_level.is_none()
                                 && thinking_level.is_some()
+                                && default_level
+                                    .is_none_or(|target| Some(target) == current_level.as_deref())
                             {
                                 emit(RunnerEvent::ResolvedOptions {
                                     model,
@@ -737,7 +880,10 @@ fn drive_session(
                         let sid = session_id.as_deref().expect("已建立 ACP 会话");
                         let has_embedded_effort = pending == Request::LegacyModel
                             && model.and_then(split_model_effort).is_some();
-                        if let (Request::Session | Request::Mode, Some(model)) = (pending, model) {
+                        if let (Request::Session | Request::Mode, Some(model)) = (
+                            pending,
+                            model.filter(|id| Some(*id) != turn.usage.model.as_deref()),
+                        ) {
                             pending = Request::Model;
                             send_request(
                                 &mut input,
@@ -749,7 +895,11 @@ fn drive_session(
                             .thinking_level
                             .as_deref()
                             .or(default_level)
-                            .filter(|_| pending != Request::ThoughtLevel && !has_embedded_effort)
+                            .filter(|level| {
+                                pending != Request::ThoughtLevel
+                                    && !has_embedded_effort
+                                    && Some(*level) != current_level.as_deref()
+                            })
                         {
                             pending = Request::ThoughtLevel;
                             send_request(
@@ -788,11 +938,13 @@ fn drive_session(
                     Request::Prompt => {
                         turn.finish_usage(&message.result["usage"], emit)?;
                         return match message.result["stopReason"].as_str() {
-                            Some("cancelled") => Ok(RunnerOutcome::Cancelled),
-                            None | Some("" | "end_turn") => Ok(RunnerOutcome::Completed {
-                                summary: turn.summary,
-                                changed_files: turn.changed_files.into_iter().collect(),
-                            }),
+                            Some("cancelled") => Ok(RpcOutcome::Finished(RunnerOutcome::Cancelled)),
+                            None | Some("" | "end_turn") => {
+                                Ok(RpcOutcome::Finished(RunnerOutcome::Completed {
+                                    summary: turn.summary,
+                                    changed_files: turn.changed_files.into_iter().collect(),
+                                }))
+                            }
                             Some(stop_reason) => {
                                 let description = match stop_reason {
                                     "refusal" | "safety" | "content_filter" => "安全策略拒绝",
@@ -823,7 +975,7 @@ fn drive_session(
         }
     }
     if cancellation.is_cancelled() {
-        Ok(RunnerOutcome::Cancelled)
+        Ok(RpcOutcome::Finished(RunnerOutcome::Cancelled))
     } else {
         Err(RunnerError::Runtime(
             "Antigravity ACP 在收到结果前结束输出".into(),
@@ -857,6 +1009,29 @@ fn prompt_text(text: &str, available_commands: &BTreeMap<String, RunnerSlashComm
     } else {
         text.into()
     }
+}
+
+fn has_available_models(result: &Value) -> bool {
+    let valid_id = |id: &Value| id.as_str().is_some_and(|id| !id.trim().is_empty());
+    result["models"]["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|model| valid_id(&model["modelId"]))
+        || result["configOptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|config| config["id"] == "model")
+            .flat_map(|config| config["options"].as_array().into_iter().flatten())
+            .any(|option| {
+                valid_id(&option["value"])
+                    || option["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|entry| valid_id(&entry["value"]))
+            })
 }
 
 fn resolved_options(
