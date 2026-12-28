@@ -726,6 +726,8 @@ struct Turn {
     thinking_summary: String,
     assistant_output: String,
     tool_calls: Vec<Value>,
+    #[serde(skip)]
+    tool_indices: std::collections::HashMap<String, usize>,
     summary: Option<String>,
     changed_files: Vec<String>,
     error: Option<String>,
@@ -743,6 +745,7 @@ impl Turn {
             thinking_summary: String::new(),
             assistant_output: String::new(),
             tool_calls: Vec::new(),
+            tool_indices: Default::default(),
             summary: None,
             changed_files: Vec::new(),
             error: None,
@@ -779,13 +782,28 @@ impl Turn {
             }
             SessionEventKind::ThoughtDelta { text } => self.thinking_summary.push_str(&text),
             SessionEventKind::AssistantDelta { text } => self.assistant_output.push_str(&text),
+            SessionEventKind::Plan { .. } => {}
             SessionEventKind::ToolCall {
                 tool_name,
                 summary,
                 ok,
+                status,
+                call_id,
+                ..
             } => {
-                self.tool_calls
-                    .push(json!({ "tool_name": tool_name, "summary": summary, "ok": ok }));
+                // 远程 Bot 仅接收摘要，绝不直接序列化本地工具详情。
+                let ok = status.map_or(ok, tether_core::ToolCallStatus::ok);
+                let item = json!({"tool_name":tool_name,"summary":summary,"ok":ok});
+                if let Some(id) = call_id.filter(|s| !s.is_empty()) {
+                    let index = *self.tool_indices.entry(id).or_insert(self.tool_calls.len());
+                    if let Some(old) = self.tool_calls.get_mut(index) {
+                        if old["ok"].is_null() || ok.is_some() {
+                            *old = item;
+                        }
+                        return;
+                    }
+                }
+                self.tool_calls.push(item);
             }
             SessionEventKind::Completed {
                 summary,

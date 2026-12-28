@@ -83,6 +83,19 @@ impl AgentRunner for MockRunner {
             service_tier: None,
         })?;
         emit(RunnerEvent::TurnDispatched)?;
+        if request.prompt == "计划测试" {
+            for entries in [
+                vec![crate::PlanEntry {
+                    content: "编译".into(),
+                    status: crate::PlanStatus::Pending,
+                    priority: None,
+                }],
+                vec![],
+                vec![],
+            ] {
+                emit(RunnerEvent::Progress(SessionEventKind::Plan { entries }))?;
+            }
+        }
         emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
             text: "检查工作区".into(),
         }))?;
@@ -93,6 +106,11 @@ impl AgentRunner for MockRunner {
             tool_name: "读取".into(),
             summary: "README.md".into(),
             ok: Some(true),
+            call_id: None,
+            kind: None,
+            status: None,
+            locations: vec![],
+            content: vec![],
         }))?;
         let (finish, ready) = mpsc::channel();
         self.0.send(Call { request, finish }).unwrap();
@@ -1746,10 +1764,36 @@ fn turn_metrics_use_dispatch_and_count_overlapping_pauses_once() {
         usage_updated: false,
         timing: TurnTiming::new(Instant::now(), None),
     };
+    active.observe_progress(&SessionEventKind::Plan { entries: vec![] }, 10);
+    assert_eq!(active.timing.first_output_at_ms, Some(10));
+    assert_eq!(active.timing.first_text_at_ms, None);
+    for (id, status, count) in [
+        ("a", "pending", 1),
+        ("a", "in_progress", 1),
+        ("a", "in_progress", 1),
+        ("b", "pending", 2),
+        ("b", "failed", 1),
+        ("a", "completed", 0),
+        ("a", "completed", 0),
+        ("a", "in_progress", 0),
+        ("c", "completed", 0),
+    ] {
+        let event:SessionEventKind=serde_json::from_value(serde_json::json!({"type":"tool_call","call_id":id,"status":status,"tool_name":"sh","summary":"同名"})).unwrap();
+        active.observe_progress(&event, 20);
+        assert_eq!(active.timing.active_ids.len(), count);
+    }
+    assert_eq!(active.timing.tool_calls, 3);
+    assert!(active.timing.pause_started_at_ms.is_none());
+    active.timing = TurnTiming::new(Instant::now(), None);
     let tool = |tool_name: &str, ok| SessionEventKind::ToolCall {
         tool_name: tool_name.into(),
         summary: String::new(),
         ok,
+        call_id: None,
+        kind: None,
+        status: None,
+        locations: vec![],
+        content: vec![],
     };
     let empty = SessionEventKind::AssistantDelta {
         text: String::new(),
@@ -3498,4 +3542,34 @@ fn session_revocation_runs_synchronously_after_deletion_outside_the_state_lock()
     assert!(rx.try_recv().is_err());
     runtime.remove_workspace(&workspace.id).unwrap();
     assert_eq!(rx.try_iter().collect::<HashSet<_>>(), HashSet::from([b, c]));
+}
+
+#[test]
+fn runner_plan_is_persisted_once_per_change_before_cancel_or_failure() {
+    let (rt, calls) = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let ws = rt.add_workspace(dir.path(), AccessMode::ReadOnly).unwrap();
+    let session = create_session(&rt, &ws.id, SessionOrigin::Local);
+    let events = rt.subscribe();
+    for status in [SessionStatus::Failed, SessionStatus::Cancelled] {
+        let id = rt.send_prompt(&session.id, "你", "计划测试").unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        if status == SessionStatus::Failed {
+            call.finish.send(Finish::Fail).unwrap();
+        } else {
+            assert!(rt.cancel_request(&id));
+        }
+        wait_status(&events, &session.id, status);
+        let sizes = rt
+            .list_session_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.request_id.as_ref() == Some(&id))
+            .filter_map(|e| match e.kind {
+                SessionEventKind::Plan { entries } => Some(entries.len()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [1, 0]);
+    }
 }

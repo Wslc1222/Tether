@@ -894,6 +894,24 @@ impl SqliteStore {
     }
 
     pub fn append_event(&self, event: &SessionEvent) -> Result<(), StoreError> {
+        // 直接导入没有运行中的 ActiveRequest；仅重放该请求。正常运行由内存预算处理。
+        if matches!(
+            event.kind,
+            SessionEventKind::ToolCall { .. } | SessionEventKind::Plan { .. }
+        ) {
+            let mut budget = crate::budget::TurnBudget::default();
+            let mut query=self.db.prepare_cached("SELECT kind FROM session_events WHERE session_id=?1 AND request_id IS ?2 ORDER BY sequence")?;
+            for row in query.query_map(params![event.session_id, event.request_id], |row| {
+                read_json(row, 0)
+            })? {
+                budget.accept(&mut row?);
+            }
+            let mut event = event.clone();
+            if !budget.accept(&mut event.kind) {
+                return Ok(());
+            }
+            return self.append_with_attachments(&event, &[]);
+        }
         self.append_with_attachments(event, &[])
     }
 

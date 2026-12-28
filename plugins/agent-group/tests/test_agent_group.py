@@ -2477,6 +2477,28 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.check_watchdog()
         self.assertEqual(len(self.watchdog_messages()), 1)
 
+    def test_watchdog_tracks_snapshots_and_plan_activity(self):
+        worker = self.member("执行")
+        self.relay.post_message(self.group_id, "@执行 开始")
+        self.accept(worker)
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
+        for call_id, status, count in (
+            ("a", "pending", 1), ("a", "in_progress", 1), ("a", "in_progress", 1),
+            ("b", "pending", 2), ("b", "failed", 1), ("a", "completed", 0),
+            ("a", "completed", 0), ("a", "in_progress", 0), ("c", "completed", 0),
+        ):
+            self.event(turn.session_id, turn.request_id, "tool_call", tool_name="sh", call_id=call_id, status=status)
+            self.assertEqual(turn.running_tools, count)
+        self.host.now = 150
+        self.event(turn.session_id, turn.request_id, "plan", entries=[])
+        self.assertEqual(turn.last_activity_at, 150)
+        self.host.now = 181
+        self.relay.check_watchdog()
+        self.assertEqual(self.watchdog_messages(), [])
+        self.host.now = 330
+        self.relay.check_watchdog()
+        self.assertIn("模型长时间没有进展", self.watchdog_messages()[0]["content"])
+
     def test_watchdog_uses_two_thresholds_and_rearms_after_activity(self):
         model, tool = self.member("模型"), self.member("工具")
         self.relay.post_message(self.group_id, "@模型 开始")
@@ -2821,6 +2843,10 @@ def walk_ui(node):
         if node.get("footer"):
             yield from walk_ui(node["footer"])
     elif node["kind"] == "chat_message":
+        for block in node["blocks"]:
+            yield block
+            if block["kind"] == "custom":
+                yield from walk_ui(block["node"])
         for child in (*node.get("actions", ()), *node.get("tags", ())):
             yield from walk_ui(child)
 
@@ -3762,7 +3788,7 @@ class ProtocolTests(unittest.TestCase):
         for turn, state, hint, expected in (
             (False, {}, None, "正在思考…"),
             (False, {}, "读取\n配置", "› 读取 配置"),
-            (True, {}, "运行工具", None),
+            (True, {}, "运行工具", "正在思考…"),
             (True, {}, "排队中", "排队中，等待当前轮次完成…"),
             (True, {"status": "waiting", "status_hint": "待回答"}, None, "待回答"),
             (False, {"status": "waiting"}, None, "等待确认…"),
@@ -3770,11 +3796,11 @@ class ProtocolTests(unittest.TestCase):
             source = {"request_id": "req", "session_id": "session"} if turn else {}
             card = ui.build_message_card({**msg, **source, "tool_hint": hint}, member_state=state)
             self.assertNotIn("content", card)
-            self.assertEqual(card.get("status_detail"), expected)
+            self.assertEqual(find_ui(card, kind="status")["detail"], expected)
             self.assertEqual("source_turn" in card, turn)
         card = ui.build_message_card({**msg, "content": "  正文\n", "tool_hint": "排队中"})
-        self.assertEqual(card["content"], "  正文\n")
-        self.assertNotIn("status_detail", card)
+        self.assertEqual(find_ui(card, key="body")["text"], "  正文\n")
+        self.assertFalse(any(b["kind"] == "status" for b in card["blocks"]))
 
     def test_members_fallback_and_mobile_toggle_current_viewport_only(self):
         for slot, mode, visible, opened in (
@@ -5147,14 +5173,14 @@ class ProtocolTests(unittest.TestCase):
         )
 
         user_card = find_ui(flow, key=f"msg-{user['id']}")
-        self.assertEqual((user_card["kind"], user_card["role"], user_card["content_format"],
-                          user_card["content"], user_card["timestamp"]),
-                         ("chat_message", "user", "plain", "请总结", "18:27"))
+        self.assertEqual((user_card["kind"], user_card["role"], find_ui(user_card, key="body")["kind"],
+                          find_ui(user_card, key="body")["text"], user_card["timestamp"]),
+                         ("chat_message", "user", "text", "请总结", "18:27"))
         self.assertNotIn("sender", user_card)
         for message, tone, timestamp in ((reply, "accent", "23:59"), (bot, "bot", "00:01")):
             card = find_ui(flow, key=f"msg-{message['id']}")
-            self.assertEqual((card["sender"]["avatar_tone"], card["timestamp"], card["content_format"],
-                              card["content"]), (tone, timestamp, "markdown", message["content"]))
+            self.assertEqual((card["sender"]["avatar_tone"], card["timestamp"], find_ui(card, key="body")["kind"],
+                              find_ui(card, key="body")["text"]), (tone, timestamp, "markdown", message["content"]))
         member_card = find_ui(flow, key=f"msg-{reply['id']}")
         self.assertEqual(member_card["sender"]["model"], "model")
         self.assertEqual(member_card["sender"]["subtitle"], "high")
@@ -5166,7 +5192,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("directions", bot_card)
         self.assertNotIn("reply_to", bot_card)
         own_reply = find_ui(flow, key=f"msg-{followup['id']}")
-        self.assertEqual(own_reply["reply_to"]["label"], "请总结")
+        self.assertEqual(find_ui(own_reply, kind="quote")["label"], "请总结")
 
         self.click(user_card, "reply")
         composer = find_ui(self.render()["main_view"], kind="chat_composer")
@@ -5403,7 +5429,7 @@ class ProtocolTests(unittest.TestCase):
         prompt = next(frame["params"]["prompt"] for frame in self.frames() if frame["method"] == "core.send_prompt")
         self.assertTrue(prompt.endswith(f"[你] {content}"))
         card = find_ui(self.render()["main_view"], kind="chat_message", role="user")
-        self.assertEqual(card["content"], content)
+        self.assertEqual(find_ui(card, key="body")["text"], content)
 
     def test_session_tag_opens_only_its_non_archived_group(self):
         store = self.plugin.store
@@ -5883,12 +5909,12 @@ class ProtocolTests(unittest.TestCase):
         ]
         self.plugin.select_group(group_id)
         main = self.render()["main_view"]
-        bodies = [find_ui(main, key=f"msg-{message['id']}")["content"] for message in messages[1:]]
+        bodies = [find_ui(find_ui(main, key=f"msg-{message['id']}"), key="body")["text"] for message in messages[1:]]
         self.assertNotIn(f"msg-{messages[0]['id']}", {node.get("key") for node in walk_ui(main)})
         self.assertEqual(bodies, [message["content"] for message in messages[1:]])
         self.click(main, "load_earlier")
         earlier = self.render()["main_view"]
-        self.assertEqual(find_ui(earlier, key=f"msg-{messages[0]['id']}")["content"], messages[0]["content"])
+        self.assertEqual(find_ui(find_ui(earlier, key=f"msg-{messages[0]['id']}"), key="body")["text"], messages[0]["content"])
 
     def test_startup_tags_exclude_sessions_deleted_while_offline(self):
         store = self.plugin.store
@@ -6296,12 +6322,12 @@ class ProtocolTests(unittest.TestCase):
             timeline = find_ui(self.render()["main_view"], kind="chat_timeline")
             self.assertTrue(find_ui(timeline, key=unloaded["id"]))
         saved_items = [item["key"] for item in timeline["items"]]
-        self.assertTrue(find_ui(timeline, content="A-13"))
+        self.assertTrue(find_ui(timeline, text="A-13"))
 
         self.plugin.select_group(group_b)
         other = find_ui(self.render()["main_view"], kind="chat_timeline")
         self.assertNotEqual(other["anchor_key"], original_key)
-        self.assertTrue(find_ui(other, content="B-01"))
+        self.assertTrue(find_ui(other, text="B-01"))
         self.plugin.select_group(group_a)
         restored = find_ui(self.render()["main_view"], kind="chat_timeline")
         self.assertEqual(restored["anchor_key"], original_key)
@@ -6311,7 +6337,7 @@ class ProtocolTests(unittest.TestCase):
         latest = find_ui(self.render()["main_view"], kind="chat_timeline")
         self.assertNotEqual(latest["anchor_key"], original_key)
         self.assertFalse(any(item.get("content") == "A-13" for item in latest["items"]))
-        self.assertTrue(find_ui(latest, content="A-33"))
+        self.assertTrue(find_ui(latest, text="A-33"))
 
     def test_switching_groups_restores_a_byte_capped_history_cursor(self):
         store = self.plugin.store
@@ -6409,7 +6435,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(message["content"], content)
             self.assertEqual(find_ui(views["main_view"], key=ui.COMPOSER_KEY)["revision"], textarea["revision"] + index)
             card = find_ui(views["main_view"], key=f'msg-{message["id"]}')
-            image, = card["images"]
+            image, = find_ui(card, kind="images")["items"]
             self.assertEqual((image["alt"], image["media_type"]), ("截图.png", "image/png"))
             self.assertEqual(image["path"], message["images"][0]["path"])
             self.assertNotIn("data_base64", image)
@@ -6485,7 +6511,7 @@ class ProtocolTests(unittest.TestCase):
         root = next(frame["params"]["root"] for frame in full_render if frame["params"].get("slot") == "main_view")
         cross_card = find_ui(root, key=f"msg-{cross['id']}")
         self.assertNotIn("directions", cross_card)
-        self.assertEqual(cross_card["reply_to"]["label"], "更早的消息")
+        self.assertEqual(find_ui(cross_card, kind="quote")["label"], "更早的消息")
         self.plugin.store.update_message(msg_id, content="初稿", tool_hint="读取文件")
         self.plugin.message_changed(group_id, msg_id)
         self.plugin.flush_render()
@@ -6598,7 +6624,7 @@ class ProtocolTests(unittest.TestCase):
                     self.click(chip, "filter_member", slot="popover")
                     main = self.render()["main_view"]
                 card_key = f"msg-{reply['id']}"
-                self.assertEqual(find_ui(main, key=card_key)["content"], "已落盘：")
+                self.assertEqual(find_ui(find_ui(main, key=card_key), key="body")["text"], "已落盘：")
                 self.slot_visible("main_view", False)
                 for index in range(12):
                     store.append_message(group_id, "user", "你", f"补充 {index}", mentions=["开发"])
@@ -6611,7 +6637,7 @@ class ProtocolTests(unittest.TestCase):
                 keys = [card.get("key") for card in cards]
                 self.assertEqual(keys.count(card_key), 1)
                 self.assertLess(keys.index("pinned-streaming-banner"), keys.index(card_key))
-                self.assertEqual(find_ui(main, key=card_key)["content"], "已落盘：内存增量")
+                self.assertEqual(find_ui(find_ui(main, key=card_key), key="body")["text"], "已落盘：内存增量")
 
     def test_timed_stream_flush_retries_when_another_connection_holds_a_write_lock(self):
         store = self.plugin.store
@@ -8295,14 +8321,14 @@ class ProtocolTests(unittest.TestCase):
         group_card = find_ui(roots["left_sidebar"], key=f"group-{group_id}")
         self.assertEqual(find_ui(group_card, value="系统：开启新话题")["kind"], "text")
         card = find_ui(roots["main_view"], key=f"msg-{separator}")
-        self.assertEqual(card["content"], "开启新话题")
+        self.assertEqual(find_ui(card, key="body")["text"], "开启新话题")
         self.assertNotIn(legacy_content, json.dumps(roots, ensure_ascii=False))
 
         store.append_message(group_id, "system", "系统", "另一条通知")
         posted, _ = self.mcp_call("post_group_message", group_id=group_id, content="已收到", reply_to_msg_id=separator)
         main = self.render()["main_view"]
         reply = find_ui(main, key=f"msg-{posted['message']['id']}")
-        self.assertEqual(reply["reply_to"]["label"], "系统 · 开启新话题")
+        self.assertEqual(find_ui(reply, kind="quote")["label"], "系统 · 开启新话题")
 
         self.mcp_call("start_new_topic", group_id=group_id)
         history = self.open_history()
@@ -8510,16 +8536,24 @@ class ProtocolTests(unittest.TestCase):
         detail = self.render()["modal"]
         for root in (main, detail):
             user_card = find_ui(root, key=f"msg-{user['id']}")
-            self.assertEqual((user_card["role"], user_card["content_format"], user_card["copy_text"]),
-                             ("user", "plain", exact))
-            for message in (image_only, member, bot):
-                self.assertNotIn("copy_text", find_ui(root, key=f"msg-{message['id']}"))
+            self.assertEqual((user_card["role"], find_ui(user_card, key="body")["kind"], user_card["copy_text"]),
+                             ("user", "text", exact))
+            self.assertNotIn("copy_text", find_ui(root, key=f"msg-{image_only['id']}"))
+            for message in (member, bot):
+                bubble = find_ui(root, key=f"msg-{message['id']}")
+                self.assertEqual(bubble["copy_text"], message["content"])
+                self.assertEqual(bubble["surface"], "elevated")
             member_card = find_ui(root, key=f"msg-{member['id']}")
             self.assertTrue(member_card["collapsed"])
+            self.assertEqual(member_card["blocks"][0], {"kind": "turn_stream", "key": "stream",
+                             "session_id": "original", "request_id": "orig-turn",
+                             "include": ["process", "plan", "changed_files"]})
+            member_card["blocks"].append({"kind": "custom", "node": {"kind": "badge", "label": "扩展"}})
+            self.assertEqual(find_ui(member_card, label="扩展")["kind"], "badge")
             self.assertEqual(member_card["source_turn"], {"session_id": "original", "request_id": "orig-turn"})
             self.assertNotIn("process_groups", member_card)
             self.assertNotIn("changed_files", member_card)
-            self.assertEqual(find_ui(root, key=f"msg-{bot['id']}")["content_format"], "markdown")
+            self.assertEqual(find_ui(find_ui(root, key=f"msg-{bot['id']}"), key="body")["kind"], "markdown")
 
         self.click(detail, "toggle_message", slot="modal")
         views = self.render()
@@ -8527,7 +8561,7 @@ class ProtocolTests(unittest.TestCase):
         detail = views["modal"]
         expanded = find_ui(detail, key=f"msg-{member['id']}")
         self.assertFalse(expanded["collapsed"])
-        self.assertEqual(expanded["content"], "长回复" * 160)
+        self.assertEqual(find_ui(expanded, key="body")["text"], "长回复" * 160)
         self.plugin.group_changed(group_id)
         main = self.render()["main_view"]
         self.assertTrue(find_ui(main, key=f"msg-{member['id']}")["collapsed"])
@@ -8639,8 +8673,8 @@ class ProtocolTests(unittest.TestCase):
         self.action(find_ui(focused, kind="chat_composer")["action_id"], value="")
         self.assertIn("当前筛选：执行者-1", find_ui(roots["header_tools"], action_id="view_options")["tooltip"])
         flow = find_ui(focused, key="chat_scroll")
-        self.assertTrue(find_ui(flow, content=dispatch["content"]))
-        self.assertTrue(find_ui(flow, content="第一行分析\n发现 1 项问题"))
+        self.assertTrue(find_ui(flow, text=dispatch["content"]))
+        self.assertTrue(find_ui(flow, text="第一行分析\n发现 1 项问题"))
         self.assertFalse(any(node.get("content") == "轨道2进展-11" for node in walk_ui(flow)))
         self.assertEqual(find_ui(focused, key=ui.COMPOSER_KEY)["placeholder"], "发给 执行者-1，输入 @ 提及成员…")
         self.action("send", group_id=group_id, inputs={ui.COMPOSER_KEY: "补充检查"})
@@ -8649,7 +8683,7 @@ class ProtocolTests(unittest.TestCase):
         filters = self.render()["right_panel"]
         self.click(find_ui(filters, key=f"filter-member-{slot_key}"), "filter_member", slot="right_panel")
         restored = self.render()["main_view"]
-        self.assertTrue(find_ui(restored, content="轨道2进展-11"))
+        self.assertTrue(find_ui(restored, text="轨道2进展-11"))
 
     def test_mainline_recap_cards_handoffs_and_waves(self):
         store = self.plugin.store
@@ -8699,9 +8733,9 @@ class ProtocolTests(unittest.TestCase):
         filters = self.open_filters()
         find_ui(find_ui(filters, key=f"filter-member-{worker['id']}"), kind="dot", tone="danger")
         for row in (dispatch, short, failed, stream):
-            self.assertEqual(find_ui(main, key=f"msg-{row['id']}")["content"], row["content"])
+            self.assertEqual(find_ui(find_ui(main, key=f"msg-{row['id']}"), key="body")["text"], row["content"])
         failed_card = find_ui(main, key=f"msg-{failed['id']}")
-        self.assertEqual((failed_card["appearance"], failed_card["status_detail"]), ("danger", failure))
+        self.assertEqual((failed_card["appearance"], find_ui(failed_card, kind="status")["detail"]), ("danger", failure))
 
         card = find_ui(main, key=f"msg-{report['id']}")
         self.assertEqual((card["appearance"], card["collapsed"]), ("compact", True))
@@ -8720,7 +8754,7 @@ class ProtocolTests(unittest.TestCase):
         self.click(card, "toggle_message")
         main = self.render()["main_view"]
         card = find_ui(main, key=f"msg-{report['id']}")
-        self.assertTrue(find_ui(card, content=long_reply))
+        self.assertTrue(find_ui(card, text=long_reply))
 
         store.update_message(stream["id"], content=long_reply + "\n继续核对")
         self.plugin.message_changed(group_id, stream["id"])

@@ -362,6 +362,7 @@ pub(crate) fn dispatch_core(
             runtime.delete_session(&p.session_id).map_err(runtime_err)?;
             Ok(json!({ "ok": true }))
         }
+        // 历史与 core.session_event 共用落盘的预算化快照，不拼接 Runner 原包、环境或凭据。
         "core.list_session_events" => {
             #[derive(Deserialize)]
             struct Params {

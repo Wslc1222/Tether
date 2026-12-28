@@ -88,10 +88,11 @@ pub struct MenuItem {
 mod chat;
 pub use chat::{
     ChatAction, ChatActionsVisibility, ChatApprovalOption, ChatComposer, ChatContentFormat,
-    ChatControl, ChatMessage, ChatMessageAppearance, ChatMessageBadge, ChatMessageImage,
-    ChatMessageQuote, ChatMessageRole, ChatMessageSender, ChatMessageTone, ChatMessageTone as Tone,
-    ChatMinimapItem, ChatProcessGroup, ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply,
-    ChatSessionTurnRef, ChatTimeline, ChatTimelinePresentation,
+    ChatControl, ChatMessage, ChatMessageAppearance, ChatMessageBadge, ChatMessageBlock,
+    ChatMessageImage, ChatMessageQuote, ChatMessageRole, ChatMessageSender, ChatMessageSurface,
+    ChatMessageTone, ChatMessageTone as Tone, ChatMinimapItem, ChatPlanEntry, ChatPlanPriority,
+    ChatPlanStatus, ChatProcessGroup, ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply,
+    ChatSessionTurnRef, ChatTimeline, ChatTimelinePresentation, TurnStreamPart,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1753,7 +1754,16 @@ impl UiNode {
 
     /// 遍历整棵声明树，包括暂未显示的标签页、折叠内容及控制卡插槽。
     pub fn visit(&self, visitor: &mut impl FnMut(&UiNode)) {
-        visitor(self);
+        self.walk(false, &mut |node, _| {
+            visitor(node);
+            true
+        });
+    }
+
+    fn walk<'a>(&'a self, custom: bool, visitor: &mut impl FnMut(&'a UiNode, bool) -> bool) {
+        if !visitor(self, custom) {
+            return;
+        }
         match self {
             Self::Box { children, .. }
             | Self::Row { children, .. }
@@ -1764,12 +1774,12 @@ impl UiNode {
             | Self::Card { children, .. }
             | Self::Section { children, .. } => {
                 for child in children {
-                    child.visit(visitor);
+                    child.walk(custom, visitor);
                 }
             }
             Self::Tabs { tabs, .. } => {
                 for child in tabs.iter().flat_map(|tab| &tab.children) {
-                    child.visit(visitor);
+                    child.walk(custom, visitor);
                 }
             }
             Self::ChatTimeline(timeline) => {
@@ -1780,12 +1790,17 @@ impl UiNode {
                     .chain(&timeline.footer)
                     .chain(timeline.empty_state.as_deref())
                 {
-                    child.visit(visitor);
+                    child.walk(custom, visitor);
                 }
             }
             Self::ChatMessage(message) => {
+                for block in message.blocks.iter().flatten() {
+                    if let ChatMessageBlock::Custom { node } = block {
+                        node.walk(true, visitor);
+                    }
+                }
                 for child in message.actions.iter().chain(&message.tags) {
-                    child.visit(visitor);
+                    child.walk(custom, visitor);
                 }
             }
             Self::ChatComposer(composer) => {
@@ -1797,11 +1812,160 @@ impl UiNode {
                     .chain(&composer.trailing_actions)
                     .chain(composer.footer.as_deref())
                 {
-                    child.visit(visitor);
+                    child.walk(custom, visitor);
                 }
             }
             _ => {}
         }
+    }
+
+    /// 虚拟替换目标子树，使校验看到补丁生效后的祖先和兄弟节点，无需复制整页。
+    pub(crate) fn validate_render(
+        &self,
+        patch: Option<(&str, &UiNode)>,
+    ) -> Result<(), &'static str> {
+        let mut error = None;
+        let mut keys = std::collections::HashMap::new();
+        let mut check = |node: &UiNode, custom: bool| {
+            if custom
+                && !matches!(
+                    node,
+                    Self::Box { .. }
+                        | Self::Row { .. }
+                        | Self::Column { .. }
+                        | Self::Grid { .. }
+                        | Self::Card { .. }
+                        | Self::Section { .. }
+                        | Self::Collapsible { .. }
+                        | Self::Text { .. }
+                        | Self::Badge { .. }
+                        | Self::Button { .. }
+                        | Self::Icon { .. }
+                        | Self::Avatar { .. }
+                        | Self::Image { .. }
+                        | Self::Dot { .. }
+                        | Self::Divider { .. }
+                        | Self::Progress { .. }
+                        | Self::Stat { .. }
+                        | Self::KeyValue { .. }
+                        | Self::Select { .. }
+                        | Self::Switch { .. }
+                        | Self::Checkbox { .. }
+                        | Self::Spacer { .. }
+                        | Self::Spinner { .. }
+                        | Self::Kbd { .. }
+                        | Self::Link { .. }
+                        | Self::Alert { .. }
+                        | Self::Skeleton { .. }
+                )
+            {
+                error = Some("chat_message custom 中不允许此节点");
+                return false;
+            }
+            if let Some(key) = node.key() {
+                if let Some(previous) = keys.insert(key.to_owned(), custom) {
+                    if previous || custom {
+                        error = Some("custom 节点 key 与视图内其他节点重复");
+                    }
+                }
+            }
+            if let Self::ChatMessage(m) = node {
+                // 显式过程项不经过 Runner，仍须执行与消息块相同的预算检查。
+                let groups =
+                    m.process_groups
+                        .iter()
+                        .flatten()
+                        .chain(m.blocks.iter().flatten().filter_map(|block| match block {
+                            ChatMessageBlock::ProcessGroup { group, .. } => Some(group),
+                            _ => None,
+                        }));
+                for item in groups.flat_map(|group| &group.items) {
+                    if let ChatProcessItem::ToolCall {
+                        content, locations, ..
+                    } = item
+                    {
+                        if content.len() > 32
+                            || locations.len() > 128
+                            || content.iter().any(|part| match part {
+                                tether_core::ToolCallContent::Text { text, .. } => {
+                                    text.len() > 65536
+                                }
+                                tether_core::ToolCallContent::Diff {
+                                    old_text,
+                                    new_text,
+                                    patch,
+                                    ..
+                                } => [old_text, new_text, patch]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|s| s.len() > 65536),
+                                tether_core::ToolCallContent::Terminal { output, .. } => {
+                                    output.len() > 32768
+                                }
+                            })
+                            || ((!content.is_empty() || !locations.is_empty())
+                                && serde_json::to_vec(item).unwrap().len() > 131072)
+                        {
+                            error = Some("显式工具调用超过载荷预算");
+                        }
+                    }
+                }
+                if let Some(blocks) = &m.blocks {
+                    if m.content.is_some()
+                        || m.content_format.is_some()
+                        || m.reply_to.is_some()
+                        || m.process_groups.is_some()
+                        || m.changed_files.is_some()
+                        || !m.images.is_empty()
+                        || m.status_detail.is_some()
+                        || m.status_tone.is_some()
+                    {
+                        error = Some(
+                            "chat_message.blocks 与旧正文、引用、过程、文件、图片和状态字段互斥",
+                        );
+                    }
+                    let mut block_keys = std::collections::HashSet::new();
+                    for block in blocks {
+                        if let Some(key) = block.kind_and_key().1 {
+                            if !block_keys.insert(key) {
+                                error = Some("chat_message.blocks 中的 key 重复");
+                            }
+                        }
+                        match block {
+                            ChatMessageBlock::Diff {
+                                old_text,
+                                new_text,
+                                patch,
+                                ..
+                            } if [old_text, new_text, patch]
+                                .into_iter()
+                                .flatten()
+                                .any(|s| s.len() > 65536) =>
+                            {
+                                error = Some("diff 单份文本超过 64 KiB")
+                            }
+                            ChatMessageBlock::Terminal { output, .. } if output.len() > 32768 => {
+                                error = Some("terminal output 超过 32 KiB")
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            error.is_none()
+        };
+        let mut pending = patch;
+        self.walk(false, &mut |node, custom| {
+            if let Some((key, replacement)) = pending {
+                if node.key() == Some(key) {
+                    pending = None;
+                    replacement.walk(custom, &mut check);
+                    return false;
+                }
+            }
+            check(node, custom)
+        });
+        error.map_or(Ok(()), Err)
     }
 
     /// 按 key 在树中定位并局部替换节点，返回是否命中。
@@ -1843,6 +2007,16 @@ impl UiNode {
                 .actions
                 .iter_mut()
                 .chain(&mut message.tags)
+                .chain(
+                    message
+                        .blocks
+                        .iter_mut()
+                        .flatten()
+                        .filter_map(|block| match block {
+                            ChatMessageBlock::Custom { node } => Some(node.as_mut()),
+                            _ => None,
+                        }),
+                )
                 .find_map(|node| node.find_by_key_mut(target_key)),
             Self::ChatComposer(composer) => composer
                 .controls

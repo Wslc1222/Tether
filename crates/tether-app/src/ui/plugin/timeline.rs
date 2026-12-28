@@ -10,7 +10,8 @@ use gpui_kit::{
     *,
 };
 use tether_plugins::ui::{
-    ChatMessageAppearance, ChatMessageRole, ChatTimeline, ChatTimelinePresentation, Tone, UiNode,
+    ChatMessageAppearance, ChatMessageBlock, ChatMessageRole, ChatTimeline,
+    ChatTimelinePresentation, Tone, UiNode,
 };
 
 use crate::ui::{
@@ -129,6 +130,16 @@ impl PluginRenderer<'_, '_> {
             let continuation = sender.is_some()
                 && sender == previous
                 && message.reply_to.is_none()
+                && !message.blocks.iter().flatten().any(|block| {
+                    matches!(
+                        block,
+                        ChatMessageBlock::Quote { .. }
+                            | ChatMessageBlock::Status {
+                                tone: Some(Tone::Danger | Tone::Warning),
+                                ..
+                            }
+                    )
+                })
                 && !matches!(
                     message.appearance,
                     Some(ChatMessageAppearance::Danger | ChatMessageAppearance::Warning)

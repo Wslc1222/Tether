@@ -468,7 +468,10 @@ async fn remote_avatar_images_require_a_current_reference_and_safe_file() {
         json!({"active_workspace_id":ws.id}),
     )
     .await;
-    let paths = ["node", "sender", "editor", "composer"].map(|id| root.join(format!("{id}.png")));
+    let paths = [
+        "node", "sender", "editor", "composer", "legacy", "block", "custom",
+    ]
+    .map(|id| root.join(format!("{id}.png")));
     for file in &paths {
         fs::write(file, b"GIF89a").unwrap();
     }
@@ -490,6 +493,9 @@ async fn remote_avatar_images_require_a_current_reference_and_safe_file() {
         .unwrap();
     let tree = json!({"kind":"column","children":[
         {"kind":"avatar","name":"头像","src":paths[0]},
+        {"kind":"chat_message","role":"user","images":[{"path":paths[4]}]},
+        {"kind":"chat_message","role":"user","blocks":[{"kind":"images","items":[{"path":paths[5]}]},
+            {"kind":"custom","node":{"kind":"avatar","name":"用户","src":paths[6]}}]},
         {"kind":"chat_message","role":"assistant","sender":{"name":"发送者","avatar_src":paths[1]}},
         {"kind":"textarea","action_id":"edit","value":"","completions":[{"trigger":"@",
             "items":[{"label":"成员","value":"one","avatar_src":paths[2]}]}]},
@@ -1207,5 +1213,114 @@ surfaces=["tab"]
     let (state, _) = invoke("b", "app.get_state", json!({})).await;
     assert_eq!(state["result"]["right_surface"]["mode"], "panel");
     assert_eq!(state["result"]["right_panel"]["mode"], "overlay");
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn message_block_context_is_atomic_for_renders_and_patches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(root, "target", "slots=['settings_section']");
+    let host = discover(runtime(), root, [root]);
+    host.start_enabled_plugins().await;
+    let render = |tree: Value| {
+        call(
+            &host,
+            "target",
+            "ui.render",
+            json!({"slot":"settings_section","root":tree}),
+        )
+    };
+    let patch = |node: Value| {
+        call(
+            &host,
+            "target",
+            "ui.render_patch",
+            json!({"slot":"settings_section","key":"inner","node":node}),
+        )
+    };
+    let legacy = json!({"kind":"chat_message","role":"assistant","content":"旧正文"});
+    assert_eq!(render(legacy.clone()).await["ok"], true);
+    let mut empty = json!({"kind":"chat_message","role":"assistant","blocks":[]});
+    assert_eq!(render(empty.clone()).await["ok"], true);
+    let fields = json!({
+        "content":"","content_format":"plain","reply_to":{"label":"上文"},"process_groups":[],
+        "changed_files":[],"images":[{"path":"x"}],"status_detail":"","status_tone":"info"
+    });
+    for (name, value) in fields.as_object().unwrap() {
+        let mut bad = empty.clone();
+        bad[name] = value.clone();
+        assert_eq!(
+            render(bad).await["error"]["code"],
+            "invalid_params",
+            "{name}"
+        );
+    }
+    for (kind, field, max) in [
+        ("diff", "old_text", 65536),
+        ("diff", "new_text", 65536),
+        ("diff", "patch", 65536),
+        ("terminal", "output", 32768),
+    ] {
+        let mut block = if kind == "diff" {
+            json!({"kind":kind,"path":"a"})
+        } else {
+            json!({"kind":kind})
+        };
+        block[field] = json!("é".repeat(max / 2));
+        empty["blocks"] = json!([block]);
+        assert_eq!(render(empty.clone()).await["ok"], true);
+        empty["blocks"][0][field] = json!("é".repeat(max / 2 + 1));
+        assert_eq!(
+            render(empty.clone()).await["error"]["code"],
+            "invalid_params"
+        );
+    }
+    let tree = |child: Value| {
+        json!({"kind":"chat_message","role":"assistant","blocks":[
+        {"kind":"turn_stream","session_id":"s","request_id":"r"},
+        {"kind":"custom","node":{"kind":"column","children":[{"kind":"row","children":[child]}]}}]})
+    };
+    let duplicate = json!({"kind":"chat_message","role":"assistant","blocks":[
+        {"kind":"terminal","key":"same","output":"x"},{"kind":"terminal","key":"same","output":"y"}
+    ]});
+    assert_eq!(render(duplicate).await["error"]["code"], "invalid_params");
+    let valid = tree(json!({"kind":"text","key":"inner","value":"旧"}));
+    assert_eq!(render(valid).await["ok"], true);
+    let before = host.snapshot("target").unwrap();
+    for bad in [
+        legacy,
+        json!({"kind":"chat_timeline","items":[]}),
+        json!({"kind":"chat_composer","value":"","input_key":"x","action_id":"send"}),
+        json!({"kind":"scroll","children":[]}),
+        json!({"kind":"textarea","value":"","action_id":"edit"}),
+        json!({"kind":"diff_editor","path":"a","original":"","modified":""}),
+    ] {
+        let sub = json!({"kind":"column","key":"inner","children":[bad]});
+        serde_json::from_value::<tether_plugins::UiNode>(sub.clone()).unwrap();
+        assert_eq!(
+            render(tree(sub.clone())).await["error"]["code"],
+            "invalid_params"
+        );
+        assert_eq!(patch(sub).await["error"]["code"], "invalid_params");
+        let after = host.snapshot("target").unwrap();
+        assert_eq!(before.views, after.views);
+        assert_eq!(before.render_generations, after.render_generations);
+    }
+    assert_eq!(
+        patch(json!({"kind":"button","key":"inner","label":"新","action_id":"go"})).await["ok"],
+        true
+    );
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.get_views",
+        json!({"plugin_id":"target"}),
+    )
+    .await;
+    let patches = events(&reply, "plugins.view_patched").collect::<Vec<_>>();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["node"]["action_id"], "go");
     assert!(host.stop_all().await.is_empty());
 }

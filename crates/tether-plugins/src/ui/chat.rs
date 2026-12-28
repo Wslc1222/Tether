@@ -1,7 +1,7 @@
 use super::{AvatarShape, AvatarVariant, CompletionTrigger, UiNode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tether_core::UserQuestion;
+use tether_core::{ToolCallContent, ToolCallKind, ToolCallStatus, ToolLocation, UserQuestion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +165,10 @@ impl ChatControl {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ChatMessageSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<ChatMessageBlock>>,
     pub role: ChatMessageRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -330,6 +334,17 @@ pub enum ChatProcessItem {
         summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "tool_kind")]
+        kind: Option<ToolCallKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolCallStatus>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<ToolLocation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolCallContent>,
     },
 }
 
@@ -397,4 +412,141 @@ pub struct ChatMinimapItem {
     pub on_jump_unloaded_action_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_jump_unloaded_payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMessageSurface {
+    Elevated,
+    Tinted,
+    Subtle,
+    Flat,
+    Plain,
+}
+
+pub use tether_core::{
+    PlanEntry as ChatPlanEntry, PlanPriority as ChatPlanPriority, PlanStatus as ChatPlanStatus,
+};
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStreamPart {
+    Process,
+    Content,
+    Plan,
+    ChangedFiles,
+    Status,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatMessageBlock {
+    Markdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        text: String,
+    },
+    Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        text: String,
+    },
+    Quote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+    },
+    ProcessGroup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        group: ChatProcessGroup,
+    },
+    Diff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collapsed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_bytes: Option<usize>,
+    },
+    Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collapsed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_bytes: Option<usize>,
+    },
+    Plan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        entries: Vec<ChatPlanEntry>,
+    },
+    Images {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        items: Vec<ChatMessageImage>,
+    },
+    ChangedFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        files: Vec<String>,
+    },
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<ChatMessageTone>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<bool>,
+    },
+    TurnStream {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        session_id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include: Option<Vec<TurnStreamPart>>,
+    },
+    Custom {
+        node: Box<UiNode>,
+    },
+}
+
+impl ChatMessageBlock {
+    pub fn kind_and_key(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Markdown { key, .. } => ("markdown", key.as_deref()),
+            Self::Text { key, .. } => ("text", key.as_deref()),
+            Self::Quote { key, .. } => ("quote", key.as_deref()),
+            Self::ProcessGroup { key, .. } => ("process_group", key.as_deref()),
+            Self::Diff { key, .. } => ("diff", key.as_deref()),
+            Self::Terminal { key, .. } => ("terminal", key.as_deref()),
+            Self::Plan { key, .. } => ("plan", key.as_deref()),
+            Self::Images { key, .. } => ("images", key.as_deref()),
+            Self::ChangedFiles { key, .. } => ("changed_files", key.as_deref()),
+            Self::Status { key, .. } => ("status", key.as_deref()),
+            Self::TurnStream { key, .. } => ("turn_stream", key.as_deref()),
+            Self::Custom { node } => ("custom", node.key()),
+        }
+    }
 }

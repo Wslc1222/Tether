@@ -6504,6 +6504,45 @@ target="main_view"
                 "{node}"
             );
         };
+    render(&mut visual, "live", json!({"blocks":[]}), false, false);
+    render(
+        &mut visual,
+        "live",
+        json!({"blocks":[{"kind":"turn_stream","session_id":session.id,"request_id":"live","include":[]}]}),
+        false,
+        false,
+    );
+    render(
+        &mut visual,
+        "old",
+        json!({"surface":"elevated","copy_text":"仅正文","blocks":[
+            {"kind":"diff","key":"review","path":"demo.rs","old_text":"原文","new_text":"修改","collapsed":true},
+            {"kind":"terminal","key":"log","command":"cargo check","output":"构建输出","exit_code":0,"truncated":true},
+            {"kind":"plan","entries":[{"content":"测试","status":"completed","priority":"high"},{"content":"发布","status":"pending"}]},
+            {"kind":"custom","node":{"kind":"row","children":[{"kind":"text","value":"扩展内容"}]}}
+        ]}),
+        true,
+        false,
+    );
+    for label in ["扩展内容", "计划 · 1/2 已完成", "退出码 0", "内容已截断"] {
+        wait_for_plugin_text(&mut visual, label);
+    }
+    let copy = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("复制回复"))
+            .unwrap()
+            .bounds()
+    });
+    visual.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some("仅正文")
+    );
+    click(&mut visual, "block-fold:diff");
+    wait_for_plugin_text(&mut visual, "        1 + 修改");
+    click(&mut visual, "block-fold:terminal");
+    wait_for_plugin_text(&mut visual, "        1 + 修改");
     render(&mut visual, "old", json!({}), false, false);
     assert!(visual.debug_bounds("avatar-generated").is_none());
     wait_for_plugin_text(&mut visual, "消息标签");
@@ -6759,6 +6798,22 @@ fn chat_message_shares_copy_disclosures_and_turn_projection_across_slots(cx: &mu
                 tool_name: "历史工具".into(),
                 summary: "历史工具详情".into(),
                 ok: Some(true),
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: vec![],
+                content: vec![],
+            },
+        ),
+        event(
+            "history-plan",
+            "history",
+            SessionEventKind::Plan {
+                entries: vec![tether_core::PlanEntry {
+                    content: "历史计划".into(),
+                    status: tether_core::PlanStatus::InProgress,
+                    priority: None,
+                }],
             },
         ),
         event(
@@ -6804,13 +6859,18 @@ main_layout = "fixed"
     let mut snapshot = host.snapshot("message-test").unwrap();
     snapshot.state = PluginState::Running;
     let mut history = json!({
-        "kind":"chat_message","key":"history","role":"assistant","content":"历史正文",
-        "source_turn":{"session_id":"source","request_id":"history"},
+        "kind":"chat_message","key":"history","role":"assistant","surface":"elevated","card_tone":"info",
+        "blocks":[{"kind":"turn_stream","session_id":"source","request_id":"history","key":"steps","include":["plan","process","process"]},
+                  {"kind":"text","text":"历史正文"},
+                  {"kind":"turn_stream","session_id":"source","request_id":"history","key":"files","include":["changed_files"]},
+                  {"kind":"turn_stream","session_id":"current","request_id":"history"},
+                  {"kind":"turn_stream","session_id":"deleted","request_id":"history"}],
         "collapsed":true,"collapsed_preview":"折叠的历史摘要"
     });
     let mut live = json!({
-        "kind":"chat_message","key":"live","role":"assistant","content":"流式轮次正文",
-        "source_turn":{"session_id":"source","request_id":"live"},"collapsed":true,
+        "kind":"chat_message","key":"live","role":"assistant","blocks":[
+            {"kind":"turn_stream","session_id":"source","request_id":"live","include":["process"]},
+            {"kind":"text","text":"流式轮次正文"}],"collapsed":true,
     });
     let explicit = json!({
         "kind":"chat_message","key":"explicit","role":"assistant","appearance":"compact",
@@ -6822,7 +6882,8 @@ main_layout = "fixed"
         "source_turn":{"session_id":"source","request_id":"history"},"changed_files":[],
         "process_groups":[{"id":"manual","live":true,"at_tail":true,"items":[
             {"kind":"thought","text":"显式思考"},
-            {"kind":"tool_call","id":"0","tool_name":"验证","summary":"显式工具详情","ok":null}
+            {"kind":"tool_call","id":"0","tool_name":"验证","summary":"显式工具详情","ok":null,
+             "tool_kind":"execute","status":"completed","content":[{"type":"terminal","command":"test","output":"输出","exit_code":0}]}
         ]}],
     });
     let mut expanded = explicit.clone();
@@ -6888,6 +6949,7 @@ main_layout = "fixed"
         })
         .unwrap();
     wait_for_plugin_text(&mut visual, "历史正文");
+    wait_for_plugin_text(&mut visual, "历史计划");
     handle
         .read_with(&visual, |view, _| {
             assert_eq!(view.state.active().unwrap().session.id, "current");
@@ -6979,6 +7041,11 @@ main_layout = "fixed"
                             tool_name: "实时工具".into(),
                             summary: "运行中的步骤".into(),
                             ok: None,
+                            call_id: None,
+                            kind: None,
+                            status: None,
+                            locations: vec![],
+                            content: vec![],
                         },
                     )),
                 ]
@@ -7072,6 +7139,7 @@ main_layout = "fixed"
     assert!(visual.debug_bounds("disclosure:6:manual/index:0").is_some());
     click(&mut visual, "disclosure:6:manual/id:0");
     wait_for_plugin_text(&mut visual, "显式工具详情");
+    wait_for_plugin_text(&mut visual, "退出码 0");
     handle
         .update(&mut visual, |view, window, cx| {
             view.close_plugin_modal(window, cx);

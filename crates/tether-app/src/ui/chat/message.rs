@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::{
-    base::{h_flex, v_flex, SelectableText, StyledExt, TestTextExt},
+    base::{h_flex, v_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
         label::Label,
@@ -19,7 +19,8 @@ use gpui_kit::{
 };
 use tether_core::{is_local_prompt_sender, SessionEvent, SessionEventKind, SessionOrigin};
 use tether_plugins::ui::{
-    AvatarShape, ChatContentFormat, ChatMessageAppearance, ChatMessageBadge, ChatMessageRole, Tone,
+    AvatarShape, ChatContentFormat, ChatMessageAppearance, ChatMessageBadge, ChatMessageRole,
+    ChatMessageSurface as Surface, Tone,
 };
 
 use crate::{
@@ -48,6 +49,8 @@ pub(in crate::ui) struct Message<'a> {
     pub header: Option<AnyElement>,
     pub header_action: Option<Button>,
     pub accent: Option<Hsla>,
+    pub surface: Option<Surface>,
+    pub blocks: Vec<AnyElement>,
     pub card_tone: Option<Hsla>,
     pub hover_actions: bool,
     pub directions: &'a [String],
@@ -83,6 +86,8 @@ impl<'a> Message<'a> {
             header: None,
             header_action: None,
             accent: None,
+            surface: None,
+            blocks: Vec::new(),
             card_tone: None,
             hover_actions: false,
             directions: &[],
@@ -111,12 +116,13 @@ impl<'a> Message<'a> {
         crate::ui::avatar::radius(self.avatar_shape, if self.outside_avatar { 34 } else { 22 })
     }
 
-    pub fn render(self, cx: &Context<TetherWindow>) -> Div {
+    pub fn render(mut self, cx: &Context<TetherWindow>) -> Div {
         let avatar_radius = self.avatar_radius();
         let palette = Palette::current(cx);
         let user_bubble =
             self.role == ChatMessageRole::User && self.appearance == ChatMessageAppearance::Plain;
-        let system_separator = self.card_tone.is_none()
+        let system_separator = self.surface.is_none()
+            && self.card_tone.is_none()
             && self.role == ChatMessageRole::System
             && self.appearance == ChatMessageAppearance::Plain
             && self.format.is_none()
@@ -151,56 +157,7 @@ impl<'a> Message<'a> {
                 .child(div().flex_1().h(px(1.)).bg(palette.hairline));
         }
 
-        let body = if self.collapsed {
-            self.collapsed_preview
-                .or(self.content)
-                .filter(|text| !text.trim().is_empty())
-                .map(|preview| {
-                    div()
-                        .id("message-preview")
-                        .focusable()
-                        .role(Role::Label)
-                        .aria_value(preview.to_owned())
-                        .w_full()
-                        .min_w_0()
-                        .line_clamp(self.preview_lines)
-                        .text_ellipsis()
-                        .child(SelectableText::new("message-preview", preview.to_owned()))
-                        .test_text(preview.to_owned())
-                        .into_any_element()
-                })
-        } else {
-            self.content
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| {
-                    let markdown = self
-                        .format
-                        .map_or(self.role == ChatMessageRole::Assistant, |format| {
-                            format == ChatContentFormat::Markdown
-                        });
-                    if markdown {
-                        TetherWindow::markdown(self.id, text, self.workspace, &self.file_source, cx)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("message-plain-text")
-                            .when(self.text_focus.is_none(), |el| el.focusable())
-                            .role(Role::Label)
-                            .aria_value(text.to_owned())
-                            .when(user_bubble, |el| {
-                                el.debug_selector(|| "local-prompt-text".into())
-                            })
-                            .when_some(self.text_focus, |el, focus| {
-                                el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    focus.focus(window, cx)
-                                })
-                            })
-                            .child(SelectableText::new("local-prompt-text", text.to_owned()))
-                            .test_text(text.to_owned())
-                            .into_any_element()
-                    }
-                })
-        };
+        self.compose_blocks(user_bubble, compact, cx);
         let heading = (self.header.is_some() || self.timestamp.is_some()).then(|| {
             h_flex()
                 .debug_selector(|| "chat-message-header".into())
@@ -259,17 +216,21 @@ impl<'a> Message<'a> {
             .children(directions);
         let tags =
             (!self.tags.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(self.tags));
-        let show_images = !self.images.is_empty()
-            && (!self.collapsed || (compact && self.role == ChatMessageRole::User));
-        let show_files = !self.collapsed && !self.changed_files.is_empty();
-        let has_body = self.quote.is_some()
-            || (!self.collapsed && !self.processes.is_empty())
-            || body.is_some()
-            || show_images
-            || show_files;
-        let status = self.status.or(self
-            .streaming_placeholder
-            .then_some(("正在思考…", Tone::Muted)));
+        if !user_bubble {
+            if let Some(text) = self.copy_text.filter(|t| !t.trim().is_empty()) {
+                let text = text.to_owned();
+                self.actions.push(
+                    icon_button("copy-reply", AppIcon::Copy, "复制回复")
+                        .size(px(22.))
+                        .text_color(palette.text_secondary)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            view.toast(ToastKind::Success, "已复制回复", cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
         let footer = (!self.actions.is_empty()).then(|| {
             h_flex()
                 .gap_1()
@@ -283,7 +244,7 @@ impl<'a> Message<'a> {
                 })
                 .children(self.actions)
         });
-        if !has_body && status.is_none() {
+        if self.blocks.is_empty() {
             return shell.children(footer).children(tags);
         }
         let content = v_flex()
@@ -291,7 +252,8 @@ impl<'a> Message<'a> {
             .debug_selector(|| "chat-message-body".into())
             .gap_2()
             .when(
-                self.role == ChatMessageRole::Assistant
+                self.surface.is_none()
+                    && self.role == ChatMessageRole::Assistant
                     && !compact
                     && alert.is_none()
                     && self.card_tone.is_none(),
@@ -306,7 +268,7 @@ impl<'a> Message<'a> {
                     .hover(|style| style.bg(palette.surface_bg.blend(palette.hover())))
                 },
             )
-            .when(user_bubble, |el| {
+            .when(user_bubble && self.surface.is_none(), |el| {
                 crate::ui::raised(
                     el.max_w(px(620.)),
                     palette,
@@ -321,7 +283,7 @@ impl<'a> Message<'a> {
                 .text_color(palette.text_body)
             })
             .when(
-                compact || alert.is_some() || self.card_tone.is_some(),
+                self.surface.is_none() && (compact || alert.is_some() || self.card_tone.is_some()),
                 |el| {
                     let tone = self.card_tone.or(alert).or(self.accent);
                     el.when(!user_bubble, |el| el.w_full())
@@ -336,57 +298,42 @@ impl<'a> Message<'a> {
                         })
                 },
             )
-            .children(self.quote.map(|quote| {
-                div()
-                    .border_1()
-                    .border_color(palette.hairline)
-                    .rounded(RADIUS_MICRO)
-                    .bg(if user_bubble {
-                        palette.surface_bg
-                    } else {
-                        palette.inset_bg
-                    })
-                    .px_2()
-                    .py_1()
-                    .child(
-                        Label::new(quote.to_owned())
-                            .text_xs()
-                            .truncate()
-                            .text_color(palette.text_secondary),
-                    )
-            }))
-            .when(!self.collapsed, |el| el.children(self.processes))
-            .children(body)
-            .when(show_images, |el| {
-                el.child(h_flex().flex_wrap().gap_2().children(self.images))
-            })
-            .when(show_files, |el| {
-                el.child(changed_files(
-                    self.changed_files,
-                    self.workspace,
-                    &self.file_source,
-                    compact,
-                    palette,
-                    cx,
-                ))
-            })
-            .when_some(status, |el, (text, tone)| {
-                let color = super::super::plugin::tone_color(Some(tone.as_str()), cx)
-                    .unwrap_or(palette.text_secondary);
-                if self.streaming_placeholder {
-                    el.child(
-                        thinking_indicator(text, color, cx)
-                            .debug_selector(|| "chat-message-thinking".into()),
-                    )
-                } else {
-                    el.child(
-                        Label::new(text.to_owned())
-                            .when(has_body, |label| label.mt_3())
-                            .text_sm()
-                            .text_color(color),
-                    )
+            .when_some(self.surface, |el, surface| {
+                let el = el
+                    .when(user_bubble, |el| el.max_w(px(620.)))
+                    .when(!user_bubble, |el| el.w_full());
+                if surface == Surface::Plain {
+                    return el;
                 }
-            });
+                let el = el.px(px(14.)).py(px(10.)).rounded(RADIUS_CARD);
+                let tone = self
+                    .card_tone
+                    .or(alert)
+                    .or(self.accent)
+                    .unwrap_or(palette.accent);
+                match surface {
+                    Surface::Elevated => {
+                        crate::ui::raised(el, palette, 14., crate::ui::palette::Elevation::Card)
+                            .bg(palette.surface_bg)
+                            .when_some(self.card_tone, |el, c| {
+                                el.bg(palette.surface_bg.blend(c.opacity(0.035)))
+                                    .border_1()
+                                    .border_color(c.opacity(0.22))
+                            })
+                    }
+                    Surface::Tinted => el
+                        .bg(palette.surface_bg.blend(tone.opacity(0.085)))
+                        .border_1()
+                        .border_color(tone.opacity(0.24)),
+                    Surface::Subtle => el.bg(palette.soft_bg),
+                    Surface::Flat => el
+                        .bg(palette.surface_bg)
+                        .border_1()
+                        .border_color(self.card_tone.map_or(palette.hairline, |c| c.opacity(0.22))),
+                    Surface::Plain => unreachable!(),
+                }
+            })
+            .children(self.blocks);
         if user_bubble {
             shell
                 .items_end()
@@ -518,7 +465,7 @@ pub(in crate::ui) fn sender_header(
         }))
 }
 
-fn changed_files(
+pub(super) fn changed_files(
     files: &[String],
     workspace: Option<&Path>,
     file_source: &FileSource,
@@ -886,7 +833,9 @@ impl TetherWindow {
                 message.appearance = ChatMessageAppearance::Danger;
             }
             SessionEventKind::Cancelled => message.status = Some(("已停止", Tone::Muted)),
-            SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {}
+            SessionEventKind::ThoughtDelta { .. }
+            | SessionEventKind::ToolCall { .. }
+            | SessionEventKind::Plan { .. } => {}
         }
         if message.role == ChatMessageRole::Assistant {
             if message.header.is_some() {

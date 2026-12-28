@@ -1956,6 +1956,11 @@ fn timeline_groups_events_at_prompts_and_shows_the_latest_five_turns() {
             tool_name: "读取文件".into(),
             summary: String::new(),
             ok: Some(true),
+            call_id: None,
+            kind: None,
+            status: None,
+            locations: vec![],
+            content: vec![],
         },
         SessionEventKind::AssistantDelta {
             text: "回答".into(),
@@ -2155,6 +2160,11 @@ fn timeline_shows_thinking_until_progress_question_or_completion(cx: &mut TestAp
                 tool_name: "读取".into(),
                 summary: "README.md".into(),
                 ok: None,
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: vec![],
+                content: vec![],
             },
         ),
     ] {
@@ -2231,6 +2241,11 @@ fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
             tool_name: "查看".into(),
             summary: String::new(),
             ok: None,
+            call_id: None,
+            kind: None,
+            status: None,
+            locations: vec![],
+            content: vec![],
         },
         prompt(" local ", "合计字符数".into(), Vec::new()),
         SessionEventKind::ThoughtDelta {
@@ -2337,6 +2352,11 @@ fn process_runs_follow_request_and_timeline_boundaries() {
                 tool_name: name.into(),
                 summary: summary.into(),
                 ok,
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: vec![],
+                content: vec![],
             },
         )
     };
@@ -2423,6 +2443,11 @@ fn process_header_tracks_running_tool_and_tail_thought() {
             tool_name: name.into(),
             summary: summary.into(),
             ok,
+            call_id: None,
+            kind: None,
+            status: None,
+            locations: vec![],
+            content: vec![],
         })
     };
     let assert_header =
@@ -2566,6 +2591,18 @@ fn timeline_discloses_bot_prompts_and_mixed_process_items_independently(cx: &mut
         tool_name: "读取文件".into(),
         summary: summary.into(),
         ok: Some(ok),
+        call_id: None,
+        kind: None,
+        status: None,
+        locations: vec![],
+        content: vec![tether_core::ToolCallContent::Diff {
+            path: "README.md".into(),
+            old_text: None,
+            new_text: None,
+            patch: Some("+新增".into()),
+            truncated: None,
+            original_bytes: None,
+        }],
     };
     let thought = |text: &str| SessionEventKind::ThoughtDelta { text: text.into() };
     for (id, kind) in [
@@ -2573,6 +2610,16 @@ fn timeline_discloses_bot_prompts_and_mixed_process_items_independently(cx: &mut
         (
             "long",
             prompt("检查工作区\n检查时间线\n核对状态\n查看结果\n整理报告"),
+        ),
+        (
+            "plan",
+            SessionEventKind::Plan {
+                entries: vec![tether_core::PlanEntry {
+                    content: "单会话计划".into(),
+                    status: tether_core::PlanStatus::Completed,
+                    priority: None,
+                }],
+            },
         ),
         ("thought-a", thought("先梳理目录\n完整目录思考")),
         ("step-a", tool("README.md\n完整读取结果", true)),
@@ -2601,7 +2648,7 @@ fn timeline_discloses_bot_prompts_and_mixed_process_items_independently(cx: &mut
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
-    let handle = cx.open_window(size(px(820.), px(920.)), |window, cx| {
+    let handle = cx.open_window(size(px(820.), px(1150.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
@@ -2632,6 +2679,9 @@ fn timeline_discloses_bot_prompts_and_mixed_process_items_independently(cx: &mut
                 .any(|item| item.visible() && item.label() == Some(label)));
         }
         let texts = texts(window);
+        assert!(texts
+            .iter()
+            .any(|item| item.visible() && item.text() == "单会话计划"));
         assert!(texts
             .iter()
             .any(|item| item.visible() && item.text() == "已检查。"));
@@ -2676,7 +2726,11 @@ fn timeline_discloses_bot_prompts_and_mixed_process_items_independently(cx: &mut
     redraw(&mut visual);
     visual.update(|window, _| {
         let texts = texts(window);
-        for detail in ["先梳理目录\n完整目录思考", "README.md\n完整读取结果"] {
+        for detail in [
+            "先梳理目录\n完整目录思考",
+            "README.md\n完整读取结果",
+            "          +新增",
+        ] {
             assert!(texts
                 .iter()
                 .any(|item| item.visible() && item.text() == detail));
@@ -2795,6 +2849,11 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
                         tool_name: "读取".into(),
                         summary: "README.md".into(),
                         ok: Some(true),
+                        call_id: None,
+                        kind: None,
+                        status: None,
+                        locations: vec![],
+                        content: vec![],
                     },
                 ),
             ];
@@ -4795,4 +4854,113 @@ for line in sys.stdin:
         }
         assert_eq!(visual.opened_path(), (i == 1).then(|| key.path.clone()));
     }
+}
+
+#[gpui_kit::test]
+fn empty_plan_does_not_suppress_first_visible_assistant_header(cx: &mut TestAppContext) {
+    use crate::{
+        state::ConsoleState,
+        ui::{TetherWindow, View},
+    };
+    use tether_core::{SessionEvent, SessionEventKind, ToolCallKind, ToolCallStatus};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let workspace = Workspace {
+        id: "ws".into(),
+        name: "ws".into(),
+        path: tempfile::tempdir().unwrap().path().to_path_buf(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+        group_id: None,
+        sort_order: 0,
+    };
+    store.create_workspace(&workspace).unwrap();
+    let session = Session {
+        id: "session-empty-plan".into(),
+        title: "空计划会话".into(),
+        workspace_id: workspace.id.clone(),
+        runner_id: "codex".into(),
+        title_customized: false,
+        has_bot_prompt: false,
+        owner_plugin: None,
+        origin: SessionOrigin::Local,
+        status: SessionStatus::Completed,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
+        unread: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_attention_at_ms: None,
+    };
+    store.create_session(&session).unwrap();
+    for (id, kind) in [
+        (
+            "p1",
+            SessionEventKind::Prompt {
+                sender: "local".into(),
+                text: "检查 demo.rs".into(),
+                images: vec![],
+            },
+        ),
+        ("plan-empty", SessionEventKind::Plan { entries: vec![] }),
+        (
+            "tool-1",
+            SessionEventKind::ToolCall {
+                tool_name: "read".into(),
+                summary: "读取 demo.rs".into(),
+                ok: Some(true),
+                call_id: Some("c1".into()),
+                kind: Some(ToolCallKind::Read),
+                status: Some(ToolCallStatus::Completed),
+                locations: vec![],
+                content: vec![],
+            },
+        ),
+        (
+            "reply-1",
+            SessionEventKind::AssistantDelta {
+                text: "已检查完成。".into(),
+            },
+        ),
+    ] {
+        store
+            .append_event(&SessionEvent {
+                id: id.into(),
+                session_id: session.id.clone(),
+                request_id: Some("req-1".into()),
+                timestamp_ms: 1_700_000_000_000,
+                kind,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let handle = cx.open_window(size(px(820.), px(720.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.draft(&session.id, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.update(|window, _| {
+        let rendered_texts = texts(window);
+        assert!(rendered_texts
+            .iter()
+            .any(|item| item.visible() && item.text().eq_ignore_ascii_case("codex")));
+        assert!(rendered_texts
+            .iter()
+            .any(|item| item.visible() && item.text() == "已检查完成。"));
+        assert!(rendered_texts
+            .iter()
+            .any(|item| item.visible() && item.text().contains(':')));
+    });
+    assert!(visual.debug_bounds("chat-message-header").is_some());
 }

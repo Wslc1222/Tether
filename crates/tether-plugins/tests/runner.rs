@@ -13,8 +13,8 @@ import json, sys
 def send(**frame):
     print(json.dumps(frame), flush=True)
 
-def turn(ids, kind, **fields):
-    send(event="runner.turn_event", params=dict(**ids, event=dict(type=kind, **fields)))
+def turn(ids, event_type, **fields):
+    send(event="runner.turn_event", params=dict(**ids, event=dict(type=event_type, **fields)))
 
 for line in sys.stdin:
     frame = json.loads(line)
@@ -57,6 +57,11 @@ for line in sys.stdin:
             assert req["service_tier"] == "priority"
             turn(ids, "resolved_options", thinking_level=req["thinking_level"], service_tier="priority")
             turn(ids, "usage_updated", usage=dict(context=dict(used_tokens=25,window_tokens=100),updated_at_ms=1))
+            turn(ids, "plan", entries=[dict(content="检查",status="pending")])
+            for status in ("pending", "in_progress", "in_progress", "completed"):
+                turn(ids, "tool_call", tool_name="sh", summary="验证", call_id="one", kind="execute",
+                     status=status, content=[dict(type="terminal", output="头"+"字"*12000+"尾")])
+            turn(ids, "plan", entries=[])
             turn(ids, "question_requested", question=dict(question_id="q", questions=[
                 dict(id="name", prompt="名称？", allow_custom=True)]))
         elif req["prompt"] in ("resume", "resume standard"):
@@ -199,6 +204,12 @@ assert usage["context"]["used_tokens"] == 25 and call("all_session_usages")[sess
 timeline = call("session_timeline", **sid)
 assert timeline["session"]["id"] == session["id"] and timeline["events"] == call("list_session_events", **sid)
 assert "已批准" in json.dumps(timeline["events"],ensure_ascii=False)
+kinds = [e["kind"] for e in timeline["events"]]
+assert [len(k["entries"]) for k in kinds if k["type"] == "plan"] == [1,0]
+tools = [k for k in kinds if k["type"] == "tool_call"]
+assert [k["status"] for k in tools] == ["pending", "in_progress", "completed"]
+assert tools[-1]["ok"] and tools[-1]["content"][0]["truncated"]
+assert len(tools[-1]["content"][0]["output"].encode()) <= 32768
 
 for cancel_method, follow_up_mode in (("cancel_request", "queue"), ("cancel_session", "steer")):
     held = call("send_prompt", **sid, prompt="hold")["request_id"]
@@ -298,6 +309,15 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
     host.start_plugin("usage-panel").await.unwrap();
     host.set_slot_visible("usage-panel", tether_plugins::PluginSlot::Popover, true)
         .unwrap();
+    host.dispatch_action_from(
+        "usage-panel",
+        "set_page",
+        serde_json::json!({"value":"context"}),
+        "slot",
+        Some(tether_plugins::PluginSlot::Popover),
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             changes.recv().await.unwrap();
@@ -315,8 +335,8 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                             ring = matches!(&chart.data, ChartData::Ring { value, value_label: Some(label), .. }
                                 if value.0 == 0.25 && label == "25%");
                         }
-                        UiNode::Stat { label, value, unit: Some(unit), .. } if label == "上下文占用" => {
-                            stat = value == "25%" && unit == "25 / 100";
+                        UiNode::Stat { label, value, .. } if label == "已用 / 窗口总量" => {
+                            stat = value == "25 / 100";
                         }
                         _ => {}
                     });

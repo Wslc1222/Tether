@@ -636,6 +636,9 @@ async fn handle_method(
                     p.slot
                 )));
             }
+            p.root
+                .validate_render(None)
+                .map_err(RpcError::invalid_params)?;
             ctx.dispatcher
                 .view
                 .update(PluginChange::Render(p.slot), |data| {
@@ -670,40 +673,31 @@ async fn handle_method(
                     "补丁节点的 key 必须与参数 key 一致",
                 ));
             }
-            let mut patched = false;
             ctx.dispatcher
                 .view
-                .update(PluginChange::Render(p.slot), |data| {
-                    if let Some(node) = data
-                        .snapshot
-                        .views
-                        .get_mut(&p.slot)
-                        .and_then(|root| root.find_by_key_mut(&p.key))
-                    {
-                        *node = p.node;
-                        *data.snapshot.render_generations.entry(p.slot).or_default() += 1;
-                        patched = true;
-                        ctx.dispatcher
-                            .view
-                            .webviews
-                            .publish("plugins.view_patched", || {
-                                json!({
-                                    "plugin_id": ctx.dispatcher.manifest.id,
-                                    "slot": p.slot,
-                                    "key": p.key,
-                                    "node": node
-                                })
-                            });
-                    }
-                });
-            if patched {
-                Ok(json!({ "patched": true }))
-            } else {
-                Err(RpcError::not_found(format!(
-                    "槽位 {:?} 中未找到 key={}",
-                    p.slot, p.key
-                )))
-            }
+                .try_update(PluginChange::Render(p.slot), |data| {
+                    let missing =
+                        || RpcError::not_found(format!("槽位 {:?} 中未找到 key={}", p.slot, p.key));
+                    let root = data.snapshot.views.get_mut(&p.slot).ok_or_else(missing)?;
+                    root.validate_render(Some((&p.key, &p.node)))
+                        .map_err(RpcError::invalid_params)?;
+                    let node = root.find_by_key_mut(&p.key).ok_or_else(missing)?;
+                    *node = p.node;
+                    *data.snapshot.render_generations.entry(p.slot).or_default() += 1;
+                    ctx.dispatcher
+                        .view
+                        .webviews
+                        .publish("plugins.view_patched", || {
+                            json!({
+                                "plugin_id": ctx.dispatcher.manifest.id,
+                                "slot": p.slot,
+                                "key": p.key,
+                                "node": node
+                            })
+                        });
+                    Ok(())
+                })?;
+            Ok(json!({ "patched": true }))
         }
         "webview.grant_file_url" | "webview.revoke_file_url" => {
             if ctx.dispatcher.manifest.webview.is_none() {

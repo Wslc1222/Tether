@@ -1648,7 +1648,16 @@ impl TetherWindow {
         let message_menu = std::rc::Rc::new(self.plugin_menu_entries(true));
         let expanded = |key: &str| self.expanded_events.contains_key(key);
         let view = cx.weak_entity();
+        let source = super::markdown::FileSource::Session(SharedString::from(id.to_owned()));
         let disclosures = process::DisclosureState {
+            view: super::chat::blocks::BlockView {
+                workspace,
+                file_source: &source,
+                compact: false,
+                user: false,
+                thumbnails: &self.thumbnails,
+                cache: &self.inline_diffs,
+            },
             scope: "",
             expanded: &expanded,
             toggle: std::rc::Rc::new(move |key, cx| {
@@ -1676,6 +1685,7 @@ impl TetherWindow {
             }
             _ => None,
         });
+        let mut last_visible_request: Option<Option<&str>> = None;
         let mut remaining = events;
         while let Some((event, rest)) = remaining.split_first() {
             let index = events.len() - remaining.len();
@@ -1702,14 +1712,7 @@ impl TetherWindow {
                 bot_source = self.bridge.display_name(sender);
             }
             let live = running && event.request_id.as_deref() == latest_request;
-            let continuation = index > 0
-                && events[index - 1].request_id == event.request_id
-                && !matches!(
-                    events[index - 1].kind,
-                    SessionEventKind::Prompt { .. }
-                        | SessionEventKind::Failed { .. }
-                        | SessionEventKind::Cancelled
-                )
+            let continuation = last_visible_request == Some(event.request_id.as_deref())
                 && !matches!(
                     event.kind,
                     SessionEventKind::Prompt { .. }
@@ -1720,7 +1723,18 @@ impl TetherWindow {
                 Message::new(&event.id, tether_plugins::ui::ChatMessageRole::Assistant);
             message.workspace = workspace;
             message.outside_avatar = column.outside_avatar;
-            if let Some(run) = process_run(remaining) {
+            if let SessionEventKind::Plan { entries } = &event.kind {
+                remaining = rest;
+                if entries.is_empty() {
+                    continue;
+                }
+                message.blocks.push(
+                    div()
+                        .id(SharedString::from(format!("plan/{}", event.id)))
+                        .child(super::chat::blocks::plan(entries, palette))
+                        .into_any_element(),
+                );
+            } else if let Some(run) = process_run(remaining) {
                 remaining = &remaining[run.events.len()..];
                 message.processes.push(
                     process::render_events(
@@ -1738,6 +1752,18 @@ impl TetherWindow {
             }
             let empty_completion = matches!(&event.kind, SessionEventKind::Completed { summary, changed_files }
                 if (has_reply || summary.trim().is_empty()) && changed_files.is_empty());
+            if !empty_completion {
+                last_visible_request = if matches!(
+                    event.kind,
+                    SessionEventKind::Prompt { .. }
+                        | SessionEventKind::Failed { .. }
+                        | SessionEventKind::Cancelled
+                ) {
+                    None
+                } else {
+                    Some(event.request_id.as_deref())
+                };
+            }
             let item = if empty_completion {
                 div().id(SharedString::from(event.id.clone()))
             } else {

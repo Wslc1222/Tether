@@ -54,6 +54,13 @@ pub(super) fn turn_minimap_items(
                         has_reply |= !text.trim().is_empty();
                         (text.as_str(), true)
                     }
+                    SessionEventKind::Plan { entries } => {
+                        let Some(entry) = entries.first() else {
+                            continue;
+                        };
+                        substantial = true;
+                        (entry.content.as_str(), false)
+                    }
                     SessionEventKind::ToolCall {
                         tool_name, summary, ..
                     } => {

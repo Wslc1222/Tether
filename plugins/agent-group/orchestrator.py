@@ -211,7 +211,10 @@ class Turn:
     timed_out: bool = False
     started_at: float | None = None
     last_activity_at: float = 0.0
-    running_tools: int = 0
+    anonymous_tools: int = 0
+    active_tool_ids: set[str] = field(default_factory=set)
+    finished_tool_ids: set[str] = field(default_factory=set)
+
     stalled_warned: bool = False
     paused_at: float | None = None
     option_sync: dict[str, str | None] | None = None
@@ -222,6 +225,10 @@ class Turn:
     posted_to_group: bool = False
     delegated_via_post: bool = False
     posted_return_ids: list[int] = field(default_factory=list)
+
+    @property
+    def running_tools(self):
+        return self.anonymous_tools + len(self.active_tool_ids)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -2639,7 +2646,21 @@ class Orchestrator:
                 or not turn.started or turn.request_id != request_id):
             return
 
-        if event_type in ("thought_delta", "assistant_delta", "tool_call", "usage_updated"):
+        if event_type == "tool_call":
+            call_id = kind.get("call_id")
+            if call_id:
+                if call_id in turn.finished_tool_ids:
+                    return
+                status = kind.get("status")
+                finished = status in ("completed", "failed") if status else kind.get("ok") is not None
+                if finished:
+                    turn.active_tool_ids.discard(call_id)
+                    turn.finished_tool_ids.add(call_id)
+                else:
+                    turn.active_tool_ids.add(call_id)
+            else:
+                turn.anonymous_tools = max(0, turn.anonymous_tools + (1 if kind.get("ok") is None else -1))
+        if event_type in ("thought_delta", "assistant_delta", "tool_call", "plan", "usage_updated"):
             if self._group_requests.get(session_id) == (turn.group_id, request_id):
                 self.app.track_session_unread(turn.group_id, session_id, request_id, read_if_visible=False)
             self._record_activity(turn)
@@ -2654,7 +2675,6 @@ class Orchestrator:
         elif event_type == "tool_call":
             if turn.message_id is not None:
                 self.store.flush_message_deltas(turn.message_id)
-            turn.running_tools = max(0, turn.running_tools + (1 if kind.get("ok") is None else -1))
             tool_name = " ".join(kind["tool_name"].split())[:60]
             if tool_name and turn.message_id is not None:
                 self.store.update_message(turn.message_id, tool_hint=tool_name)

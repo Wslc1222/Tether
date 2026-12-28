@@ -1238,3 +1238,98 @@ fn graphics_limits_count_nested_series_and_paths_together() {
         }
     }
 }
+
+#[test]
+fn message_surfaces_and_blocks_match_schema_and_contract() {
+    let src = include_str!("../src/ui/chat.rs");
+    let schema: serde_json::Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let section = PLUGIN_CONTRACT_DOC
+        .split("### ChatMessageSurface 与 ChatMessageBlock")
+        .nth(1)
+        .unwrap()
+        .split("### ")
+        .next()
+        .unwrap();
+    for (name, field) in [
+        ("ChatMessageSurface", "enum"),
+        ("ChatMessageBlock", "oneOf"),
+    ] {
+        let variants = extract_ui_enum_variants(src, name);
+        let wire: BTreeSet<_> = schema["$defs"][name][field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .or_else(|| v["properties"]["kind"]["const"].as_str())
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(variants, wire);
+        for v in variants {
+            let prefix = if field == "enum" { "-" } else { "|" };
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{prefix} `{v}` "))),
+                "{v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn structured_process_items_and_runner_snapshots_share_content_schema() {
+    use serde_json::{json, Value};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = |name: &str| {
+        jsonschema::draft202012::new(
+            &json!({"$defs":schema["$defs"],"$ref":format!("#/$defs/{name}")}),
+        )
+        .unwrap()
+    };
+    let runner = validator("PluginRunnerEvent");
+    let process = validator("ChatProcessItem");
+    let mut tool = json!({"type":"tool_call","kind":"execute","call_id":"c","tool_name":"sh","summary":"检查","status":"completed","ok":true,
+        "locations":[{"path":"a","line":1}],"content":[{"type":"text","text":"结果"},{"type":"terminal","command":"test","output":"ok","exit_code":0},{"type":"diff","path":"x","patch":"+x","truncated":true,"original_bytes":9000}]});
+    for value in [
+        &tool,
+        &json!({"type":"plan","entries":[{"content":"编译","status":"in_progress","priority":"low"}]}),
+        &json!({"type":"plan","entries":[]}),
+    ] {
+        runner.validate(value).unwrap();
+        serde_json::from_value::<tether_plugins::PluginTurnEvent>(value.clone()).unwrap();
+        serde_json::from_value::<tether_core::SessionEventKind>(value.clone()).unwrap();
+    }
+    tool.as_object_mut().unwrap().remove("type");
+    tool["tool_kind"] = json!("execute");
+    tool["kind"] = json!("tool_call");
+    process.validate(&tool).unwrap();
+    let parsed: tether_plugins::ui::ChatProcessItem = serde_json::from_value(tool.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), tool);
+    tool["content"][1]["env"] = json!({"secret":"blocked"});
+    assert!(!process.is_valid(&tool));
+    assert!(serde_json::from_value::<tether_plugins::ui::ChatProcessItem>(tool).is_err());
+    let src = include_str!("../../tether-core/src/event.rs");
+    for name in ["ToolCallKind", "ToolCallStatus", "ToolCallContent"] {
+        let variants = extract_ui_enum_variants(src, name);
+        let def = &schema["$defs"][name];
+        let wire: BTreeSet<_> = def["enum"]
+            .as_array()
+            .or_else(|| def["oneOf"].as_array())
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .or_else(|| v["properties"]["type"]["const"].as_str())
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(variants, wire);
+        for key in variants {
+            assert!(PLUGIN_CONTRACT_DOC.contains(&key));
+        }
+    }
+}

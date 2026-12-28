@@ -1774,6 +1774,7 @@ fn chat_message_preserves_turn_projection_and_patches_its_slots() {
         panic!("缺少 ChatMessage");
     };
     assert!(implicit.changed_files.is_none() && implicit.process_groups.is_none());
+    assert!(implicit.surface.is_none() && implicit.blocks.is_none());
 
     let schema = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"
@@ -1783,6 +1784,29 @@ fn chat_message_preserves_turn_projection_and_patches_its_slots() {
     let frame = |root| json!({"id":"1","method":"ui.render","params":{"slot":"modal","root":root}});
     validator.validate(&frame(wire.clone())).unwrap();
     validator.validate(&frame(patched)).unwrap();
+    let mut ordered = json!({"kind":"chat_message","role":"assistant","surface":"elevated","card_tone":"info","blocks":[
+        {"kind":"turn_stream","session_id":"s","request_id":"r","include":[]},
+        {"kind":"custom","node":{"kind":"row","children":[{"kind":"button","label":"回复","action_id":"go","key":"inner"}]}},
+        {"kind":"plan","entries":[{"content":"验证","status":"in_progress","priority":"low"}]}
+    ]});
+    validator.validate(&frame(ordered.clone())).unwrap();
+    let mut parsed: UiNode = serde_json::from_value(ordered.clone()).unwrap();
+    let mut visited = false;
+    parsed.visit(&mut |node| visited |= node.key() == Some("inner"));
+    assert!(visited);
+    assert!(parsed.patch_by_key(
+        "inner",
+        serde_json::from_value(json!({"kind":"text","key":"inner","value":"完成"})).unwrap()
+    ));
+    assert_eq!(
+        serde_json::to_value(parsed).unwrap()["blocks"][1]["node"]["children"][0]["value"],
+        "完成"
+    );
+    ordered["content"] = json!("冲突");
+    assert!(!validator.is_valid(&frame(ordered.clone())));
+    ordered["content"] = serde_json::Value::Null;
+    ordered["blocks"][1]["node"]["children"][0] = json!({"kind":"scroll","children":[]});
+    assert!(!validator.is_valid(&frame(ordered)));
     for (field, value) in [
         ("role", json!("operator")),
         ("source_turn", json!({"session_id":"session"})),

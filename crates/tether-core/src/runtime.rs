@@ -241,6 +241,9 @@ struct TurnTiming {
     first_output_at_ms: Option<u64>,
     first_text_at_ms: Option<u64>,
     active_tools: HashMap<String, u32>,
+    active_ids: HashSet<String>,
+    seen_ids: HashSet<String>,
+    budget: crate::budget::TurnBudget,
     tool_calls: u32,
     pause_started_at_ms: Option<u64>,
     tool_and_wait_ms: u64,
@@ -2041,11 +2044,15 @@ impl TetherRuntime {
                 return Ok(());
             }
             RunnerEvent::Progress(
-                kind @ (SessionEventKind::ThoughtDelta { .. }
+                mut kind @ (SessionEventKind::Plan { .. }
+                | SessionEventKind::ThoughtDelta { .. }
                 | SessionEventKind::AssistantDelta { .. }
                 | SessionEventKind::ToolCall { .. }),
             ) => {
                 let active = state.active.get_mut(session_id).unwrap();
+                if !active.timing.budget.accept(&mut kind) {
+                    return Ok(());
+                }
                 active.observe_progress(&kind, active.elapsed_ms());
                 return self.record_event(
                     &mut state.store,
@@ -2258,8 +2265,25 @@ impl ActiveRequest {
                 timing.first_text_at_ms.get_or_insert(elapsed_ms);
             }
             SessionEventKind::ThoughtDelta { text } if !text.is_empty() => {}
-            SessionEventKind::ToolCall { tool_name, ok, .. } => {
-                if ok.is_none() {
+            SessionEventKind::Plan { .. } => {}
+            SessionEventKind::ToolCall {
+                tool_name,
+                ok,
+                call_id,
+                status,
+                ..
+            } => {
+                if let Some(id) = call_id.as_ref().filter(|s| !s.is_empty()) {
+                    let first = timing.seen_ids.insert(id.clone());
+                    if first {
+                        timing.tool_calls += 1;
+                    }
+                    if status.map_or(*ok, crate::ToolCallStatus::ok).is_some() {
+                        timing.active_ids.remove(id);
+                    } else if first {
+                        timing.active_ids.insert(id.clone());
+                    }
+                } else if ok.is_none() {
                     *timing.active_tools.entry(tool_name.clone()).or_default() += 1;
                     timing.tool_calls += 1;
                 } else if let Some(active) = timing.active_tools.get_mut(tool_name) {
@@ -2279,7 +2303,8 @@ impl ActiveRequest {
     }
 
     fn update_pause(&mut self, elapsed_ms: u64) {
-        let blocked = !self.timing.active_tools.is_empty()
+        let blocked = !self.timing.active_ids.is_empty()
+            || !self.timing.active_tools.is_empty()
             || self.pending_question.is_some()
             || !self.approvals.is_empty();
         if blocked {
@@ -2312,6 +2337,9 @@ impl TurnTiming {
             first_output_at_ms: None,
             first_text_at_ms: None,
             active_tools: HashMap::new(),
+            active_ids: HashSet::new(),
+            seen_ids: HashSet::new(),
+            budget: Default::default(),
             tool_calls: 0,
             pause_started_at_ms: None,
             tool_and_wait_ms: 0,

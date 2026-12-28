@@ -1,15 +1,22 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
-use gpui_kit::{base::h_flex, component::Icon, *};
-use tether_core::{SessionEventKind, SessionStatus};
-use tether_plugins::ui::{ChatMessage, ChatMessageAppearance, Tone};
+use gpui_kit::{
+    base::{h_flex, v_flex},
+    component::Icon,
+    *,
+};
+use tether_plugins::ui::{
+    ChatMessage, ChatMessageAppearance, ChatMessageBlock as Block, ChatMessageRole, Tone,
+    TurnStreamPart,
+};
 
 use crate::ui::chat::{
+    blocks::{self, BlockView, Projection},
     message::{image_thumbnail, sender_header, Message},
     process::{self, DisclosureState},
 };
 
-use super::{plugin_icon, tone_color, FileSource, Palette, PluginRenderer};
+use super::{plugin_icon, tone_color, Palette, PluginRenderer};
 
 impl PluginRenderer<'_, '_> {
     pub(super) fn render_chat_message(
@@ -36,31 +43,16 @@ impl PluginRenderer<'_, '_> {
                 })
                 .collect()
         };
-        let row = node.source_turn.as_ref().and_then(|source| {
-            self.console
-                .sessions
-                .iter()
-                .find(|row| row.session.id == source.session_id)
-        });
-        let (workspace, file_source) = match (&node.source_turn, row) {
-            (None, _) => (self.markdown_workspace, self.file_source.clone()),
-            (Some(_), None) => (None, FileSource::Unavailable),
-            (_, Some(row)) => (
-                self.console
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == row.session.workspace_id)
-                    .map(|w| w.path.as_path()),
-                FileSource::Session(row.session.id.clone().into()),
-            ),
+        let console = self.console;
+        let (_, workspace, file_source) = match &node.source_turn {
+            Some(source) => blocks::source(console, &source.session_id),
+            None => (None, self.markdown_workspace, self.file_source.clone()),
         };
         let outer_workspace = self.markdown_workspace;
         self.markdown_workspace = workspace;
         let outer_source = std::mem::replace(&mut self.file_source, file_source);
         let actions = action_nodes(&node.actions, "actions", self);
         let tags = action_nodes(&node.tags, "tags", self);
-        self.markdown_workspace = outer_workspace;
-        let file_source = std::mem::replace(&mut self.file_source, outer_source);
 
         let scope = format!("plugin/{}/{:?}/{path}/", self.plugin, self.slot);
         let mut message = Message::new(&scope, node.role);
@@ -69,7 +61,8 @@ impl PluginRenderer<'_, '_> {
         message.hover_actions =
             node.actions_visibility == Some(tether_plugins::ui::ChatActionsVisibility::Hover);
         message.workspace = workspace;
-        message.file_source = file_source;
+        message.file_source = self.file_source.clone();
+        message.surface = node.surface;
         message.content = node.content.as_deref();
         message.format = node.content_format;
         message.collapsed = node.collapsed.unwrap_or(false);
@@ -137,46 +130,6 @@ impl PluginRenderer<'_, '_> {
         }
 
         if !message.collapsed {
-            let palette = Palette::current(self.cx);
-            message.images = node
-                .images
-                .iter()
-                .enumerate()
-                .filter_map(|(index, image)| {
-                    let path = if image.path.is_absolute() {
-                        image.path.clone()
-                    } else {
-                        workspace?.join(&image.path)
-                    };
-                    Some(image_thumbnail(
-                        self.thumbnails,
-                        index,
-                        &path,
-                        image.alt.as_deref(),
-                        &message.file_source,
-                        palette,
-                        self.cx,
-                    ))
-                })
-                .collect();
-
-            if let Some(files) = &node.changed_files {
-                message.changed_files = files;
-            } else if let Some((source, row)) = node.source_turn.as_ref().zip(row) {
-                message.changed_files = row
-                    .events()
-                    .iter()
-                    .rev()
-                    .filter(|event| event.request_id.as_deref() == Some(source.request_id.as_str()))
-                    .find_map(|event| match &event.kind {
-                        SessionEventKind::Completed { changed_files, .. } => {
-                            Some(changed_files.as_slice())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-            }
-
             let opened = self
                 .widgets
                 .message_disclosures
@@ -186,7 +139,17 @@ impl PluginRenderer<'_, '_> {
             let expanded = |key: &str| opened.borrow().contains(key);
             let toggle = opened.clone();
             let view = self.cx.weak_entity();
+            let cache = self.widgets.inline_diffs.clone();
+            let compact = message.appearance == ChatMessageAppearance::Compact;
             let state = DisclosureState {
+                view: BlockView {
+                    workspace,
+                    file_source: &message.file_source,
+                    compact,
+                    user: node.role == ChatMessageRole::User,
+                    thumbnails: self.thumbnails,
+                    cache: &cache,
+                },
                 scope: &scope,
                 expanded: &expanded,
                 toggle: Rc::new(move |key, cx| {
@@ -199,50 +162,134 @@ impl PluginRenderer<'_, '_> {
                     }
                 }),
             };
-            if let Some(groups) = &node.process_groups {
-                message.processes = groups
-                    .iter()
-                    .filter_map(|group| {
-                        process::render_explicit(group, &state, self.window, self.cx)
-                    })
-                    .map(IntoElement::into_any_element)
-                    .collect();
-            } else if let Some((source, row)) = node.source_turn.as_ref().zip(row) {
-                let events = row.events();
-                let request = Some(source.request_id.as_str());
-                let live = row.session.status == SessionStatus::Running
-                    && events.last().and_then(|event| event.request_id.as_deref()) == request;
-                let mut remaining = events;
-                while let Some((event, rest)) = remaining.split_first() {
-                    if event.request_id.as_deref() == request {
-                        if let Some(run) = process::process_run(remaining) {
-                            remaining = &remaining[run.events.len()..];
-                            message.processes.push(
-                                process::render_events(
-                                    run,
-                                    live,
-                                    remaining.is_empty(),
-                                    &state,
-                                    self.window,
-                                    self.cx,
-                                )
-                                .into_any_element(),
-                            );
+            if let Some(blocks) = &node.blocks {
+                let mut projections = HashMap::new();
+                for (index, block) in blocks.iter().enumerate() {
+                    let id = blocks::scope(&scope, block, index);
+                    let expanded = |item: &str| (state.expanded)(&format!("{id}{item}"));
+                    let prefix = id.clone();
+                    let toggle = state.toggle.clone();
+                    let scoped = DisclosureState {
+                        view: state.view,
+                        scope: &id,
+                        expanded: &expanded,
+                        toggle: Rc::new(move |item, cx| toggle(&format!("{prefix}{item}"), cx)),
+                    };
+
+                    let elements: Vec<_> = match block {
+                        Block::Custom { node } => self
+                            .node(node, id.clone().into(), false)
+                            .into_iter()
+                            .collect(),
+                        Block::TurnStream {
+                            session_id,
+                            request_id,
+                            include,
+                            ..
+                        } => {
+                            if include.as_ref().is_some_and(Vec::is_empty) {
+                                continue;
+                            }
+                            projections
+                                .entry((session_id, request_id))
+                                .or_insert_with(|| Projection::new(console, session_id, request_id))
+                                .render(include.as_deref(), &scoped, compact, self.window, self.cx)
+                        }
+                        Block::Text { text, .. }
+                            if blocks.len() == 1
+                                && node.role == ChatMessageRole::System
+                                && node.appearance.is_none()
+                                && node.surface.is_none() =>
+                        {
+                            message.content = Some(text);
                             continue;
                         }
+                        _ => scoped
+                            .view
+                            .render(
+                                blocks::BlockRef::Message(block),
+                                &scoped,
+                                self.window,
+                                self.cx,
+                            )
+                            .into_iter()
+                            .collect(),
+                    };
+                    if !elements.is_empty() {
+                        message.blocks.push(
+                            v_flex()
+                                .id(SharedString::from(id))
+                                .min_w_0()
+                                .gap_2()
+                                .children(elements)
+                                .into_any_element(),
+                        );
                     }
-                    remaining = rest;
                 }
-                // 显式 process_groups（包括空数组）由插件自行控制，不补投影或占位。
-                message.streaming_placeholder = live
-                    && node.role == tether_plugins::ui::ChatMessageRole::Assistant
-                    && message.processes.is_empty()
-                    && message.content.is_none_or(|text| text.trim().is_empty())
-                    && message.images.is_empty()
-                    && message.changed_files.is_empty()
-                    && message.quote.is_none();
+            } else {
+                let palette = Palette::current(self.cx);
+                message.images = node
+                    .images
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, image)| {
+                        let path = if image.path.is_absolute() {
+                            image.path.clone()
+                        } else {
+                            workspace?.join(&image.path)
+                        };
+                        Some(image_thumbnail(
+                            self.thumbnails,
+                            index,
+                            &path,
+                            image.alt.as_deref(),
+                            &message.file_source,
+                            palette,
+                            self.cx,
+                        ))
+                    })
+                    .collect();
+
+                let projection = node
+                    .source_turn
+                    .as_ref()
+                    .filter(|_| node.process_groups.is_none() || node.changed_files.is_none())
+                    .map(|source| Projection::new(console, &source.session_id, &source.request_id));
+                message.changed_files = node
+                    .changed_files
+                    .as_deref()
+                    .or_else(|| projection.as_ref().map(Projection::changed_files))
+                    .unwrap_or_default();
+
+                if let Some(groups) = &node.process_groups {
+                    message.processes = groups
+                        .iter()
+                        .filter_map(|group| {
+                            process::render_explicit(group, &state, self.window, self.cx)
+                        })
+                        .map(IntoElement::into_any_element)
+                        .collect();
+                } else if let Some(turn) = projection {
+                    message.processes = turn.render(
+                        Some(&[TurnStreamPart::Process]),
+                        &state,
+                        false,
+                        self.window,
+                        self.cx,
+                    );
+                    // 显式 process_groups（包括空数组）由插件自行控制，不补投影或占位。
+                    message.streaming_placeholder = turn.live
+                        && node.role == tether_plugins::ui::ChatMessageRole::Assistant
+                        && message.processes.is_empty()
+                        && message.content.is_none_or(|text| text.trim().is_empty())
+                        && message.images.is_empty()
+                        && message.changed_files.is_empty()
+                        && message.quote.is_none();
+                }
             }
         }
+        self.markdown_workspace = outer_workspace;
+        self.file_source = outer_source;
 
         div()
             .id(path)

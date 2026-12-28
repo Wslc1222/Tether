@@ -98,7 +98,16 @@ impl PluginHost {
                         } => images.push(PathBuf::from(path)),
                         UiNode::Avatar { src, .. } => images.extend(src.iter().cloned()),
                         UiNode::ChatMessage(m) => {
-                            images.extend(m.images.iter().map(|i| i.path.clone()));
+                            if let Some(blocks) = &m.blocks {
+                                for block in blocks {
+                                    if let crate::ui::ChatMessageBlock::Images { items, .. } = block
+                                    {
+                                        images.extend(items.iter().map(|i| i.path.clone()));
+                                    }
+                                }
+                            } else {
+                                images.extend(m.images.iter().map(|i| i.path.clone()));
+                            }
                             images.extend(m.sender.as_ref().and_then(|s| s.avatar_src.clone()));
                         }
                         UiNode::Textarea { completions, .. }

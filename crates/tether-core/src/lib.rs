@@ -3,6 +3,7 @@
 //! 约束：零 UI、特定云端 Bot 与 HTTP 框架依赖。
 
 mod attachments;
+mod budget;
 pub use attachments::{AttachmentCleanup, AttachmentScan, ManagedDraftFile, PromptImageSource};
 pub mod bot_tools;
 pub mod bus;
@@ -18,7 +19,10 @@ mod usage;
 pub mod workspace;
 
 pub use bus::{EventBus, RuntimeEvent};
-pub use event::{ImageAttachment, SessionEvent, SessionEventKind, SessionEventsPage};
+pub use event::{
+    ImageAttachment, PlanEntry, PlanPriority, PlanStatus, SessionEvent, SessionEventKind,
+    SessionEventsPage, ToolCallContent, ToolCallKind, ToolCallStatus, ToolLocation,
+};
 pub use runner::{
     slash_completion_range, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken,
     PendingApproval, PendingUserQuestion, PermissionMode, RunnerApprovalRequest, RunnerBrand,

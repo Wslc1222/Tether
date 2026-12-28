@@ -126,8 +126,8 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
         RunnerEvent::TurnDispatched,
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
-        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edit, summary: title, ok: None }),
-        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edited, summary: done, ok: Some(true) }),
+        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edit, summary: title, ok: None , ..}),
+        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edited, summary: done, ok: Some(true) , ..}),
         RunnerEvent::Progress(SessionEventKind::ToolCall { summary: failing, ok: None, .. }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { summary: failed, ok: Some(false), .. }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: second }),
@@ -1157,4 +1157,37 @@ fn legacy_fallback_preserves_both_errors_and_rejects_unrelated_invalid_params() 
         assert_eq!(messages.len(), 3);
         assert!(matches!(result, Err(RunnerError::Runtime(message)) if message.contains(error)));
     }
+}
+
+#[test]
+fn acp_partial_updates_emit_complete_safe_snapshots_and_plans() {
+    let mut turn = Turn::default();
+    let mut events = vec![];
+    for update in [
+        json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"写入","kind":"edit","locations":[{"path":"x","line":8}],"rawInput":{"password":"secret"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"检查"}},{"type":"diff","path":"x","oldText":"旧","newText":"新"},{"type":"terminal","terminalId":"t","command":"test","output":"通过","exitCode":0}]}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"pending"}),
+        json!({"sessionUpdate":"plan","entries":[{"content":"交付","status":"in_progress","priority":"high"}]}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"b","kind":"future"}),
+    ] {
+        turn.update(&update, &mut |event| {
+            if let RunnerEvent::Progress(kind) = event {
+                events.push(serde_json::to_value(kind).unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(events.len(), 5);
+    let done = &events[2];
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["locations"][0]["line"], 8);
+    assert_eq!(done["content"][0]["text"], "检查");
+    assert_eq!(done["content"][1]["new_text"], "新");
+    assert_eq!(done["content"][2]["output"], "通过");
+    assert_eq!(events[3]["entries"][0]["priority"], "high");
+    assert_eq!(events[4]["kind"], "other");
+    assert!(!json!(events).to_string().contains("secret"));
 }

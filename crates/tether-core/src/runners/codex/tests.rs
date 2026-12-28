@@ -218,7 +218,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
         RunnerEvent::TurnDispatched,
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
-        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) }),
+        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) , ..}),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: last }),
     ] if id == "codex-thread" && model == "active-model" && level == "xhigh"
@@ -1691,4 +1691,53 @@ for line in sys.stdin:
             }
         }
     }
+}
+
+#[test]
+fn codex_structured_items_and_legacy_fallback() {
+    let mut turn = CodexTurn {
+        thread_id: "t".into(),
+        ..Default::default()
+    };
+    let mut events = vec![];
+    for (method, mut params) in [
+        (
+            "item/completed",
+            json!({"item":{"type":"commandExecution","id":"c","command":"test","aggregatedOutput":"日志","exitCode":1,"env":{"key":"secret"}}}),
+        ),
+        (
+            "item/completed",
+            json!({"item":{"type":"fileChange","id":"e","changes":[{"path":"x","kind":{"type":"update"},"diff":"+x"}]}}),
+        ),
+        (
+            "turn/plan/updated",
+            json!({"plan":[{"step":"检查","status":"inProgress"}]}),
+        ),
+        (
+            "item/started",
+            json!({"item":{"type":"webSearch","query":"查询"}}),
+        ),
+        (
+            "item/completed",
+            json!({"item":{"type":"dynamicToolCall","id":"d","tool":"测试","kind":"future"}}),
+        ),
+    ] {
+        params["threadId"] = json!("t");
+        turn.on_notification(method, params, &mut |e| {
+            if let RunnerEvent::Progress(k) = e {
+                events.push(serde_json::to_value(k).unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(events[0]["call_id"], "c");
+    assert_eq!(events[0]["content"][0]["output"], "日志");
+    assert_eq!(events[0]["ok"], false);
+    assert_eq!(events[1]["content"][0]["patch"], "+x");
+    assert_eq!(events[1]["locations"][0]["path"], "x");
+    assert_eq!(events[2]["entries"][0]["status"], "in_progress");
+    assert_eq!(events[3]["kind"], "search");
+    assert_eq!(events[4]["kind"], "other");
+    assert!(!json!(events).to_string().contains("secret"));
 }

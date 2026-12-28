@@ -7,10 +7,11 @@ use crate::{
     RunnerSlashCommand, RunnerSlashInvocation, SessionEventKind, SessionUsage, TokenBreakdown,
     UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
+use crate::{ToolCallContent, ToolCallKind, ToolCallStatus, ToolLocation};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::Path,
@@ -1090,17 +1091,8 @@ fn send_rpc(mut input: impl Write, message: Value) -> Result<(), RunnerError> {
 struct Turn {
     usage: SessionUsage,
     summary: String,
-    tools: HashMap<String, ToolCall>,
+    tools: crate::budget::TurnBudget,
     changed_files: BTreeSet<String>,
-}
-
-#[derive(Default)]
-struct ToolCall {
-    name: String,
-    summary: String,
-    edits_files: bool,
-    locations: BTreeSet<String>,
-    diffs: BTreeSet<String>,
 }
 
 impl Turn {
@@ -1174,71 +1166,131 @@ impl Turn {
                     SessionEventKind::ThoughtDelta { text: text.into() }
                 }
             }
-            Some(kind @ ("tool_call" | "tool_call_update")) => {
+            Some("plan") => {
+                let Some(plan) = SessionEventKind::plan(&update["entries"]) else {
+                    return Ok(());
+                };
+                plan
+            }
+            Some("tool_call" | "tool_call_update") => {
                 let Some(id) = update["toolCallId"].as_str() else {
                     return Ok(());
                 };
-                let is_initial = kind == "tool_call";
-                let tool = if is_initial {
-                    self.tools.entry(id.into()).or_default()
-                } else if let Some(tool) = self.tools.get_mut(id) {
-                    tool
-                } else {
+                let previous = self.tools.latest.get(id);
+                let mut snapshot =
+                    previous
+                        .cloned()
+                        .unwrap_or_else(|| SessionEventKind::ToolCall {
+                            call_id: Some(id.to_owned()),
+                            tool_name: "工具调用".into(),
+                            summary: String::new(),
+                            kind: None,
+                            status: Some(ToolCallStatus::Pending),
+                            ok: None,
+                            locations: vec![],
+                            content: vec![],
+                        });
+                let SessionEventKind::ToolCall {
+                    tool_name,
+                    summary,
+                    kind,
+                    status,
+                    locations,
+                    content,
+                    ..
+                } = &mut snapshot
+                else {
+                    unreachable!()
+                };
+                if let Some(raw) = update["kind"].as_str() {
+                    *kind = serde_json::from_value(Value::String(raw.into())).ok();
+                    if raw != "other" {
+                        *tool_name = raw.to_owned();
+                    }
+                }
+                if let Some(title) = update["title"].as_str() {
+                    *summary = title.into();
+                    if (*kind == Some(ToolCallKind::Other) || kind.is_none()) && !title.is_empty() {
+                        *tool_name = title.into();
+                    }
+                }
+                if let Ok(next) = serde_json::from_value::<ToolCallStatus>(update["status"].clone())
+                {
+                    if status.and_then(ToolCallStatus::ok).is_some() && next.ok().is_none() {
+                        return Ok(());
+                    }
+                    *status = Some(next);
+                }
+                if let Some(list) = update["locations"].as_array() {
+                    locations
+                        .extend(list.iter().filter_map(|v| {
+                            serde_json::from_value::<ToolLocation>(v.clone()).ok()
+                        }));
+                }
+                if let Some(items) = update["content"].as_array() {
+                    *content = items
+                        .iter()
+                        .filter_map(|item| {
+                            // 仅映射协议允许的展示字段；不读取 rawInput/rawOutput、环境或本地文件。
+                            Some(match item["type"].as_str()? {
+                                "content" => ToolCallContent::Text {
+                                    text: item["content"]["text"].as_str()?.into(),
+                                    truncated: None,
+                                    original_bytes: None,
+                                },
+                                "diff" => ToolCallContent::Diff {
+                                    path: item["path"].as_str()?.into(),
+                                    old_text: item["oldText"].as_str().map(str::to_owned),
+                                    new_text: item["newText"].as_str().map(str::to_owned),
+                                    patch: item["patch"].as_str().map(str::to_owned),
+                                    truncated: None,
+                                    original_bytes: None,
+                                },
+                                "terminal"
+                                    if item["output"].is_string()
+                                        || item["command"].is_string() =>
+                                {
+                                    ToolCallContent::Terminal {
+                                        command: item["command"].as_str().map(str::to_owned),
+                                        output: item["output"].as_str().unwrap_or_default().into(),
+                                        exit_code: item["exitCode"]
+                                            .as_i64()
+                                            .and_then(|n| n.try_into().ok()),
+                                        truncated: None,
+                                        original_bytes: None,
+                                    }
+                                }
+                                _ => return None,
+                            })
+                        })
+                        .take(33)
+                        .collect();
+                }
+                if !self.tools.accept(&mut snapshot) {
                     return Ok(());
-                };
-                let tool_kind = update["kind"].as_str();
-                if is_initial {
-                    let title = update["title"].as_str().unwrap_or_default();
-                    tool.name = tool_kind
-                        .filter(|kind| *kind != "other")
-                        .or_else(|| (!title.is_empty()).then_some(title))
-                        .unwrap_or("工具调用")
-                        .into();
-                    if title != tool.name {
-                        tool.summary = title.into();
+                }
+                if let SessionEventKind::ToolCall {
+                    ok: Some(true),
+                    kind,
+                    locations,
+                    content,
+                    ..
+                } = &snapshot
+                {
+                    if matches!(
+                        kind,
+                        Some(ToolCallKind::Edit | ToolCallKind::Delete | ToolCallKind::Move)
+                    ) {
+                        self.changed_files
+                            .extend(locations.iter().map(|loc| loc.path.clone()));
                     }
-                }
-                tool.edits_files |= matches!(tool_kind, Some("edit" | "delete" | "move"));
-                if let Some(locations) = update["locations"].as_array() {
-                    tool.locations.extend(
-                        locations
-                            .iter()
-                            .filter_map(|location| location["path"].as_str().map(str::to_owned)),
-                    );
-                }
-                if let Some(content) = update["content"].as_array() {
-                    tool.diffs.extend(content.iter().filter_map(|item| {
-                        (item["type"] == "diff")
-                            .then(|| item["path"].as_str())
-                            .flatten()
-                            .map(str::to_owned)
-                    }));
-                }
-
-                let ok = if is_initial {
-                    None
-                } else {
-                    match update["status"].as_str() {
-                        Some("completed") => Some(true),
-                        Some("failed") => Some(false),
-                        _ => return Ok(()),
-                    }
-                };
-                let event = SessionEventKind::ToolCall {
-                    tool_name: tool.name.clone(),
-                    summary: tool.summary.clone(),
-                    ok,
-                };
-                if ok.is_some() {
-                    let tool = self.tools.remove(id).expect("已记录工具调用");
-                    if ok == Some(true) {
-                        self.changed_files.extend(tool.diffs);
-                        if tool.edits_files {
-                            self.changed_files.extend(tool.locations);
+                    for item in content {
+                        if let ToolCallContent::Diff { path, .. } = item {
+                            self.changed_files.insert(path.clone());
                         }
                     }
                 }
-                event
+                snapshot
             }
             _ => return Ok(()),
         };

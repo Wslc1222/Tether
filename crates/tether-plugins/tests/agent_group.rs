@@ -1155,11 +1155,19 @@ fn composer_queue(view: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+fn block<'a>(node: &'a Value, kind: &str) -> &'a Value {
+    node["blocks"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|b| b["kind"] == kind))
+        .unwrap_or(&Value::Null)
+}
+
 fn has_text(root: &Value, text: &str) -> bool {
     find_node(root, &|node| {
         node["value"] == text
-            || node["content"] == text
-            || node["status_detail"] == text
+            || block(node, "text")["text"] == text
+            || (node["collapsed"] != true && block(node, "markdown")["text"] == text)
+            || block(node, "status")["detail"] == text
             || node["sender"]["name"] == text
             || node["directions"]
                 .as_array()
@@ -1651,7 +1659,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
         .wait_main(|view| find_node(view, &matches_turn).is_some())
         .await;
     let empty = find_node(&pending, &matches_turn).unwrap();
-    assert!(empty["content"].is_null() && empty["status_detail"].is_null());
+    assert!(block(empty, "markdown").is_null() && block(empty, "status")["thinking"] == true);
 
     a.delta("已读发布");
     group.wait_main(|view| has_text(view, "已读发布")).await;
@@ -1674,7 +1682,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
         .iter()
         .find(|frame| {
             frame["method"] == "ui.render_patch"
-                && frame["params"]["node"]["content"] == "已读发布说明"
+                && block(&frame["params"]["node"], "markdown")["text"] == "已读发布说明"
         })
         .unwrap();
     let message = &patch["params"]["node"];
@@ -2192,7 +2200,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     let avatar = find_node(target, &|n| n["kind"] == "avatar").unwrap();
     assert_eq!(avatar["shape"], "squircle");
     assert_eq!(avatar["size"], 44);
-    let message = find_node(&streaming, &|n| n["content"] == REPORT).unwrap();
+    let message = find_node(&streaming, &|n| block(n, "markdown")["text"] == REPORT).unwrap();
     assert_eq!(message["sender"]["avatar_seed"], avatar["seed"]);
     assert_eq!(message["sender"]["avatar_shape"], "squircle");
     group.click_node(target, RightPanel, None).await;
@@ -2294,7 +2302,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
         .await;
     assert!(find_node(&failure, &|card| {
         card["appearance"] == "danger"
-            && card["status_tone"] == "danger"
+            && block(card, "status")["tone"] == "danger"
             && has_text(card, REPORT)
             && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))
     })
@@ -2593,18 +2601,19 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
         .wait_main(|view| {
             keyed(view, "composer_input").is_some_and(|field| field["revision"] == revision + 1)
                 && find_node(view, &|node| {
-                    node["kind"] == "chat_message" && node["images"][0]["path"] == path
+                    node["kind"] == "chat_message"
+                        && block(node, "images")["items"][0]["path"] == path
                 })
                 .is_some()
         })
         .await;
     let bubble = find_node(&view, &|node| {
-        node["kind"] == "chat_message" && node["images"][0]["path"] == path
+        node["kind"] == "chat_message" && block(node, "images")["items"][0]["path"] == path
     })
     .unwrap();
     assert_eq!(bubble["role"], "user");
     assert_eq!(
-        bubble["images"][0],
+        block(bubble, "images")["items"][0],
         json!({"path":path, "alt":"截图.png", "media_type":"image/png"})
     );
     group
@@ -2686,12 +2695,12 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
     let view = group
         .wait_main(|view| has_text(view, "@成员 A 比较两张图"))
         .await;
-    assert!(
-        find_node(&view, &|node| node["images"].as_array().is_some_and(
-            |images| { images.iter().any(|image| image["alt"] == "补充.png") }
-        ))
-        .is_some()
-    );
+    assert!(find_node(&view, &|node| block(node, "images")["items"]
+        .as_array()
+        .is_some_and(|images| {
+            images.iter().any(|image| image["alt"] == "补充.png")
+        }))
+    .is_some());
     mixed.complete();
     group.finish().await;
 }
@@ -2816,7 +2825,10 @@ async fn changing_avatar_preserves_live_session_and_updates_stream_and_completio
     assert!(member.get("avatar").is_none());
     turn.delta("头像已更新");
     let view = group.wait_main(|v| has_text(v, "头像已更新")).await;
-    let sender = &find_node(&view, &|n| n["content"] == "头像已更新").unwrap()["sender"];
+    let sender = &find_node(&view, &|n| {
+        has_text(n, "头像已更新") && n["kind"] == "chat_message"
+    })
+    .unwrap()["sender"];
     let completion = &keyed(&view, "composer_input").unwrap()["completions"][0]["items"][0];
     for node in [sender, completion] {
         assert_eq!(node["avatar_shape"], "squircle");

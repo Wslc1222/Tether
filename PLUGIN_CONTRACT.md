@@ -111,7 +111,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `plugins.respond_dialog({request_id,submitted,values?,surface_id?})` | 回复当前调用方和视口的待处理表单。values 是对象，默认 `{}`。成功返回 `{ok:true}`，归属不符、已经处理或过期返回 `not_found`。 |
 | `plugins.release_surface({surface_id})` | 撤销该视口的槽位、WebView、动作来源和面板状态，取消所有待处理表单。允许单向事件或 RPC，返回 `{ok:true}`。 |
 | `plugins.set_context({active_workspace_id?,active_session_id?})` | 省略保留原值，null 清除，字符串替换。变更通过 app.changed 同步，后续桌面上下文更新也会覆盖共享值。返回 `{ok:true}`。 |
-| `plugins.read_local_image({plugin_id,path})` | 返回 `{mime_type,data_base64,filename}`。允许该插件数据、缓存或已授权工作区目录内的文件。目录外仅允许当前视图显式引用的绝对文件路径，包括 `image.path`、`chat_message.images[].path`、`avatar.src`、`chat_message.sender.avatar_src` 与 `textarea` / `chat_composer` 的 `completions[].items[].avatar_src`。越界符号链接和越界相对路径不能获得授权。相对路径按当前工作区解析。规范化后校验，限 10 MiB 内的 PNG、JPEG、WebP、GIF、BMP、SVG 常规文件，越界返回 forbidden。 |
+| `plugins.read_local_image({plugin_id,path})` | 返回 `{mime_type,data_base64,filename}`。允许该插件数据、缓存或已授权工作区目录内的文件。目录外仅允许当前视图显式引用的绝对文件路径，包括 `image.path`、`chat_message.images[].path`、`chat_message.blocks[kind=images].items[].path`、`avatar.src`、`chat_message.sender.avatar_src` 与 `textarea` / `chat_composer` 的 `completions[].items[].avatar_src`。越界符号链接和越界相对路径不能获得授权。相对路径按当前工作区解析。规范化后校验，限 10 MiB 内的 PNG、JPEG、WebP、GIF、BMP、SVG 常规文件，越界返回 forbidden。 |
 | `plugins.webview_init({plugin_id})` | 对应 WebView 初始化载荷。远端初始化及 settings.updated 均删除 secret 设置键。 |
 | `plugins.webview_activate({plugin_id,surface_id?})` | 激活已启用且声明 webview 的插件，从清单初始化订阅。plugin_id 为 null 时注销。返回 `{active_plugin_id}`。 |
 | `plugins.webview_rpc({plugin_id,method,params?,surface_id?})` | 复用 WebView RPC，返回内层结果。events.subscribe 只替换该远程视口的订阅。禁止转发 app.secrets_* 与 plugins.*。 |
@@ -210,6 +210,18 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | 插件请求或事件 | `runner.turn_event` | 三个定位 ID 加带 `type` 的 `event`，可报告原生会话 ID、模型选项、流式内容、工具、用量、账号、问答、审批和终态 |
 | 宿主事件 | `runner.control_response` | `response.type` 为 `question` 或 `approval`，附对应 ID 和答复 |
 | 宿主请求 | `runner.probe_account`、`runner.terminal_handoff` | 分别返回账号信息或 null、接管命令字符串或含 `command` 的对象。接管请求包含 `external_session_id` |
+
+### 工具与计划快照
+
+`runner.turn_event`、实时 `core.session_event` 和历史 `core.list_session_events` / `core.session_timeline` 共用以下事件数据。新宿主仍可读取只有 tool_name、summary、ok 的旧记录。
+
+- `tool_call` 保留 tool_name、summary、ok，新增可选 call_id、kind、status、locations、content。ToolCallKind 接受 read、edit、delete、move、search、execute、think、fetch、other。内置执行器将未知种类映射为 other。ToolCallStatus 为 pending、in_progress、completed、failed。提供 status 时，前两者的 ok 为 null，后两者依次为 true、false。
+- 同轮非空 call_id 标识一次调用。事件为完整快照，locations 是去重后的 ToolLocation 数组（path 和可选 u32 行号 line），content 整组替换。相同快照、终态后的非终态不再追加。无 ID 或空 ID 沿用旧计数和名称、摘要匹配规则。显式 ChatProcessItem 在 `kind: "tool_call"` 下用 **tool_kind** 表示工具类别，避免覆盖原语标签，其余字段相同。工具详情只在过程组展开区展示。
+- ToolCallContent 用 type 区分 `text`（text）、`diff`（path、old_text?、new_text?、patch?）、`terminal`（command?、output、exit_code?）。三者均可附 truncated 和 original_bytes。执行器只能提交可展示的文本、文件变化与命令输出，禁止传入凭据、环境变量、原始协议包。不得为补齐输出重新执行命令或读取文件。Bot MCP 仅返回 tool_name、summary、ok，不返回工具详情。
+- `plan` 的 entries 为完整 PlanEntry 数组。每项有 content、status（pending、in_progress、completed）和可选 priority（low、medium、high）。同轮只显示最新计划，空数组清空。计划计入首次活动，不计入首次正文，也不进入复制回复。
+- 内核先按 UTF-8 边界保留首尾并标记截断，再以相同结果追加 SQLite 和广播。terminal.output 限 32 KiB，diff 各份原文和 patch 各限 64 KiB。工具快照按 JSON 转义后限 128 KiB、32 条正文、128 个位置。每轮正文累计限 1 MiB，超出后保留摘要和简短截断提示。计划最多 100 项。长历史应按页读取，单事件预算不保证任意多轮的整份响应小于 2 MiB。
+
+### 执行器计时
 
 执行器将本轮指令送出后，可通过 `runner.turn_event` 上报 `event: {type: "turn_dispatched"}`，供宿主区分执行器准备耗时和模型响应耗时。宿主通过 `core.session_usage`、`core.all_session_usages` 和 `core.usage_updated` 提供可选的 `SessionUsage.last_turn_metrics`。各指标可缺省或为 null。执行器省略派发事件时，宿主从本轮开始计时，并省略 `startup_ms`。
 
@@ -498,6 +510,37 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - 宿主事件 `ui.slot_state({slot,visible})` 反映可见性变化。`ui.action` 提供 `action_id`、`origin`、`source`、`slot`、`payload`。`params.origin` 由宿主按本次派发通道写入，桌面本机为 `"desktop"`，远端为 `"remote"`。仅在明确收到 `"desktop"` 时才应由该动作触发本机选图等桌面专属操作。旧宿主缺少 origin 时按来源未知处理。`source` 标识触发控件，不能通过它或载荷判断设备。对于 `rich_blocks` 声明的语言，宿主可请求 `ui.render_block({language,code})`，插件返回 `{node,label?}`。
 
 带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。桌面点击文件会将该插件本次操作来源设为桌面，后续打开槽位不沿用之前的远端操作来源。用户点击匹配的现有本地文件时，宿主先按插件 ID 和清单顺序选取首个已启用的精确扩展名匹配项，未匹配再按相同顺序选择 `extensions = ["*"]` 兜底（每份清单至多一个，含无后缀及点文件），发送 `ui.open_file({handler_id,path,anchor,context?,presentation?})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。可选 `context` 快照包含 `{view,workspace_id?,session_id?}`，优先取消息的 `source_turn` 会话和工作区（含 actions、tags 内的嵌套图片和 Markdown），仅在未指定来源时继承外层或取视图业务焦点，仅指挥台使用活动会话或草稿作为默认值。显式来源会话已失效时禁用相对路径，绝对路径仍可打开，两个 ID 均为 null。无关联时两个 ID 为空，按只读单文件处理。此信息不授予文件权限。`presentation` 可为 `inspector`、`panel` 或 `tab`，只表达建议。桌面在非指挥台或持久辅栏已由其他插件打开时建议 inspector，其余建议 panel。文件预览收到普通 panel 建议时复用已有槽位，尚未打开时遵循用户设置的默认位置。声明式 `image` 的本地文件也走此流程，未接管时由系统打开。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，对话图片交给系统打开，其他路径在 Finder 中定位。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
+
+### ChatMessageSurface 与 ChatMessageBlock
+
+新宿主兼容旧插件。旧宿主会拒绝新增字段，发送前须确认宿主版本。省略 `surface` 沿用角色、appearance 和 card_tone 的原有推断。显式材质优先，card_tone 仅提供强调色。
+
+- `elevated` 抬升、阴影，可带细色边。
+- `tinted` 染色底和边框。
+- `subtle` 柔和底色。
+- `flat` 平面卡片。
+- `plain` 无卡片装饰。
+
+省略或传 null 的 `blocks` 使用原平铺字段。数组按顺序显示，空数组表示空主体。数组模式禁止同时设置非 null 的 content、content_format、reply_to、process_groups、changed_files、status_detail、status_tone 或非空 images。其余外壳字段继续有效，source_turn 仅指定正文和嵌入节点的文件来源与工作区。collapsed 隐藏全部块并显示 collapsed_preview。助手的 copy_text 为动作栏「复制回复」提供原文，插件应仅传正文。
+
+每块以 kind 区分。除 custom 外均可带消息内唯一稳定字符串 key，未提供时按类型与位置定位。下表中 ? 表示可选。
+
+| kind | 字段与行为 |
+| --- | --- |
+| `markdown` | text 字符串，支持正文文件链接 |
+| `text` | text 纯文本 |
+| `quote` | label 引用摘要 |
+| `process_group` | group 为上文过程组，工具调用仍属于 ChatProcessItem |
+| `diff` | path、old_text?、new_text?、patch?、summary?、collapsed?、truncated?、original_bytes?。优先显示 patch。old_text、new_text、patch 每份最多 64 KiB |
+| `terminal` | command?、output、exit_code?（i32）、live?、collapsed?、truncated?、original_bytes?。只读，output 最多 32 KiB |
+| `plan` | entries 数组，每项含 content、status（pending、in_progress、completed）、priority?（low、medium、high） |
+| `images` | items 为原 images 格式的图片数组，沿用远程图片授权规则 |
+| `changed_files` | files 为文件路径数组 |
+| `status` | detail、tone?、thinking?（布尔值） |
+| `turn_stream` | session_id、request_id、include?。按事件顺序筛选 process、content、plan、changed_files、status，省略或 null 为全部，空数组关闭，重复项不重复投影。过程内工具详情不单列。plan 投影该轮最新非空计划，清空时隐藏。文件仅绑定该块的来源，失效时不借用当前工作区 |
+| `custom` | node 为轻量 UiNode，仅用节点自己的 key 寻址，须在视图内唯一 |
+
+custom 任意深度仅允许 box、row、column、grid、card、section、collapsible、text、badge、button、icon、avatar、image、dot、divider、progress、stat、key_value、select、switch、checkbox、spacer、spinner、kbd、link、alert、skeleton。禁止嵌套消息、时间线、输入区、编辑器和独立滚动容器。ui.render 与 ui.render_patch 对替换后的上下文执行相同校验。预算按 UTF-8 字节计，超限或违反上述约束返回 invalid_params，保留原视图及版本，不广播补丁。truncated 为布尔值，original_bytes 为截断前字节数。
 
 ### 节点样式、图表和矢量
 

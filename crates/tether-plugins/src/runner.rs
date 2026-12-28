@@ -9,10 +9,11 @@ use std::{
     time::Duration,
 };
 use tether_core::{
-    AccountState, AgentRunner, ApprovalDecision, CancellationToken, RunnerAccountInfo,
+    AccountState, AgentRunner, ApprovalDecision, CancellationToken, PlanEntry, RunnerAccountInfo,
     RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
     RunnerQuestionRequest, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation, RunnerSteer,
-    SessionEventKind, SessionUsage, TetherRuntime, UserQuestionAnswer, UserQuestionResponse,
+    SessionEventKind, SessionUsage, TetherRuntime, ToolCallContent, ToolCallKind, ToolCallStatus,
+    ToolLocation, UserQuestionAnswer, UserQuestionResponse,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,19 @@ pub enum PluginTurnEvent {
         tool_name: String,
         summary: String,
         ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ToolCallKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolCallStatus>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<ToolLocation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolCallContent>,
+    },
+    Plan {
+        entries: Vec<PlanEntry>,
     },
     UsageUpdated {
         usage: Box<SessionUsage>,
@@ -517,11 +531,27 @@ impl AgentRunner for PluginRunner {
                         tool_name,
                         summary,
                         ok,
-                    } => RunnerEvent::Progress(SessionEventKind::ToolCall {
-                        tool_name,
-                        summary,
-                        ok,
-                    }),
+                        call_id,
+                        kind,
+                        status,
+                        locations,
+                        content,
+                    } => RunnerEvent::Progress(
+                        SessionEventKind::ToolCall {
+                            tool_name,
+                            summary,
+                            ok,
+                            call_id,
+                            kind,
+                            status,
+                            locations,
+                            content,
+                        }
+                        .normalized(),
+                    ),
+                    PluginTurnEvent::Plan { entries } => {
+                        RunnerEvent::Progress(SessionEventKind::Plan { entries }.normalized())
+                    }
                     PluginTurnEvent::UsageUpdated { usage } => RunnerEvent::UsageUpdated(usage),
                     PluginTurnEvent::AccountUpdated { account } => {
                         RunnerEvent::AccountUpdated(account)

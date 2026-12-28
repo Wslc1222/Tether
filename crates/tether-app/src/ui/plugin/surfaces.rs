@@ -2285,10 +2285,25 @@ impl TetherWindow {
                 if let Some(root) = self.plugins.cards[id].snapshot.views.get(slot) {
                     root.visit(&mut |node| {
                         if let tether_plugins::UiNode::ChatMessage(message) = node {
-                            if let Some(source) = &message.source_turn {
-                                if !message.collapsed.unwrap_or(false)
-                                    && (message.process_groups.is_none()
-                                        || message.changed_files.is_none())
+                            if message.collapsed.unwrap_or(false) {
+                                return;
+                            }
+                            if let Some(blocks) = &message.blocks {
+                                for block in blocks {
+                                    if let tether_plugins::ui::ChatMessageBlock::TurnStream {
+                                        session_id,
+                                        include,
+                                        ..
+                                    } = block
+                                    {
+                                        if include.as_ref().is_none_or(|parts| !parts.is_empty()) {
+                                            sessions.insert(session_id.clone());
+                                        }
+                                    }
+                                }
+                            } else if let Some(source) = &message.source_turn {
+                                if message.process_groups.is_none()
+                                    || message.changed_files.is_none()
                                 {
                                     sessions.insert(source.session_id.clone());
                                 }

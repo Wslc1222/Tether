@@ -660,6 +660,11 @@ fn session_history_groups_events_and_keeps_each_turn_status() {
                 tool_name: "read".into(),
                 summary: "README.md".into(),
                 ok: Some(true),
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: vec![],
+                content: vec![],
             },
         ),
         (
@@ -999,6 +1004,11 @@ impl AgentRunner for MockRunner {
                 tool_name: "read".into(),
                 summary: "README.md".into(),
                 ok: Some(true),
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: vec![],
+                content: vec![],
             },
             SessionEventKind::AssistantDelta {
                 text: request.prompt.clone(),
@@ -2157,4 +2167,24 @@ async fn runner_dynamic_identity_rejects_missing_request_principal() {
         .unwrap();
         assert_eq!(response["error"]["message"], "Runner MCP 缺少可信会话身份");
     }
+}
+
+#[test]
+fn bot_tool_snapshots_are_summary_only_and_do_not_regress() {
+    let mut turn = Turn::new(Some("r".into()), SessionStatus::Running);
+    for (id, status) in [
+        ("a", "pending"),
+        ("b", "in_progress"),
+        ("b", "failed"),
+        ("a", "completed"),
+        ("a", "in_progress"),
+    ] {
+        turn.apply(serde_json::from_value(json!({"type":"tool_call","tool_name":"sh","summary":"检查","status":status,"call_id":id,
+            "content":[{"type":"terminal","output":"private"},{"type":"diff","path":"x","old_text":"private","new_text":"private"}]
+        })).unwrap());
+    }
+    assert_eq!(turn.tool_calls.len(), 2);
+    assert_eq!(turn.tool_calls[0]["ok"], true);
+    assert_eq!(turn.tool_calls[1]["ok"], false);
+    assert!(!serde_json::to_string(&turn).unwrap().contains("private"));
 }

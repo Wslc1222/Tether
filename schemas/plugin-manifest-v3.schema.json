@@ -8,7 +8,7 @@
     "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
     "name": {"type": "string", "pattern": "\\S"},
     "version": {"type": "string", "pattern": "\\S"},
-    "protocol_version": {"const": 3, "description": "v3 内核 RPC 包含附件扫描与凭扫描令牌确认清理，无需声明附件目录。"},
+    "protocol_version": {"const": 3, "description": "v3 内核 RPC 包含附件扫描与凭扫描令牌确认清理，无需声明附件目录。声明式 chat_message 的 surface 与 blocks 由协议 Schema 定义，无需额外清单权限。"},
     "remote_surface": {"type":"boolean","default":false},
     "entry": {"type": "string", "pattern": "\\S"},
     "webview": {

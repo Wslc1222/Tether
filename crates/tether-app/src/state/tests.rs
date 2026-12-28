@@ -137,6 +137,11 @@ fn merges_adjacent_deltas_of_the_same_kind_and_request() {
                 tool_name: "核对文件".into(),
                 summary: "读取 README.md".into(),
                 ok: Some(true),
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: vec![],
+                content: vec![],
             },
         ),
         (5, "first", reply("补充")),
@@ -177,6 +182,11 @@ fn matching_tool_completion_updates_the_original_row() {
             tool_name: "读取文件".into(),
             summary: "README.md".into(),
             ok,
+            call_id: None,
+            kind: None,
+            status: None,
+            locations: vec![],
+            content: vec![],
         },
     };
     let completed = tool("done", "first", Some(true));
@@ -211,6 +221,11 @@ fn parallel_tool_completions_update_their_original_rows() {
             tool_name: "读取文件".into(),
             summary: summary.into(),
             ok,
+            call_id: None,
+            kind: None,
+            status: None,
+            locations: vec![],
+            content: vec![],
         },
     };
     assert!(timeline.append(tool("start-a", "README.md", None)));
@@ -561,6 +576,11 @@ fn sidebar_timestamps_advance_only_on_terminal_events() {
                         tool_name: "读取".into(),
                         summary: "README.md".into(),
                         ok: Some(true),
+                        call_id: None,
+                        kind: None,
+                        status: None,
+                        locations: vec![],
+                        content: vec![],
                     },
                 ),
             ] {
@@ -1196,4 +1216,75 @@ fn explicit_unread_update_clears_only_the_target_background_session() {
     assert!(!state
         .apply_window_event(&runtime, event, false, true)
         .unwrap());
+}
+
+#[test]
+fn replay_and_live_snapshots_preserve_first_positions_for_parallel_tools_and_plan() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("events.sqlite");
+    let rt = TetherRuntime::with_default_runners(SqliteStore::open(&db).unwrap()).unwrap();
+    let ws = rt.add_workspace(dir.path(), AccessMode::ReadOnly).unwrap();
+    let session = rt
+        .create_session(&ws.id, "codex", SessionOrigin::Local, "测试", None, None)
+        .unwrap();
+    let store = SqliteStore::open(&db).unwrap();
+    let mut live = Timeline::default();
+    let tool = |id: &str, status: &str| json!({"type":"tool_call","tool_name":"sh","summary":"检查","call_id":id,"status":status});
+    for (index, kind) in [
+        tool("a", "pending"),
+        tool("b", "pending"),
+        json!({"type":"plan","entries":[{"content":"检查","status":"pending"}]}),
+        tool("b", "failed"),
+        tool("a", "completed"),
+        tool("b", "in_progress"),
+        tool("a", "completed"),
+        json!({"type":"plan","entries":[{"content":"检查","status":"completed"}]}),
+        json!({"type":"plan","entries":[]}),
+        tool("c", "completed"),
+        tool("", "pending"),
+        json!({"type":"tool_call","tool_name":"sh","summary":"检查","ok":true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = SessionEvent {
+            id: index.to_string(),
+            session_id: session.id.clone(),
+            request_id: Some("r".into()),
+            timestamp_ms: index as i64,
+            kind: serde_json::from_value::<SessionEventKind>(kind)
+                .unwrap()
+                .normalized(),
+        };
+        store.append_event(&event).unwrap();
+        live.append(event);
+        if index == 7 {
+            assert!(
+                matches!(&live.events[2].kind,SessionEventKind::Plan{entries} if entries[0].status==tether_core::PlanStatus::Completed)
+            );
+        }
+    }
+    assert_eq!(store.list_session_events(&session.id).unwrap().len(), 10);
+    let replay = Timeline::load(&rt, &session.id).unwrap();
+    assert_eq!(replay.events, live.events);
+    assert_eq!(
+        live.events
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "1", "2", "9", "10"]
+    );
+    assert!(matches!(
+        live.events[0].kind,
+        SessionEventKind::ToolCall { ok: Some(true), .. }
+    ));
+    assert!(matches!(
+        live.events[1].kind,
+        SessionEventKind::ToolCall {
+            ok: Some(false),
+            ..
+        }
+    ));
+    assert!(matches!(&live.events[2].kind,SessionEventKind::Plan{entries} if entries.is_empty()));
 }

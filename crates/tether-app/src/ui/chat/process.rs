@@ -1,5 +1,7 @@
 use std::{borrow::Cow, rc::Rc, time::Duration};
 
+use super::blocks::BlockRef;
+use super::blocks::BlockView;
 use gpui_kit::{
     assets::IconNamed,
     base::{
@@ -8,21 +10,30 @@ use gpui_kit::{
         motion::{transition, Transition},
         v_flex,
     },
-    component::{button::Button, label::Label, ActiveTheme, Disableable, Icon},
+    component::{
+        button::{Button, ButtonVariants as _},
+        label::Label,
+        ActiveTheme, Disableable, Icon, Sizable as _,
+    },
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{SessionEvent, SessionEventKind};
+use tether_core::{SessionEvent, SessionEventKind, ToolCallContent, ToolCallKind, ToolLocation};
 use tether_plugins::ui::{ChatProcessGroup, ChatProcessItem};
 
 use crate::icons::AppIcon;
 
-use super::super::{motion::quiet_button, palette::RADIUS_CONTROL, Palette, TetherWindow};
+use super::super::{
+    motion::quiet_button,
+    palette::{RADIUS_CONTROL, RADIUS_MICRO},
+    Palette, TetherWindow,
+};
 
 type Toggle = Rc<dyn Fn(&str, &mut App)>;
 
 pub(in crate::ui) struct DisclosureState<'a> {
     pub scope: &'a str,
+    pub view: BlockView<'a>,
     pub expanded: &'a dyn Fn(&str) -> bool,
     pub toggle: Toggle,
 }
@@ -53,6 +64,38 @@ struct Step<'a> {
     id: Cow<'a, str>,
     text: &'a str,
     tool: Option<(&'a str, Option<bool>)>,
+    kind: Option<ToolCallKind>,
+    locations: &'a [ToolLocation],
+    content: &'a [ToolCallContent],
+}
+
+impl Step<'_> {
+    fn icon(&self) -> AppIcon {
+        match self.kind {
+            Some(ToolCallKind::Read) => AppIcon::FileText,
+            Some(ToolCallKind::Edit) => AppIcon::FileDiff,
+            Some(ToolCallKind::Delete) => AppIcon::Trash2,
+            Some(ToolCallKind::Move) => AppIcon::ArrowRight,
+            Some(ToolCallKind::Search) => AppIcon::Search,
+            Some(ToolCallKind::Execute) => AppIcon::SquareTerminal,
+            Some(ToolCallKind::Think) => AppIcon::Sparkles,
+            Some(ToolCallKind::Fetch) => AppIcon::Globe,
+            _ => AppIcon::Wrench,
+        }
+    }
+    fn title<'a>(&self, name: &'a str) -> &'a str {
+        match self.kind {
+            Some(ToolCallKind::Read) => "读取",
+            Some(ToolCallKind::Edit) => "编辑",
+            Some(ToolCallKind::Delete) => "删除",
+            Some(ToolCallKind::Move) => "移动",
+            Some(ToolCallKind::Search) => "搜索",
+            Some(ToolCallKind::Execute) => "执行",
+            Some(ToolCallKind::Think) => "思考",
+            Some(ToolCallKind::Fetch) => "获取",
+            _ => name,
+        }
+    }
 }
 
 impl<'a> ProcessRun<'a> {
@@ -60,19 +103,38 @@ impl<'a> ProcessRun<'a> {
         self.events
             .iter()
             .map(|event| {
-                let (text, tool) = match &event.kind {
-                    SessionEventKind::ThoughtDelta { text } => (text.as_str(), None),
+                let (text, tool, kind, locations, content) = match &event.kind {
+                    SessionEventKind::ThoughtDelta { text } => {
+                        (text.as_str(), None, None, &[][..], &[][..])
+                    }
                     SessionEventKind::ToolCall {
                         tool_name,
                         summary,
                         ok,
-                    } => (summary.as_str(), Some((tool_name.as_str(), *ok))),
+                        kind,
+                        status,
+                        locations,
+                        content,
+                        ..
+                    } => (
+                        summary.as_str(),
+                        Some((
+                            tool_name.as_str(),
+                            status.map_or(*ok, tether_core::ToolCallStatus::ok),
+                        )),
+                        *kind,
+                        locations.as_slice(),
+                        content.as_slice(),
+                    ),
                     _ => unreachable!("过程条目仅包含思考或工具调用"),
                 };
                 Step {
                     id: Cow::Borrowed(&event.id),
                     text,
                     tool,
+                    kind,
+                    locations,
+                    content,
                 }
             })
             .collect()
@@ -112,22 +174,42 @@ pub(in crate::ui) fn render_explicit(
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let (id, text, tool) = match item {
-                ChatProcessItem::Thought { id, text } => (id, text.as_str(), None),
+            let (id, text, tool, kind, locations, content) = match item {
+                ChatProcessItem::Thought { id, text } => {
+                    (id.as_deref(), text.as_str(), None, None, &[][..], &[][..])
+                }
                 ChatProcessItem::ToolCall {
                     id,
                     tool_name,
                     summary,
                     ok,
-                } => (id, summary.as_str(), Some((tool_name.as_str(), *ok))),
+                    kind,
+                    status,
+                    locations,
+                    content,
+                    call_id,
+                } => (
+                    id.as_ref()
+                        .or(call_id.as_ref().filter(|v| !v.is_empty()))
+                        .map(String::as_str),
+                    summary.as_str(),
+                    Some((
+                        tool_name.as_str(),
+                        status.map_or(*ok, tether_core::ToolCallStatus::ok),
+                    )),
+                    *kind,
+                    locations.as_slice(),
+                    content.as_slice(),
+                ),
             };
-            let item_id = id
-                .as_deref()
-                .map_or_else(|| format!("index:{index}"), |id| format!("id:{id}"));
+            let item_id = id.map_or_else(|| format!("index:{index}"), |id| format!("id:{id}"));
             Step {
                 id: Cow::Owned(format!("{}:{}/{item_id}", group.id.len(), group.id)),
                 text,
                 tool,
+                kind,
+                locations,
+                content,
             }
         })
         .collect();
@@ -285,11 +367,11 @@ fn process_item(
             ),
         },
         Some((name, ok)) => Disclosure {
-            icon: AppIcon::Wrench,
+            icon: step.icon(),
             title: summary_line(detail)
                 .filter(|line| *line != name)
                 .unwrap_or_default(),
-            tool_name: Some(name),
+            tool_name: Some(step.title(name)),
             detail,
             status: match ok {
                 Some(true) => ("已完成", palette.status_ok),
@@ -301,18 +383,21 @@ fn process_item(
     };
     div()
         .id(SharedString::from(step.id.to_string()))
-        .child(disclosure_row(&step.id, disclosure, state, window, cx))
+        .child(disclosure_row(step, disclosure, state, window, cx))
 }
 fn disclosure_row(
-    id: &str,
+    step: &Step<'_>,
     disclosure: Disclosure<'_>,
     state: &DisclosureState<'_>,
     window: &mut Window,
     cx: &mut Context<TetherWindow>,
 ) -> Div {
     let palette = Palette::current(cx);
+    let id = step.id.as_ref();
     let expanded = (state.expanded)(id);
-    let has_detail = !disclosure.detail.trim().is_empty();
+    let has_detail = !disclosure.detail.trim().is_empty()
+        || !step.locations.is_empty()
+        || !step.content.is_empty();
     let progress = transition(
         SharedString::from(format!("disclosure/{}{id}", state.scope)),
         if expanded { 1_f32 } else { 0. },
@@ -411,17 +496,87 @@ fn disclosure_row(
             el.child(super::super::motion::reveal(
                 "details-reveal",
                 progress,
-                Label::new(disclosure.detail.to_owned())
-                    .w_full()
+                v_flex()
+                    .min_w_0()
                     .pl(px(34.))
                     .pr_2()
                     .pt_1()
                     .pb_2()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .text_color(palette.text_secondary)
-                    .opacity(progress),
+                    .gap_2()
+                    .opacity(progress)
+                    .when(!disclosure.detail.is_empty(), |el| {
+                        el.child(
+                            Label::new(disclosure.detail.to_owned())
+                                .w_full()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(palette.text_secondary),
+                        )
+                    })
+                    .when(!step.locations.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap_1p5().children(
+                            step.locations.iter().enumerate().map(|(index, loc)| {
+                                let path = loc.path.clone();
+                                let label = loc
+                                    .line
+                                    .map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
+                                let workspace = state.view.workspace.map(std::path::PathBuf::from);
+                                let source = state.view.file_source.clone();
+                                let anchor = loc.line.map(|line| format!("L{line}"));
+                                let enabled = workspace.is_some()
+                                    || std::path::Path::new(&path).is_absolute()
+                                    || path.starts_with("file:");
+                                Button::new(("tool-location", index))
+                                    .small()
+                                    .ghost()
+                                    .bg(palette.inset_bg)
+                                    .rounded(RADIUS_MICRO)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .label(label)
+                                    .disabled(!enabled)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(target) =
+                                            crate::ui::markdown::changed_file_target(
+                                                &path,
+                                                workspace.as_deref(),
+                                            )
+                                        {
+                                            view.open_conversation_file(
+                                                target,
+                                                anchor.clone(),
+                                                &source,
+                                                |cx, path| cx.reveal_path(path),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                            }),
+                        ))
+                    })
+                    .children(
+                        step.content
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, item)| {
+                                let key = format!("tool/{id}/{index}");
+                                let toggle = state.toggle.clone();
+                                let prefix = key.clone();
+                                let nested = DisclosureState {
+                                    scope: &key,
+                                    view: state.view,
+                                    expanded: &|k| (state.expanded)(&format!("{key}/{k}")),
+                                    toggle: Rc::new(move |k, cx| {
+                                        toggle(&format!("{prefix}/{k}"), cx)
+                                    }),
+                                };
+                                state
+                                    .view
+                                    .render(BlockRef::Tool(item), &nested, window, cx)
+                                    .map(|child| div().id(("tool-content", index)).child(child))
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
             ))
         })
 }
@@ -440,13 +595,13 @@ fn process_group_header(steps: &[Step<'_>], live: bool, at_tail: bool) -> (AppIc
             .map_or_else(|| name.to_owned(), |line| format!("{name} {line}"))
     };
     if live {
-        if let Some((name, detail)) = steps.iter().rev().find_map(|step| match step.tool {
-            Some((name, None)) => Some((name, step.text)),
+        if let Some((name, step)) = steps.iter().rev().find_map(|step| match step.tool {
+            Some((name, None)) => Some((name, step)),
             _ => None,
         }) {
             return (
-                AppIcon::Wrench,
-                format!("正在执行 · {}", step_title(name, detail)),
+                step.icon(),
+                format!("正在执行 · {}", step_title(step.title(name), step.text)),
                 true,
             );
         }
@@ -463,7 +618,7 @@ fn process_group_header(steps: &[Step<'_>], live: bool, at_tail: bool) -> (AppIc
             tool: Some((name, _)),
             text,
             ..
-        }] => (AppIcon::Wrench, step_title(name, text)),
+        }] => (steps[0].icon(), step_title(steps[0].title(name), text)),
         _ if tool_count == 0 => (AppIcon::Sparkles, format!("已归纳 {thought_count} 段思考")),
         _ if thought_count == 0 => (AppIcon::Wrench, format!("已执行 {tool_count} 个步骤")),
         _ => (AppIcon::Wrench, format!("已思考并执行 {tool_count} 个步骤")),

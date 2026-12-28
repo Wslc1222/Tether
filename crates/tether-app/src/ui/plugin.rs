@@ -320,6 +320,7 @@ struct PluginWidgets {
     textareas: HashMap<SharedString, PluginTextarea>,
     diffs: HashMap<SharedString, PluginDiff>,
     questions: HashMap<(String, String), composer::PluginQuestion>,
+    inline_diffs: Rc<RefCell<crate::ui::chat::blocks::DiffCache>>,
     message_disclosures: HashMap<SharedString, Rc<RefCell<HashSet<String>>>>,
     selects: HashMap<SharedString, SelectChoice>,
     model_pickers: HashMap<SharedString, PluginModelPicker>,

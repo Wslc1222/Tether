@@ -8,6 +8,7 @@ use crate::{
     ServiceTierOption, SessionEventKind, SessionUsage, TextCompletionRequest, TextCompletionResult,
     TokenBreakdown, UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
+use crate::{ToolCallContent, ToolCallKind, ToolCallStatus, ToolLocation};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
@@ -2149,30 +2150,65 @@ enum Item {
         summary: Vec<String>,
     },
     CommandExecution {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
         command: String,
-        status: String,
-        exit_code: Option<i64>,
+        #[serde(default, alias = "aggregated_output")]
+        aggregated_output: Option<String>,
+        #[serde(default, alias = "exit_code")]
+        exit_code: Option<i32>,
     },
     FileChange {
         #[serde(default)]
-        id: String,
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
         changes: Vec<FileChange>,
-        status: String,
     },
     McpToolCall {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        kind: Option<ToolCallKind>,
+        #[serde(default)]
         server: String,
+        #[serde(default)]
         tool: String,
-        status: String,
     },
     DynamicToolCall {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        kind: Option<ToolCallKind>,
+        #[serde(default)]
         tool: String,
-        status: String,
     },
     CollabAgentToolCall {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        kind: Option<ToolCallKind>,
+        #[serde(default)]
         tool: String,
-        status: String,
     },
     WebSearch {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        kind: Option<ToolCallKind>,
+        #[serde(default)]
         query: String,
     },
     #[serde(other)]
@@ -2181,7 +2217,10 @@ enum Item {
 
 #[derive(Deserialize)]
 struct FileChange {
+    #[serde(default)]
     path: String,
+    #[serde(default)]
+    diff: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2268,6 +2307,7 @@ impl CodexTurn {
                     Some(SessionEventKind::ThoughtDelta { text: delta })
                 }
             }
+            "turn/plan/updated" => SessionEventKind::plan(&params["plan"]),
             "item/started" | "item/completed" => {
                 let ItemUpdate { item } = serde_json::from_value(params)?;
                 self.on_item(item, method == "item/completed")
@@ -2299,13 +2339,16 @@ impl CodexTurn {
             _ => None,
         };
         if let Some(kind) = kind {
-            emit(RunnerEvent::Progress(kind))?;
+            emit(RunnerEvent::Progress(kind.normalized()))?;
         }
         Ok(None)
     }
 
     fn on_item(&mut self, item: Item, completed: bool) -> Option<SessionEventKind> {
-        let (tool_name, summary, ok) = match item {
+        let mut content = Vec::new();
+        let mut locations = Vec::new();
+        let mut failed = false;
+        let (call_id, kind, tool_name, summary, raw) = match item {
             Item::AgentMessage { id, text }
                 if completed && !text.is_empty() && !self.streamed_messages.remove(&id) =>
             {
@@ -2319,55 +2362,138 @@ impl CodexTurn {
                 });
             }
             Item::CommandExecution {
+                id,
                 command,
                 status,
+                aggregated_output,
                 exit_code,
-            } => (
-                "commandExecution".into(),
-                command,
-                completed.then(|| status == "completed" && exit_code.unwrap_or_default() == 0),
-            ),
+            } => {
+                failed = exit_code.is_some_and(|code| code != 0);
+                content.push(ToolCallContent::Terminal {
+                    command: Some(command.clone()),
+                    output: aggregated_output.unwrap_or_default(),
+                    exit_code,
+                    truncated: None,
+                    original_bytes: None,
+                });
+                (
+                    id,
+                    ToolCallKind::Execute,
+                    "commandExecution".into(),
+                    command,
+                    status,
+                )
+            }
             Item::FileChange {
                 id,
                 changes,
                 status,
             } => {
-                let paths: Vec<_> = changes.into_iter().map(|change| change.path).collect();
-                let ok = completed.then(|| status == "completed");
-                if ok == Some(true) {
-                    self.changed_files.extend(paths.iter().cloned());
+                let mut paths = Vec::new();
+                for change in changes.into_iter().filter(|c| !c.path.is_empty()) {
+                    paths.push(change.path.clone());
+                    locations.push(ToolLocation {
+                        path: change.path.clone(),
+                        line: None,
+                    });
+                    if let Some(diff) = change.diff {
+                        content.push(ToolCallContent::Diff {
+                            path: change.path,
+                            patch: Some(diff),
+                            old_text: None,
+                            new_text: None,
+                            truncated: None,
+                            original_bytes: None,
+                        });
+                    }
                 }
-                let summary = paths.join("\n");
-                if completed {
-                    self.file_changes.remove(&id);
-                } else if !id.is_empty() {
-                    self.file_changes.insert(id, summary.clone());
+                let mut summary = paths.join("\n");
+                if let Some(id) = id.as_ref().filter(|id| !id.is_empty()) {
+                    if completed {
+                        if let Some(previous) = self.file_changes.remove(id) {
+                            if paths.is_empty() {
+                                summary = previous;
+                                paths = summary.lines().map(str::to_owned).collect();
+                                locations = paths
+                                    .iter()
+                                    .map(|path| ToolLocation {
+                                        path: path.clone(),
+                                        line: None,
+                                    })
+                                    .collect();
+                            }
+                        }
+                    } else {
+                        self.file_changes.insert(id.clone(), summary.clone());
+                    }
                 }
-                ("fileChange".into(), summary, ok)
+                if completed && status.as_deref().is_none_or(|s| s == "completed") {
+                    self.changed_files.extend(paths);
+                }
+                (id, ToolCallKind::Edit, "fileChange".into(), summary, status)
             }
             Item::McpToolCall {
+                id,
+                kind,
                 server,
                 tool,
                 status,
             } => (
+                id,
+                kind.unwrap_or(ToolCallKind::Other),
                 format!("{server}/{tool}"),
                 String::new(),
-                completed.then(|| status == "completed"),
+                status,
             ),
-            Item::DynamicToolCall { tool, status } | Item::CollabAgentToolCall { tool, status } => {
-                (
-                    tool,
-                    String::new(),
-                    completed.then(|| status == "completed"),
-                )
+            Item::DynamicToolCall {
+                id,
+                kind,
+                tool,
+                status,
             }
-            Item::WebSearch { query } => ("webSearch".into(), query, completed.then_some(true)),
+            | Item::CollabAgentToolCall {
+                id,
+                kind,
+                tool,
+                status,
+            } => (
+                id,
+                kind.unwrap_or(ToolCallKind::Other),
+                tool,
+                String::new(),
+                status,
+            ),
+            Item::WebSearch {
+                id,
+                kind,
+                query,
+                status,
+            } => (
+                id,
+                kind.unwrap_or(ToolCallKind::Search),
+                "webSearch".into(),
+                query,
+                status,
+            ),
             _ => return None,
+        };
+        let status = match raw.as_deref() {
+            Some("failed" | "declined" | "cancelled" | "interrupted") => ToolCallStatus::Failed,
+            _ if failed => ToolCallStatus::Failed,
+            Some("completed") => ToolCallStatus::Completed,
+            _ if completed => ToolCallStatus::Completed,
+            Some("pending") => ToolCallStatus::Pending,
+            _ => ToolCallStatus::InProgress,
         };
         Some(SessionEventKind::ToolCall {
             tool_name,
             summary,
-            ok,
+            ok: status.ok(),
+            call_id,
+            kind: Some(kind),
+            status: Some(status),
+            locations,
+            content,
         })
     }
 }

@@ -89,31 +89,52 @@ impl Timeline {
                 _ => {}
             }
         }
-        if let (
-            Some(request_id),
-            SessionEventKind::ToolCall {
-                tool_name,
-                summary,
-                ok: Some(ok),
-            },
-        ) = (&event.request_id, &event.kind)
+        if event.request_id.is_some()
+            && matches!(
+                event.kind,
+                SessionEventKind::Plan { .. } | SessionEventKind::ToolCall { .. }
+            )
         {
-            let pending = self
-                .events
-                .iter_mut()
-                .enumerate()
-                .rev()
-                .filter(|(_, row)| row.request_id.as_ref() == Some(request_id))
-                .find_map(|(index, row)| match &mut row.kind {
-                    SessionEventKind::ToolCall {
-                        tool_name: name,
-                        summary: result,
-                        ok: pending @ None,
-                    } if name == tool_name && result == summary => Some((index, pending)),
-                    _ => None,
-                });
-            if let Some((index, pending)) = pending {
-                *pending = Some(*ok);
+            let prior = self.events.iter_mut().enumerate().rev().find(|(_, row)| {
+                if row.request_id != event.request_id {
+                    return false;
+                }
+                match (&row.kind, &event.kind) {
+                    (SessionEventKind::Plan { .. }, SessionEventKind::Plan { .. }) => true,
+                    (
+                        SessionEventKind::ToolCall {
+                            call_id: a,
+                            tool_name: an,
+                            summary: at,
+                            ok: ao,
+                            ..
+                        },
+                        SessionEventKind::ToolCall {
+                            call_id: b,
+                            tool_name: bn,
+                            summary: bt,
+                            ok: bo,
+                            ..
+                        },
+                    ) => {
+                        match (
+                            a.as_deref().unwrap_or_default(),
+                            b.as_deref().unwrap_or_default(),
+                        ) {
+                            ("", "") => ao.is_none() && bo.is_some() && an == bn && at == bt,
+                            (left, right) => left == right,
+                        }
+                    }
+                    _ => false,
+                }
+            });
+            if let Some((index, row)) = prior {
+                if matches!(row.kind, SessionEventKind::ToolCall { ok: Some(_), .. })
+                    && matches!(event.kind, SessionEventKind::ToolCall { ok: None, .. })
+                {
+                    return;
+                }
+                row.kind = event.kind;
                 self.mark_dirty(index);
                 return;
             }

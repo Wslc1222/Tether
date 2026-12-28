@@ -2556,7 +2556,7 @@
         "value": {"type": "number", "minimum": 0, "maximum": 1},
         "color": {"$ref": "#/$defs/ColorRef"},
         "value_label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-        "reset": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        "reset": {"description": "在标题与数值之间显示的重置说明。", "anyOf": [{"type": "string"}, {"type": "null"}]}
       },
       "required": ["title", "value", "color"],
       "additionalProperties": false
@@ -2990,7 +2990,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "icon"},
-            "name": {"type": "string"},
+            "name": {"type": "string", "description": "宿主图标名或 runner:<runner_id>，未知执行器回退为 square-terminal。"},
             "tone": {"type": ["string", "null"]},
             "size": {"type": ["number", "null"]},
             "key": {"type": ["string", "null"]}
@@ -3639,6 +3639,12 @@
       "required": ["session_id", "request_id"],
       "additionalProperties": false
     },
+    "ToolCallKind": {"type": "string", "enum": ["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other"]},
+    "ToolCallStatus": {"type": "string", "enum": ["pending", "in_progress", "completed", "failed"]},
+    "ToolLocation": {"type": "object", "properties": {"path": {"type": "string"}, "line": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295}}, "required": ["path"], "additionalProperties": false},
+    "ToolCallContent": {"oneOf": [{"type": "object", "properties": {"type": {"const": "text"}, "text": {"type": "string"}, "truncated": {"type": ["boolean", "null"]}, "original_bytes": {"type": ["integer", "null"], "minimum": 0}}, "required": ["type", "text"], "additionalProperties": false}, {"type": "object", "properties": {"type": {"const": "diff"}, "path": {"type": "string"}, "old_text": {"type": ["string", "null"]}, "new_text": {"type": ["string", "null"]}, "patch": {"type": ["string", "null"]}, "truncated": {"type": ["boolean", "null"]}, "original_bytes": {"type": ["integer", "null"], "minimum": 0}}, "required": ["type", "path"], "additionalProperties": false}, {"type": "object", "properties": {"type": {"const": "terminal"}, "command": {"type": ["string", "null"]}, "output": {"type": "string"}, "exit_code": {"type": ["integer", "null"], "minimum": -2147483648, "maximum": 2147483647}, "truncated": {"type": ["boolean", "null"]}, "original_bytes": {"type": ["integer", "null"], "minimum": 0}}, "required": ["type", "output"], "additionalProperties": false}]},
+    "ToolCallSnapshot": {"type": "object", "properties": {"type": {"const": "tool_call"}, "tool_name": {"type": "string"}, "summary": {"type": "string"}, "ok": {"type": ["boolean", "null"]}, "call_id": {"type": ["string", "null"]}, "kind": {"anyOf": [{"$ref": "#/$defs/ToolCallKind"}, {"type": "null"}]}, "status": {"anyOf": [{"$ref": "#/$defs/ToolCallStatus"}, {"type": "null"}]}, "locations": {"type": "array", "items": {"$ref": "#/$defs/ToolLocation"}}, "content": {"type": "array", "items": {"$ref": "#/$defs/ToolCallContent"}}}, "required": ["type", "tool_name", "summary"], "additionalProperties": false},
+    "PlanSnapshot": {"type": "object", "properties": {"type": {"const": "plan"}, "entries": {"type": "array", "items": {"$ref": "#/$defs/ChatPlanEntry"}}}, "required": ["type", "entries"], "additionalProperties": false},
     "ChatProcessGroup": {
       "type": "object",
       "properties": {
@@ -3667,6 +3673,11 @@
           "properties": {
             "kind": {"const": "tool_call"},
             "id": {"type": ["string", "null"]},
+            "call_id": {"type": ["string", "null"]},
+            "tool_kind": {"anyOf": [{"$ref": "#/$defs/ToolCallKind"}, {"type": "null"}]},
+            "status": {"anyOf": [{"$ref": "#/$defs/ToolCallStatus"}, {"type": "null"}]},
+            "locations": {"type": "array", "items": {"$ref": "#/$defs/ToolLocation"}},
+            "content": {"type": "array", "items": {"$ref": "#/$defs/ToolCallContent"}},
             "tool_name": {"type": "string"},
             "summary": {"type": "string"},
             "ok": {"type": ["boolean", "null"]}
@@ -3676,10 +3687,34 @@
         }
       ]
     },
+    "ChatMessageSurface": {"type": "string", "enum": ["elevated", "tinted", "subtle", "flat", "plain"]},
+    "ChatPlanStatus": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+    "ChatPlanPriority": {"type": "string", "enum": ["low", "medium", "high"]},
+    "TurnStreamPart": {"type": "string", "enum": ["process", "content", "plan", "changed_files", "status"]},
+    "ChatPlanEntry": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"$ref": "#/$defs/ChatPlanStatus"}, "priority": {"anyOf": [{"$ref": "#/$defs/ChatPlanPriority"}, {"type": "null"}]}}, "required": ["content", "status"], "additionalProperties": false},
+    "ChatMessageBlock": {"oneOf": [
+      {"type": "object", "properties": {"kind": {"const": "markdown"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "text": {"type": "string"}}, "required": ["kind", "text"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "text"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "text": {"type": "string"}}, "required": ["kind", "text"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "quote"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "label": {"type": "string"}}, "required": ["kind", "label"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "process_group"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "group": {"$ref": "#/$defs/ChatProcessGroup"}}, "required": ["kind", "group"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "diff"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "path": {"type": "string"}, "old_text": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "new_text": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "patch": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "summary": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "collapsed": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "truncated": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "original_bytes": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}}, "required": ["kind", "path"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "terminal"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "command": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "output": {"type": "string"}, "exit_code": {"anyOf": [{"type": "integer", "minimum": -2147483648, "maximum": 2147483647}, {"type": "null"}]}, "live": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "collapsed": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "truncated": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "original_bytes": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}}, "required": ["kind", "output"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "plan"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "entries": {"type": "array", "items": {"$ref": "#/$defs/ChatPlanEntry"}}}, "required": ["kind", "entries"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "images"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "items": {"type": "array", "items": {"$ref": "#/$defs/ChatMessageImage"}}}, "required": ["kind", "items"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "changed_files"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "files": {"type": "array", "items": {"type": "string"}}}, "required": ["kind", "files"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "status"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "detail": {"type": "string"}, "tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]}, "thinking": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "detail"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "turn_stream"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "session_id": {"type": "string"}, "request_id": {"type": "string"}, "include": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/TurnStreamPart"}}, {"type": "null"}]}}, "required": ["kind", "session_id", "request_id"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "custom"}, "node": {"$ref": "#/$defs/ChatCustomNode"}}, "required": ["kind", "node"], "additionalProperties": false}
+    ]},
+    "ChatCustomNode": {"allOf": [{"$ref": "#/$defs/UiNode"}, {"properties": {"kind": {"enum": ["box", "row", "column", "grid", "card", "section", "collapsible", "text", "badge", "button", "icon", "avatar", "image", "dot", "divider", "progress", "stat", "key_value", "select", "switch", "checkbox", "spacer", "spinner", "kbd", "link", "alert", "skeleton"]}, "children": {"type": "array", "items": {"$ref": "#/$defs/ChatCustomNode"}}}}]},
     "ChatMessage": {
+      "if": {"required":["blocks"],"properties":{"blocks":{"type":"array"}}},
+      "then": {"properties": {"content": {"type": "null"}, "content_format": {"type": "null"}, "reply_to": {"type": "null"}, "process_groups": {"type": "null"}, "changed_files": {"type": "null"}, "status_detail": {"type": "null"}, "status_tone": {"type": "null"}, "images": {"maxItems": 0}}},
       "type": "object",
       "properties": {
         "kind": {"const": "chat_message"},
+        "surface": {"anyOf": [{"$ref":"#/$defs/ChatMessageSurface"},{"type":"null"}]},
+        "blocks": {"type":["array","null"],"items":{"$ref":"#/$defs/ChatMessageBlock"}},
         "card_tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
         "actions_visibility": {"enum": ["always", "hover", null]},
         "key": {"type": ["string", "null"]},
@@ -3999,7 +4034,11 @@
         "session_id": {"type": "string"},
         "request_id": {"type": ["string", "null"]},
         "timestamp_ms": {"type": "integer"},
-        "kind": {"type": "object", "properties": {"type": {"type": "string"}}, "required": ["type"]}
+        "kind": {"oneOf": [
+          {"$ref":"#/$defs/ToolCallSnapshot"},
+          {"$ref":"#/$defs/PlanSnapshot"},
+          {"type":"object","properties":{"type":{"type":"string","not":{"enum":["tool_call","plan"]}}},"required":["type"]}
+        ]}
       },
       "additionalProperties": false,
       "required": ["id", "session_id", "request_id", "timestamp_ms", "kind"]
@@ -4515,17 +4554,8 @@
           "required": ["type", "text"],
           "additionalProperties": false
         },
-        {
-          "type": "object",
-          "properties": {
-            "type": {"const": "tool_call"},
-            "tool_name": {"type": "string"},
-            "summary": {"type": "string"},
-            "ok": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
-          },
-          "required": ["type", "tool_name", "summary"],
-          "additionalProperties": false
-        },
+        {"$ref":"#/$defs/ToolCallSnapshot"},
+        {"$ref":"#/$defs/PlanSnapshot"},
         {
           "type": "object",
           "properties": {

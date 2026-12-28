@@ -226,11 +226,12 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
 def build_message_card(message, member=None, reply_to=None, member_state=None, *, expanded=False, previous_id=None):
     message_id = message["id"]
     sender_type = message["sender_type"]
-    card = {"kind": "chat_message", "key": f"msg-{message_id}", "actions_visibility": "hover"}
+    blocks = []
+    card = {"kind": "chat_message", "blocks": blocks, "key": f"msg-{message_id}", "actions_visibility": "hover"}
     if sender_type == "system":
         card["role"] = "system"
         if message["content"].strip():
-            card["content"] = _display_content(message)
+            blocks.append({"kind": "text", "key": "body", "text": _display_content(message)})
         if message["sender_name"] == "群聊看门狗":
             card.update(appearance="warning", sender={"name": "群聊看门狗", "icon": "circle-alert", "avatar_shape": "squircle"})
         return card
@@ -238,8 +239,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     group_payload = {"group_id": message["group_id"]}
     content = message["content"] if message["content"].strip() else ""
     sender = message["sender_name"] or ("Bot" if sender_type == "bot" else "成员")
-    card["content_format"] = "plain" if sender_type == "user" else "markdown"
-    card["images"] = [
+    images = [
         {"path": image["path"], "media_type": image["media_type"], "alt": image.get("filename") or "图片"}
         for image in message.get("images", ())
     ]
@@ -254,17 +254,25 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
         quote = _message_preview(reply_to) if reply_to else origin
         if reply_to and reply_to["sender_type"] != "user":
             quote = f"{origin} · {quote}"
-        card["reply_to"] = {"label": quote}
+        blocks.append({"kind": "quote", "label": quote})
 
+    session_id = message.get("session_id")
+    if sender_type != "user" and session_id and (request_id := message.get("request_id")):
+        card["source_turn"] = {"session_id": session_id, "request_id": request_id}
+        blocks.append({"kind": "turn_stream", "key": "stream", **card["source_turn"],
+                       "include": ["process", "plan", "changed_files"]})
+    if content:
+        blocks.append({"kind": "text" if sender_type == "user" else "markdown", "key": "body", "text": content})
+    if images:
+        blocks.append({"kind": "images", "items": images})
     if sender_type == "user":
         card.update(role="user", actions=[reply_button], timestamp=timestamp)
         if content:
-            card.update(content=content, copy_text=content)
+            card["copy_text"] = content
         return card
 
     member = member or {}
     member_state = member_state or {}
-    session_id = message.get("session_id")
     model = message.get("model")
     if not model and session_id == member.get("session_id"):
         model = member_state.get("model") or member.get("model")
@@ -284,14 +292,12 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
         "排队中" if queued else None,
         "已完成" if foldable else None,
     ]
-    card.update(role="assistant", card_tone=tone, sender={
+    card.update(role="assistant", surface="elevated", card_tone=tone, sender={
         "name": sender, "avatar_tone": tone, "icon": icon, "model": model, "badges": badges,
         "subtitle": " · ".join(filter(None, metadata)) or None,
         **(_sender_avatar(member, message.get("sender_id") or sender, name=sender) if sender_type == "member"
            else {"avatar_shape": "squircle"}),
     })
-    if session_id and (request_id := message.get("request_id")):
-        card["source_turn"] = {"session_id": session_id, "request_id": request_id}
 
     if foldable:
         card.update(appearance="compact", collapsed=not expanded)
@@ -301,28 +307,27 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
         if len(lines) > 3 and not preview.endswith("…"):
             preview += "…"
         card["collapsed_preview"] = preview
-    elif content:
-        card["content"] = content
+    if content and status == "completed":
+        card["copy_text"] = content
     if status == "streaming":
         if not queued:
             badges.append({
                 "label": (member_state.get("status_hint") or "待审批") if waiting else "生成中",
                 "tone": "warning" if waiting else "info", "dot": True,
             })
-        if not content:
-            if queued:
-                card["status_detail"] = "排队中，等待当前轮次完成…"
-            elif waiting:
-                card["status_detail"] = member_state.get("status_hint") or "等待确认…"
-            elif "source_turn" not in card:
-                card["status_detail"] = f"› {_preview(tool_hint)}" if tool_hint else "正在思考…"
-        elif tool_hint and not queued and "source_turn" not in card:
-            card["status_detail"] = f"› {_preview(tool_hint)}"
+        if queued and not content:
+            blocks.append({"kind": "status", "detail": "排队中，等待当前轮次完成…"})
+        elif waiting:
+            blocks.append({"kind": "status", "detail": member_state.get("status_hint") or "等待确认…", "tone": "warning"})
+        elif not content or (tool_hint and not queued and "source_turn" not in card):
+            detail = f"› {_preview(tool_hint)}" if tool_hint and "source_turn" not in card else "正在思考…"
+            blocks.append({"kind": "status", "detail": detail, "thinking": True})
         return card
     if status == "failed":
-        card.update(appearance="danger", card_tone="danger", status_detail=tool_hint or "回复失败", status_tone="danger")
+        card.update(appearance="danger", card_tone="danger")
+        blocks.append({"kind": "status", "detail": tool_hint or "回复失败", "tone": "danger"})
     elif status == "cancelled":
-        card["status_detail"] = "已停止"
+        blocks.append({"kind": "status", "detail": "已停止"})
 
     actions = []
     if foldable:

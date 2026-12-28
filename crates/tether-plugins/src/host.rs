@@ -872,6 +872,7 @@ impl PluginHost {
                     || json!({ "workspaces": workspaces, "workspace_groups": workspace_groups }),
                 );
             }
+            // 只推送内核已规范化、已落盘的快照；不得附加 Runner 原包、环境或凭据。
             RuntimeEvent::SessionEventAppended(event) => {
                 self.broadcast_topic(
                     &["session_events"],
@@ -1615,8 +1616,19 @@ impl PluginView {
     }
 
     pub(super) fn update(&self, change: PluginChange, update: impl FnOnce(&mut PluginData)) {
+        self.try_update(change, |data| {
+            update(data);
+            Ok(())
+        })
+        .expect("无条件更新");
+    }
+    fn try_update(
+        &self,
+        change: PluginChange,
+        update: impl FnOnce(&mut PluginData) -> Result<(), RpcError>,
+    ) -> Result<(), RpcError> {
         let mut data = self.data.lock().unwrap();
-        update(&mut data);
+        update(&mut data)?;
         match change {
             PluginChange::StatusItems => self.webviews.changed(&data.snapshot, "status_items"),
             PluginChange::SessionTags => self.webviews.changed(&data.snapshot, "session_tags"),
@@ -1628,6 +1640,7 @@ impl PluginView {
             plugin_id: data.snapshot.manifest.id.clone(),
             change,
         });
+        Ok(())
     }
 
     pub(super) fn log(&self, level: impl Into<String>, message: impl Into<String>) {
