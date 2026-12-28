@@ -251,8 +251,18 @@ impl PluginRenderer<'_, '_> {
             content,
             TimelineMeasure {
                 items: measured,
+                reading_rows: if viewport.tracking_rows() {
+                    node.items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| {
+                            item.key().map(|key| (key.to_owned(), header_len + index))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 target,
-                keep_position: true,
                 on_anchor: None,
             },
             self.cx,

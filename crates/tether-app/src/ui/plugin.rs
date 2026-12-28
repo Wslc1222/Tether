@@ -9,7 +9,7 @@ mod style;
 mod surfaces;
 mod tab_strip;
 mod timeline;
-pub(super) use surfaces::{append_plugin_menu, plugin_icon, BUSINESS_POPOVER_WIDTH};
+pub(super) use surfaces::{append_plugin_menu, plugin_icon};
 
 #[cfg(test)]
 mod tests;
@@ -94,6 +94,7 @@ pub(super) struct PluginsState {
     pub(super) right: RightSurfaceState,
     visible_entries: Vec<SurfaceSelection>,
     system_triggers: OverlayTriggers,
+    card_widths: HashMap<String, Pixels>,
     pub(super) panel_widths: HashMap<String, Pixels>,
     pub(super) command_tabs: Vec<CommandTab>,
     pub(super) active_command_tab: Option<String>,
@@ -310,6 +311,7 @@ struct SharedDiffs {
 
 #[derive(Default)]
 struct PluginWidgets {
+    outer_scroll: ScrollHandle,
     inputs: HashMap<SharedString, PluginInput>,
     rendered_inputs: HashMap<SharedString, PluginInputKind>,
     tabs: HashMap<SharedString, String>,
@@ -911,6 +913,9 @@ impl TetherWindow {
         });
         self.plugins.right.tab_entries.retain(|id, _| available(id));
         self.plugins
+            .card_widths
+            .retain(|id, _| self.plugins.cards.contains_key(id));
+        self.plugins
             .panel_widths
             .retain(|id, _| self.plugins.cards.contains_key(id));
         for tab in &mut self.plugins.command_tabs {
@@ -1238,6 +1243,9 @@ slots = ["right_panel"]
             .child(
                 v_flex()
                     .id("plugin-content")
+                    .when(!webview, |el| {
+                        el.opacity(self.surface_morph.content_opacity())
+                    })
                     .flex_1()
                     .min_h_0()
                     .when_else(
@@ -1591,6 +1599,25 @@ impl PluginCard {
 }
 
 impl PluginsState {
+    pub(super) fn shared_editor_focused(&self, id: &str, window: &Window, cx: &App) -> bool {
+        self.cards.get(id).is_some_and(|card| {
+            card.shared_diffs
+                .editors
+                .values()
+                .any(|diff| diff.editor.read(cx).has_focus(window, cx))
+        })
+    }
+
+    pub(super) fn main_preview(&self, id: &str, cx: &App) -> Option<AnyElement> {
+        let root = self
+            .cards
+            .get(id)?
+            .snapshot
+            .views
+            .get(&PluginSlot::MainView)?;
+        Some(surface_preview(root, cx))
+    }
+
     pub(super) fn select_session_tab(&mut self) {
         self.active_command_tab = None;
         // 普通辅助标签随会话切换清除来源。渐进表面的入口仍归原视图所有。

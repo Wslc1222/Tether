@@ -343,6 +343,12 @@ impl DiffView {
         view
     }
 
+    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| pane.state.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     pub(super) fn value(&self, cx: &App) -> SharedString {
         self.panes[1].state.read(cx).value()
     }

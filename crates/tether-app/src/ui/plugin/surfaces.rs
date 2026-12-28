@@ -108,6 +108,36 @@ impl TetherWindow {
             >= left_chrome + px(BUSINESS_POPOVER_WIDTH + MIN_MAIN_WIDTH + GAP * 2.)
     }
 
+    fn card_limit(&self, window: &Window) -> f32 {
+        let room = if Self::popover_can_dock(window, self.left_chrome_width()) {
+            window.viewport_size().width - self.left_chrome_width() - px(MIN_MAIN_WIDTH + GAP * 2.)
+        } else {
+            window.viewport_size().width - px(24.)
+        };
+        f32::from(room).clamp(260., 600.)
+    }
+
+    pub(in crate::ui) fn card_width(&self, window: &Window) -> Pixels {
+        if let Some(drag) = self
+            .shell_drag
+            .as_ref()
+            .filter(|d| matches!(d.edge, Edge::Card { .. }))
+        {
+            return px(drag.visual());
+        }
+        let preferred = self
+            .plugins
+            .right
+            .popover
+            .as_ref()
+            .and_then(|p| self.plugins.card_widths.get(&p.plugin_id))
+            .copied()
+            .unwrap_or(px(BUSINESS_POPOVER_WIDTH));
+        preferred
+            .min(px(self.card_limit(window)))
+            .min((window.viewport_size().width - px(24.)).max(px(0.)))
+    }
+
     fn overlay_only(action: &HeaderActionSpec) -> bool {
         action.placement == HeaderActionPlacement::System
     }
@@ -685,7 +715,7 @@ impl TetherWindow {
             .as_ref()
             .is_some_and(|p| p.docked)
         {
-            available -= px(BUSINESS_POPOVER_WIDTH + GAP * 2.);
+            available -= self.card_width(window) + px(GAP * 2.);
         }
         let show_hint = tab.is_none() && available >= px(MIN_MAIN_WIDTH);
         (show_hint || !items.is_empty()).then(|| {
@@ -931,7 +961,11 @@ impl TetherWindow {
         let sample = super::motion::presence(
             "plugin-modal-layer",
             live,
-            cx.theme().motion_tokens().duration_normal,
+            if self.promoted_modal.is_some() && self.surface_morph.reset {
+                std::time::Duration::ZERO
+            } else {
+                cx.theme().motion_tokens().duration_normal
+            },
             window,
             cx,
         );
@@ -1090,6 +1124,9 @@ impl TetherWindow {
                                             modal.plugin_id
                                         )))
                                         .debug_selector(|| "plugin-modal-body".into())
+                                        .when(morphing, |body| {
+                                            body.opacity(self.surface_morph.content_opacity())
+                                        })
                                         .min_h_0()
                                         .min_w_0()
                                         .map(|el| {
@@ -1158,7 +1195,12 @@ impl TetherWindow {
         }
         let surface = self.right_surface()?;
         let snapshot = self.plugins.cards.get(&surface.plugin_id)?.snapshot.clone();
-        Some((snapshot, surface.entry_id?, surface.mode))
+        let entry = match surface.entry_id {
+            Some(id) => id,
+            None if surface.mode == SurfaceMode::Panel => String::new(),
+            None => return None,
+        };
+        Some((snapshot, entry, surface.mode))
     }
 
     pub(super) fn right_surface(&self) -> Option<SurfaceSelection> {
@@ -1575,6 +1617,7 @@ impl TetherWindow {
     ) -> Option<Stateful<Div>> {
         let plugin = self.plugins.visible_panel_id()?.to_owned();
         let edge = Edge::Panel {
+            docked: self.effective_right_panel_mode(window) == crate::ui::RightPanelMode::Docked,
             plugin,
             tab: self.promoted_entry(SurfaceMode::Tab),
             limit: self.panel_limit(window),
@@ -1622,6 +1665,16 @@ impl TetherWindow {
     pub(in crate::ui) fn drag_valid(&self, edge: &Edge) -> bool {
         match edge {
             Edge::Sidebar => self.has_sidebar() && !self.sidebar_hidden(),
+            Edge::Card {
+                plugin, entry, tab, ..
+            } => {
+                self.plugins
+                    .right
+                    .popover
+                    .as_ref()
+                    .is_some_and(|p| p.plugin_id == *plugin && p.action_id == *entry)
+                    && tab == &self.promoted_entry(SurfaceMode::Tab)
+            }
             Edge::Panel { plugin, tab, .. } => {
                 self.panel_open()
                     && self.plugins.visible_panel_id() == Some(plugin.as_str())
@@ -1669,7 +1722,27 @@ impl TetherWindow {
                 }
                 return;
             }
-            Edge::Panel { plugin, limit, tab } => {
+            Edge::Card {
+                plugin, limit, tab, ..
+            } => {
+                if double {
+                    self.plugins.card_widths.remove(&plugin);
+                    return;
+                }
+                if !armed {
+                    self.plugins
+                        .card_widths
+                        .insert(plugin, px(width.clamp(260., limit)));
+                    return;
+                }
+                let Some(entry) = tab else {
+                    return;
+                };
+                (plugin, entry, SurfaceMode::Tab)
+            }
+            Edge::Panel {
+                plugin, limit, tab, ..
+            } => {
                 if double {
                     self.plugins.panel_widths.remove(&plugin);
                     return;
@@ -1721,7 +1794,7 @@ impl TetherWindow {
         let width = if system {
             self.plugins.cards.get(&plugin)?.system_popover_width()
         } else {
-            px(BUSINESS_POPOVER_WIDTH)
+            self.card_width(window)
         };
         let overlay_id = if system {
             "plugin-system-popover"
@@ -1808,11 +1881,33 @@ impl TetherWindow {
         };
         let separate = system && self.plugins.right.popover.is_some();
         let show_header = card.snapshot.manifest.popover_header;
+        let scroll = card
+            .widgets
+            .get(&Surface::Slot(PluginSlot::Popover))
+            .map(|widgets| widgets.outer_scroll.clone());
         let handle = (!system)
             .then(|| self.surface_handle(SurfaceMode::Card, window, cx))
             .flatten();
         let fixed_height =
             px(2. + if show_header { 32. } else { 0. } + if handle.is_some() { 18. } else { 0. });
+        let resize = (!system).then(|| {
+            self.edge_handle(
+                Edge::Card {
+                    plugin: plugin.clone(),
+                    entry: action_id.clone(),
+                    limit: self.card_limit(window),
+                    tab: self.promoted_entry(SurfaceMode::Tab),
+                },
+                window,
+                cx,
+            )
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(9.))
+            .occlude()
+        });
         let measured = self.surface_morph.card_height.clone();
         let card = v_flex()
             .id(overlay_id)
@@ -1916,12 +2011,18 @@ impl TetherWindow {
             .child({
                 let body = v_flex()
                     .id(scroll_id.clone())
+                    .when(morphing, |body| {
+                        body.opacity(self.surface_morph.content_opacity())
+                    })
                     .min_h_0()
                     .p_2p5()
                     .when_else(
                         progressive,
                         |el| el.overflow_hidden(),
-                        |el| el.overflow_y_scroll(),
+                        |el| {
+                            el.overflow_y_scroll()
+                                .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
+                        },
                     )
                     .when(morphing, |el| {
                         el.flex_shrink_0()
@@ -1963,7 +2064,8 @@ impl TetherWindow {
                         .h(px(self.morph_offset(SurfaceMode::Card, window, cx))),
                 )
             })
-            .children(handle.map(|grip| grip.when(morphing, |el| el.mt_auto())));
+            .children(handle.map(|grip| grip.when(morphing, |el| el.mt_auto())))
+            .children(resize);
         Some((docked, card))
     }
 }
@@ -2288,8 +2390,16 @@ impl TetherWindow {
         } else {
             "plugin-main-scroll"
         };
+        let scroll = (slot == PluginSlot::CommandTab && !fixed)
+            .then(|| {
+                self.plugins
+                    .widgets_mut(id, Surface::Slot(slot))
+                    .map(|w| w.outer_scroll.clone())
+            })
+            .flatten();
         let content = v_flex()
             .id(content_id)
+            .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
             .debug_selector(move || content_id.into())
             .min_h_0()
             .flex_1()
@@ -2392,8 +2502,20 @@ impl TetherWindow {
                 .and_then(|card| card.widgets.get_mut(&Surface::Slot(*slot)))
             {
                 widgets.questions.clear();
-                widgets.message_disclosures.clear();
-                widgets.timeline_views.clear();
+                // 同一插件跨形态换槽时保留各槽的阅读位置。真正离开插件才回收。
+                if !visible.iter().any(|(owner, dest)| {
+                    owner == id
+                        && matches!(
+                            dest,
+                            PluginSlot::Popover
+                                | PluginSlot::RightPanel
+                                | PluginSlot::CommandTab
+                                | PluginSlot::Modal
+                        )
+                }) {
+                    widgets.message_disclosures.clear();
+                    widgets.timeline_views.clear();
+                }
             }
         }
         for (id, slot) in visible.difference(&self.plugins.visible) {

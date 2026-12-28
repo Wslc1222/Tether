@@ -102,7 +102,14 @@ const MIN_MAIN_WIDTH: f32 = 640. + 2.;
 #[derive(Debug, Clone, PartialEq)]
 enum Edge {
     Sidebar,
+    Card {
+        plugin: String,
+        entry: String,
+        limit: f32,
+        tab: Option<String>,
+    },
     Panel {
+        docked: bool,
         plugin: String,
         tab: Option<String>,
         limit: f32,
@@ -136,7 +143,7 @@ impl ShellDrag {
     fn raw(&self, position: Point<Pixels>) -> f32 {
         match self.edge {
             Edge::Sidebar => (position.x - self.start.x).into(),
-            Edge::Panel { .. } => (self.start.x - position.x).into(),
+            Edge::Card { .. } | Edge::Panel { .. } => (self.start.x - position.x).into(),
             Edge::Morph {
                 from: tether_plugins::SurfaceMode::Card,
                 ..
@@ -156,23 +163,29 @@ impl ShellDrag {
     fn armed(&self) -> bool {
         match self.edge {
             Edge::Sidebar => self.initial + self.delta <= 200. - 52.,
-            Edge::Panel { limit, ref tab, .. } => {
-                tab.is_some() && self.initial + self.delta >= limit + 64.
+            Edge::Card { limit, ref tab, .. } | Edge::Panel { limit, ref tab, .. } => {
+                tab.is_some() && self.initial + self.delta >= limit.max(self.initial) + 64.
             }
             Edge::Morph { .. } => self.delta >= 56.,
         }
     }
 
     fn visual(&self) -> f32 {
-        let rubber = |d: f32| 28. * d / (d + 60.);
+        // 阈值处的斜率保持为 1，越界越远阻力越大，额外行程不超过 32px。
+        let rubber = |d: f32| 32. * d / (d + 32.);
         let width = self.initial + self.delta;
         match self.edge {
-            Edge::Sidebar if width < 200. => 200. - rubber(200. - width),
+            Edge::Sidebar if width < 200. => 200. - 28. * (200. - width) / (260. - width),
             Edge::Sidebar => width.min(400.),
-            Edge::Panel { limit, ref tab, .. } if width > limit && tab.is_some() => {
-                limit + rubber(width - limit)
+            Edge::Card { limit, ref tab, .. } | Edge::Panel { limit, ref tab, .. } => {
+                // 从标签页回缩途中接管时，实绘宽度可能仍大于普通上限。
+                let start_limit = limit.max(self.initial);
+                if width > start_limit && tab.is_some() {
+                    start_limit + rubber(width - start_limit)
+                } else {
+                    width.clamp(260_f32.min(self.initial), start_limit)
+                }
             }
-            Edge::Panel { limit, .. } => width.clamp(260., limit),
             Edge::Morph { .. } => self.delta.clamp(0., 56.) + rubber((self.delta - 56.).max(0.)),
         }
     }
@@ -1417,6 +1430,18 @@ impl TetherWindow {
     }
 
     fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
+        // 同一次拖动中固定停靠关系，避免主列宽度在临界点来回跳一个面板宽度。
+        if let Some(ShellDrag {
+            edge: Edge::Panel { docked, .. },
+            ..
+        }) = &self.shell_drag
+        {
+            return if *docked {
+                RightPanelMode::Docked
+            } else {
+                RightPanelMode::Overlay
+            };
+        }
         if window.viewport_size().width
             - self.left_chrome_width()
             - self.right_panel_width(window)
@@ -1436,10 +1461,19 @@ impl TetherWindow {
                 self.sidebar_width,
                 "拖动调整侧栏宽度，双击复原",
             ),
-            Edge::Panel { limit, .. } => (
+            Edge::Card { .. } => (
+                "card-resize",
+                if self.surface_morph.active() {
+                    self.surface_morph.geometry.bounds.size.width.into()
+                } else {
+                    self.card_width(window).into()
+                },
+                "拖动调整浮卡宽度，双击复原",
+            ),
+            Edge::Panel { .. } => (
                 "panel-resize",
                 if self.surface_morph.active() && self.shell_drag.is_none() {
-                    f32::from(self.surface_morph.geometry.bounds.size.width).clamp(260., *limit)
+                    f32::from(self.surface_morph.geometry.bounds.size.width)
                 } else {
                     f32::from(self.right_panel_width(window))
                 },
@@ -1470,7 +1504,9 @@ impl TetherWindow {
         let active = self.shell_drag.as_ref().filter(|drag| drag.edge == edge);
         let stretching = active.is_some_and(|drag| match &drag.edge {
             Edge::Sidebar => drag.initial + drag.delta < 200.,
-            Edge::Panel { limit, tab, .. } => tab.is_some() && drag.initial + drag.delta > *limit,
+            Edge::Card { limit, tab, .. } | Edge::Panel { limit, tab, .. } => {
+                tab.is_some() && drag.initial + drag.delta > limit.max(drag.initial)
+            }
             Edge::Morph { .. } => drag.armed(),
         });
         let grip = p.text_secondary.opacity(0.32);
@@ -2222,7 +2258,7 @@ impl Render for TetherWindow {
             target.bounds = motion::full_modal_bounds(viewport);
             target.radius = palette::RADIUS_DIALOG.into();
         } else if self.plugins.right.popover.is_some() {
-            let width = px(plugin::BUSINESS_POPOVER_WIDTH).min(viewport.width - px(24.));
+            let width = self.card_width(window);
             let inset = px(2. * GAP + 1.);
             let top = px(MAIN_HEADER_BOTTOM + GAP);
             let height = self.surface_morph.card_height.get();
@@ -2242,6 +2278,23 @@ impl Render for TetherWindow {
                 target.inside = width + px(2. * GAP);
             }
         }
+        let tab_target = tracking_tab
+            && self.promoted_modal.is_none()
+            && self.view == View::Command
+            && !show_panel;
+        if tab_target {
+            // 标签页实际占据主岛描边内、标签栏下的正文矩形。不能插值到默认的零矩形。
+            let left = self.left_chrome_width() - px(GAP - 1.);
+            let top = px(MAIN_HEADER_BOTTOM);
+            target.bounds = Bounds::new(
+                point(left, top),
+                size(
+                    (viewport.width - left - px(GAP + 1.)).max(px(0.)),
+                    (viewport.height - top - px(GAP + 1.)).max(px(0.)),
+                ),
+            );
+            target.radius = 0.;
+        }
         if overlay_panel {
             target.header_inset = panel_width + px(2. * GAP);
         }
@@ -2258,18 +2311,55 @@ impl Render for TetherWindow {
         } else {
             panel_width
         };
-        cx.set_global(chat::timeline::SidesClosed(
-            self.sidebar_extent() == 0. && !show_panel && self.plugins.right.popover.is_none(),
-        ));
+        cx.set_global(chat::timeline::ReadingLayout {
+            sides_closed: self.sidebar_extent() == 0.
+                && !show_panel
+                && self.plugins.right.popover.is_none(),
+            resizing: self.shell_drag.is_some() || morphing,
+        });
         self.sync_plugin_visibility(show_panel);
         // 右栏退场动画可能和标签页同帧显示，此时优先把共享编辑器交给标签页。
-        let command_tab = self
+        let mut command_tab = self
             .plugins
             .active_command_tab
             .clone()
             .filter(|_| self.view == View::Command)
             .map(|id| self.plugin_surface(&id, tether_plugins::PluginSlot::CommandTab, window, cx));
         let palette = Palette::current(cx);
+        // 只挂载一份目标内容。用外壳裁剪目标尺寸，避免从窄卡片宽度逐帧重排编辑器。
+        let tab_layer = if tab_target && morphing {
+            command_tab.take().map(|tab| {
+                let mut body = v_flex()
+                    .flex_shrink_0()
+                    .when_else(
+                        showing_web,
+                        |body| body.size_full(),
+                        |body| {
+                            body.w(target.bounds.size.width)
+                                .h(target.bounds.size.height)
+                        },
+                    )
+                    .child(tab);
+                if !showing_web {
+                    body = body.opacity(self.surface_morph.content_opacity());
+                }
+                v_flex()
+                    .absolute()
+                    .debug_selector(|| "surface-tab-shell".into())
+                    .left(shell.left())
+                    .top(shell.top())
+                    .w(shell.size.width)
+                    .h(shell.size.height)
+                    .overflow_hidden()
+                    .rounded(px(geometry.radius))
+                    .bg(palette.island_bg)
+                    .occlude()
+                    .child(body)
+                    .child(self.surface_morph.record(0.))
+            })
+        } else {
+            None
+        };
         let lift = self.morph_offset(tether_plugins::SurfaceMode::Panel, window, cx);
         let panel = (show_panel
             || (self.plugins.exiting_panel.is_some() && (overlay_panel || docked_width > px(0.1))))
@@ -2559,6 +2649,28 @@ impl Render for TetherWindow {
             .plugin_dialog(window, cx)
             .map(|dialog| deferred(dialog).with_priority(5));
         let body = match self.view {
+            View::Command if tab_layer.is_some() => {
+                // 过渡中保留原工作面的背景，禁止其接收输入；目标标签仅在上层挂载一次。
+                let origin = self
+                    .plugins
+                    .command_tabs
+                    .iter()
+                    .find(|tab| Some(&tab.plugin_id) == self.plugins.active_command_tab.as_ref())
+                    .and_then(|tab| tab.return_view.as_ref());
+                let previous = if let Some(View::Plugin(id)) = origin {
+                    self.plugins.main_preview(id, cx)
+                } else {
+                    Some(self.conversation(window, cx).into_any_element())
+                };
+                v_flex()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .opacity(self.surface_morph.remaining())
+                    .children(previous)
+                    .child(div().absolute().inset_0().occlude())
+                    .into_any_element()
+            }
             View::Command => command_tab
                 .unwrap_or_else(|| self.conversation(window, cx))
                 .into_any_element(),
@@ -2592,7 +2704,7 @@ impl Render for TetherWindow {
                     .into_any_element()
             }
         };
-        cx.remove_global::<chat::timeline::SidesClosed>();
+        cx.remove_global::<chat::timeline::ReadingLayout>();
         let view_key = match &self.view {
             View::Plugin(id) => SharedString::from(format!("view/plugin/{id}")),
             view => SharedString::from(format!("view/{}", view.key())),
@@ -2611,7 +2723,8 @@ impl Render for TetherWindow {
             .h_full()
             .child(body)
             .when(
-                self.view == View::Command
+                tab_layer.is_none()
+                    && self.view == View::Command
                     && self.plugins.active_command_tab.is_some()
                     && (!show_panel || tracking_tab)
                     && self.plugins.right.popover.is_none(),
@@ -2659,9 +2772,12 @@ impl Render for TetherWindow {
                         return;
                     }
                     if let Some(drag) = view.shell_drag.as_mut() {
+                        let before = (drag.visual(), drag.armed());
                         drag.update(event.position);
                         cx.stop_propagation();
-                        cx.notify();
+                        if before != (drag.visual(), drag.armed()) {
+                            cx.notify();
+                        }
                     }
                 });
                 let released = cx.listener(|view, event: &MouseUpEvent, window, cx| {
@@ -2754,7 +2870,12 @@ impl Render for TetherWindow {
             .map(|drag| {
                 let label = match &drag.edge {
                     Edge::Sidebar => "松手收起侧栏",
-                    Edge::Panel {
+                    Edge::Card {
+                        plugin,
+                        tab: Some(entry),
+                        ..
+                    }
+                    | Edge::Panel {
                         plugin,
                         tab: Some(entry),
                         ..
@@ -2775,7 +2896,7 @@ impl Render for TetherWindow {
                             "松手移至标签栏"
                         }
                     }
-                    Edge::Panel { .. } => "松手移至标签栏",
+                    Edge::Card { .. } | Edge::Panel { .. } => "松手移至标签栏",
                     Edge::Morph {
                         from: tether_plugins::SurfaceMode::Card,
                         ..
@@ -2827,6 +2948,7 @@ impl Render for TetherWindow {
                         row.child(div().flex_shrink_0().w(geometry.outside))
                     }),
             )
+            .children(tab_layer)
             .children(hint)
             .children(overlay_panel)
             .children(overlay_toast)

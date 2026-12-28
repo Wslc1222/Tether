@@ -12071,3 +12071,217 @@ for line in sys.stdin:
         });
     }
 }
+
+#[gpui_kit::test]
+fn streaming_timeline_keeps_fractional_scroll_across_patches_and_new_pages(
+    cx: &mut TestAppContext,
+) {
+    let handle = surface_window(cx, View::Plugin("local-tab".into()));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    v.update(|_, cx| cx.set_reduce_motion(false));
+    let page = |height: i32, first: i32| {
+        let mut items=(0..18).map(|i|json!({"kind":"box","key":format!("item-{i}"),"min_height":if i==0{first}else{100},"children":[]})).collect::<Vec<_>>();
+        items.push(json!({"kind":"box","key":"tail","min_height":height,"children":[{"kind":"chat_message","role":"assistant","blocks":[{"kind":"status","thinking":true,"detail":"生成中"}]}]}));
+        serde_json::from_value::<tether_plugins::UiNode>(json!({"kind":"chat_timeline","key":"chat_scroll","anchor_key":"group:a:t","stick_to_bottom":true,"items":items})).unwrap()
+    };
+    let update = |v: &mut VisualTestContext, frame: i32, first: i32| {
+        handle
+            .update(v, |view, _, cx| {
+                let snapshot =
+                    Arc::make_mut(&mut view.plugins.cards.get_mut("local-tab").unwrap().snapshot);
+                let mut tree = page(100 + frame * 9, first);
+                if frame % 2 == 0 {
+                    snapshot.views.insert(PluginSlot::MainView, tree);
+                } else {
+                    let tether_plugins::UiNode::ChatTimeline(ref mut timeline) = tree else {
+                        unreachable!()
+                    };
+                    assert!(snapshot
+                        .views
+                        .get_mut(&PluginSlot::MainView)
+                        .unwrap()
+                        .patch_by_key("tail", timeline.items.pop().unwrap()));
+                }
+                cx.notify();
+            })
+            .unwrap();
+        v.executor()
+            .advance_clock(Duration::from_nanos(1_000_000_000 / 24 + 1));
+        draw(v);
+    };
+    update(&mut v, 0, 100);
+    draw(&mut v);
+    let viewport = handle
+        .update(&mut v, |view, _, _| {
+            view.plugins
+                .widgets_mut("local-tab", super::Surface::Slot(PluginSlot::MainView))
+                .unwrap()
+                .timeline_views
+                .get_mut("key/chat_scroll")
+                .unwrap()
+                .get_mut("group:a:t")
+                .unwrap()
+                .viewport
+                .clone()
+        })
+        .unwrap();
+    let scroll = &viewport.timeline_scroll;
+    let max = scroll.max_offset().y;
+    assert!(max > px(500.));
+    let position = v
+        .debug_bounds("plugin-node:chat-timeline")
+        .unwrap()
+        .center();
+    v.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(420.1875))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut v);
+    let offset = scroll.offset().y;
+    assert!(offset > -max + px(410.));
+    for i in 1..=24 {
+        update(&mut v, i, 100);
+        assert_eq!(scroll.offset().y, offset, "frame {i}");
+        assert_eq!(viewport.browsing_state(), (true, 0));
+    }
+    assert!(scroll.max_offset().y > max + px(200.));
+    update(&mut v, 26, 139);
+    assert_eq!(scroll.offset().y, offset - px(39.));
+    assert_eq!(viewport.browsing_state(), (true, 1));
+    draw(&mut v);
+    assert_eq!(viewport.browsing_state(), (true, 1));
+}
+
+#[gpui_kit::test]
+fn resizing_surfaces_follow_reverse_rebound_and_land_on_the_tab(cx: &mut TestAppContext) {
+    let handle = surface_window(cx, View::Plugin("local-tab".into()));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let switch = |v: &mut VisualTestContext, entry: &str, mode: &str| {
+        plugin_call(
+            handle,
+            v,
+            "local-tab",
+            "ui.set_surface",
+            json!({"open":true,"entry_id":entry,"mode":mode}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(v);
+    };
+    let tick = |v: &mut VisualTestContext, ms| {
+        v.executor().advance_clock(Duration::from_millis(ms));
+        draw(v);
+    };
+    v.update(|_, cx| cx.set_reduce_motion(false));
+    for (entry, mode, selector, edge) in [
+        ("jump", "card", "plugin-popover", "card-resize"),
+        ("review", "panel", "plugin-right-panel", "panel-resize"),
+    ] {
+        switch(&mut v, entry, mode);
+        tick(&mut v, 260);
+        let bounds = |v: &mut VisualTestContext| v.debug_bounds(selector).unwrap();
+        let original = bounds(&mut v);
+        let start = v.debug_bounds(edge).unwrap().center();
+        v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        for delta in [5., 45., -20., 31.] {
+            let pos = point(start.x - px(delta), start.y);
+            v.simulate_mouse_move(pos, MouseButton::Left, Default::default());
+            draw(&mut v);
+            assert_eq!(bounds(&mut v).right(), original.right());
+            assert_eq!(bounds(&mut v).size.width, original.size.width + px(delta));
+        }
+        let end = point(start.x + original.size.width - px(630.), start.y);
+        v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        draw(&mut v);
+        let stretched = bounds(&mut v);
+        assert!(stretched.size.width > px(600.) && stretched.size.width < px(630.));
+        assert!(v.debug_bounds("edge-hint").is_none());
+        v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        draw(&mut v);
+        assert_eq!(bounds(&mut v), stretched);
+        tick(&mut v, 65);
+        assert!(
+            bounds(&mut v).size.width < stretched.size.width
+                && bounds(&mut v).size.width > px(600.)
+        );
+        tick(&mut v, 180);
+        assert_eq!(bounds(&mut v).size.width, px(600.));
+        let start = v.debug_bounds(edge).unwrap().center();
+        let end = point(start.x - px(74.), start.y);
+        v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        draw(&mut v);
+        assert!(v.debug_bounds("edge-hint").is_some());
+        let source = bounds(&mut v);
+        v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        draw(&mut v);
+        let shell = |v: &mut VisualTestContext| v.debug_bounds("surface-tab-shell").unwrap();
+        assert_eq!(shell(&mut v), source);
+        tick(&mut v, 60);
+        let mid = shell(&mut v);
+        assert!(mid.left() < source.left() && mid.size.width > source.size.width);
+        tick(&mut v, 169);
+        let landing = shell(&mut v);
+        tick(&mut v, 2);
+        assert_eq!(landing, v.debug_bounds("main-body").unwrap());
+        switch(&mut v, entry, mode);
+        assert_eq!(bounds(&mut v), landing);
+        tick(&mut v, 24);
+        let returning = bounds(&mut v);
+        assert!(returning.size.width > px(664.));
+        let start = v.debug_bounds(edge).unwrap().center();
+        v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        draw(&mut v);
+        assert_eq!(bounds(&mut v), returning);
+        assert!(v.debug_bounds("edge-hint").is_none());
+        v.simulate_mouse_up(start, MouseButton::Left, Default::default());
+        draw(&mut v);
+        tick(&mut v, 260);
+        assert_eq!(bounds(&mut v).size.width, px(600.));
+        v.update(|_, cx| cx.set_reduce_motion(true));
+        switch(&mut v, entry, "tab");
+        assert!(v.debug_bounds("surface-tab-shell").is_none());
+        assert!(v.debug_bounds("plugin-command-tab").is_some());
+        switch(&mut v, entry, mode);
+        assert_eq!(bounds(&mut v).size.width, px(600.));
+        v.update(|_, cx| cx.set_reduce_motion(false));
+    }
+}
+
+#[gpui_kit::test]
+fn promoted_modal_animates_from_and_back_to_the_card(cx: &mut TestAppContext) {
+    let handle = surface_window(cx, View::Plugin("local-modal".into()));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let switch = |v: &mut VisualTestContext, mode: &str| {
+        plugin_call(
+            handle,
+            v,
+            "local-modal",
+            "ui.set_surface",
+            json!({"open":true,"entry_id":"jump","mode":mode}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(v);
+    };
+    switch(&mut v, "card");
+    let card = v.debug_bounds("plugin-popover").unwrap();
+    v.update(|_, cx| cx.set_reduce_motion(false));
+    switch(&mut v, "tab");
+    assert_eq!(card, v.debug_bounds("plugin-modal").unwrap());
+    v.executor().advance_clock(Duration::from_millis(72));
+    draw(&mut v);
+    let mid = v.debug_bounds("plugin-modal").unwrap();
+    assert!(mid.size.width > card.size.width);
+    v.simulate_keystrokes("escape");
+    draw(&mut v);
+    assert_eq!(v.debug_bounds("plugin-popover").unwrap(), mid);
+    v.executor().advance_clock(Duration::from_millis(260));
+    draw(&mut v);
+    assert_eq!(v.debug_bounds("plugin-popover").unwrap(), card);
+}

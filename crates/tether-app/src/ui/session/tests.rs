@@ -4964,3 +4964,104 @@ fn empty_plan_does_not_suppress_first_visible_assistant_header(cx: &mut TestAppC
     });
     assert!(visual.debug_bounds("chat-message-header").is_some());
 }
+
+#[gpui_kit::test]
+fn streaming_session_holds_history_until_user_scrolls_down(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(&[("many", 7)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(840.), px(560.)), |w, cx| {
+        let mut view = TetherWindow::loading(w, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.draft("many", w, cx);
+        view.state.active_mut().unwrap().session.status = SessionStatus::Running;
+        cx.set_reduce_motion(false);
+        view
+    });
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |v: &mut VisualTestContext| v.update(|w, cx| w.draw(cx).clear(cx));
+    draw(&mut v);
+    draw(&mut v);
+    let viewport = handle
+        .read_with(&v, |view, _| view.session_viewports["many"].clone())
+        .unwrap();
+    let scroll = &viewport.timeline_scroll;
+    let max = scroll.max_offset().y;
+    assert!(max > px(600.));
+    let wheel = |v: &mut VisualTestContext, dy| {
+        let position = v.debug_bounds("timeline").unwrap().center();
+        v.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        draw(v);
+    };
+    wheel(&mut v, 500.1875);
+    let offset = scroll.offset().y;
+    assert!(offset > -max + px(490.));
+    for i in 0..24 {
+        handle.update(&mut v,|view,w,cx|{
+            let kind=match i%4{
+                0=>SessionEventKind::ThoughtDelta{text:"检查步骤".into()},
+                1=>serde_json::from_value(serde_json::json!({"type":"tool_call","tool_name":"测试","summary":"构建","call_id":format!("test-{i}"),"ok":null})).unwrap(),
+                _=>SessionEventKind::AssistantDelta{text:"追加流式段落。\n\n".repeat(3)},
+            };
+            view.sync_events(std::iter::once(RuntimeEvent::SessionEventAppended(SessionEvent{id:format!("delta-{i}"),request_id:Some("many-6".into()),session_id:"many".into(),timestamp_ms:i,kind})),w,cx);
+        }).unwrap();
+        v.executor()
+            .advance_clock(Duration::from_nanos(1_000_000_000 / 24 + 1));
+        draw(&mut v);
+        assert_eq!(scroll.offset().y, offset, "frame {i}");
+        assert_eq!(viewport.browsing_state(), (true, 0));
+    }
+    assert!(scroll.max_offset().y > max + px(150.));
+    wheel(&mut v, -100000.);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    assert!(!viewport.browsing_state().0);
+    let plan = |v: &mut VisualTestContext, show: bool| {
+        let entries = if show {
+            vec![
+                tether_core::PlanEntry {
+                    content: "流式计划".into(),
+                    status: tether_core::PlanStatus::InProgress,
+                    priority: None
+                };
+                4
+            ]
+        } else {
+            vec![]
+        };
+        handle
+            .update(v, |view, w, cx| {
+                view.sync_events(
+                    std::iter::once(RuntimeEvent::SessionEventAppended(SessionEvent {
+                        id: format!("plan-{show}"),
+                        request_id: Some("many-6".into()),
+                        session_id: "many".into(),
+                        timestamp_ms: 25,
+                        kind: SessionEventKind::Plan { entries },
+                    })),
+                    w,
+                    cx,
+                )
+            })
+            .unwrap();
+        draw(v);
+    };
+    plan(&mut v, true);
+    wheel(&mut v, 12.1875);
+    let reading = scroll.offset().y;
+    plan(&mut v, false);
+    assert_eq!(
+        scroll.offset().y,
+        reading,
+        "计划撤下时不能把已上滑的读者拖到新底部"
+    );
+    assert!(viewport.browsing_state().0);
+    wheel(&mut v, -100000.);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    assert!(!viewport.browsing_state().0);
+}

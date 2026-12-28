@@ -33,7 +33,7 @@ struct Presented {
     mode: SurfaceMode,
     slot: PluginSlot,
     viewport: Size<Pixels>,
-    over_limit: bool,
+    resizing: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -63,6 +63,7 @@ struct TransitionFrame {
     preview_until: Instant,
     grab: Option<Geometry>,
     remaining: f32,
+    switching: bool,
     from: Geometry,
     preview: Option<(Arc<PluginSnapshot>, PluginSlot, Task<()>)>,
 }
@@ -80,6 +81,17 @@ pub(super) struct SurfaceMorph {
 impl SurfaceMorph {
     pub fn active(&self) -> bool {
         self.frame.is_some()
+    }
+
+    pub fn remaining(&self) -> f32 {
+        self.frame.as_ref().map_or(0., |frame| frame.remaining)
+    }
+
+    pub fn content_opacity(&self) -> f32 {
+        self.frame
+            .as_ref()
+            .filter(|frame| frame.switching && frame.preview.is_none() && frame.grab.is_none())
+            .map_or(1., |frame| 1. - 0.22 * frame.remaining)
     }
 
     pub fn tracks_tab(&self, plugin: &str, entry: &str) -> bool {
@@ -118,8 +130,9 @@ impl SurfaceMorph {
         use SurfaceMode::{Card, Panel, Tab};
         let viewport = window.viewport_size();
         let now = cx.background_executor().now();
-        let over_limit = drag
-            .is_some_and(|d| matches!(d.edge, super::Edge::Panel{limit,..} if d.visual() > limit));
+        let resizing = drag.is_some_and(|d| {
+            matches!(d.edge, super::Edge::Card { .. } | super::Edge::Panel { .. })
+        });
         let previous = self.last.take();
         self.last = current.map(|(snapshot, entry, mode)| Presented {
             slot: snapshot
@@ -133,7 +146,7 @@ impl SurfaceMorph {
             entry,
             mode,
             viewport,
-            over_limit,
+            resizing,
         });
         self.reset = self.active();
         let Some((old, new)) = previous.as_ref().zip(self.last.as_ref()) else {
@@ -152,7 +165,7 @@ impl SurfaceMorph {
         let bounds = self.measured.get();
         if cx.reduce_motion()
             || viewport != old.viewport
-            || drag.is_some_and(|d| d.edge == super::Edge::Sidebar || new.mode == Tab)
+            || drag.is_some_and(|d| d.edge == super::Edge::Sidebar)
             || new.snapshot.state != PluginState::Running
             || !new.snapshot.enabled
             || bounds.size.width <= px(0.)
@@ -160,21 +173,31 @@ impl SurfaceMorph {
             self.frame = None;
             return;
         }
-        let rebound = drag.is_none() && old.over_limit && old.mode == Panel && new.mode == Panel;
+        let rebound = drag.is_none()
+            && old.resizing
+            && old.mode == new.mode
+            && matches!(new.mode, Panel | Card);
         if changed || rebound {
             let from = Geometry {
                 bounds,
                 ..self.geometry
             };
             self.reset = true;
-            self.card_height.set(px(0.));
+            if changed {
+                self.card_height.set(px(0.));
+            }
+            let wait = if new.mode == Tab {
+                MORPH_DURATION
+            } else {
+                CONTENT_WAIT
+            };
             let preview = if changed
                 && worker
                 && !new.snapshot.manifest.webview_owns(new.slot)
                 && !new.snapshot.views.contains_key(&new.slot)
                 && old.snapshot.views.contains_key(&old.slot)
             {
-                let timer = cx.background_executor().timer(CONTENT_WAIT);
+                let timer = cx.background_executor().timer(wait);
                 let view = cx.weak_entity();
                 let task = window.spawn(cx, async move |cx| {
                     timer.await;
@@ -186,7 +209,8 @@ impl SurfaceMorph {
             };
             self.frame = Some(TransitionFrame {
                 start: now,
-                preview_until: now + CONTENT_WAIT,
+                preview_until: now + wait,
+                switching: changed,
                 grab: None,
                 from,
                 remaining: 1.,
@@ -205,19 +229,23 @@ impl SurfaceMorph {
             }
             // 手柄接管最后一次实际绘制的壳体。位移始终相对按下时的几何，
             // 不叠加前一帧的位移，按住超过动画时长也不会自动跳到终点。
-            if let Some(drag) = drag {
+            if let Some(drag) = drag.filter(|_| new.mode != Tab) {
                 let origin = *frame.grab.get_or_insert(Geometry {
                     bounds,
                     ..self.geometry
                 });
                 frame.from = origin;
                 match drag.edge {
-                    super::Edge::Panel { .. } => {
+                    super::Edge::Card { .. } | super::Edge::Panel { .. } => {
                         let delta = px(drag.visual() - drag.initial);
                         frame.from.bounds.origin.x -= delta;
                         frame.from.bounds.size.width += delta;
-                        if origin.outside > px(0.) {
-                            frame.from.outside = (origin.outside + delta).max(px(0.));
+                        // 卡片和面板切换的中间帧可能同时有内外占位，只分摊一次位移。
+                        let reserved = origin.inside + origin.outside;
+                        if reserved > px(0.) {
+                            let scale = (reserved + delta).max(px(0.)) / reserved;
+                            frame.from.outside = origin.outside * scale;
+                            frame.from.inside = origin.inside * scale;
                         }
                         if origin.header_inset > px(0.) {
                             frame.from.header_inset = (origin.header_inset + delta).max(px(0.));
@@ -247,8 +275,9 @@ impl SurfaceMorph {
             if elapsed >= MORPH_DURATION {
                 self.frame = None;
             } else {
-                frame.remaining =
-                    (1. - elapsed.as_secs_f32() / MORPH_DURATION.as_secs_f32()).powi(3);
+                let t = elapsed.as_secs_f32() / MORPH_DURATION.as_secs_f32();
+                // 起止速度都为零，松手和反向切换从实绘矩形连续过渡。
+                frame.remaining = (1. - t).powi(5) * (1. + 5. * t);
                 window.request_animation_frame();
             }
         }
@@ -259,6 +288,16 @@ impl SurfaceMorph {
             self.geometry = target;
             return;
         };
+        if !frame.switching
+            && frame.grab.is_none()
+            && frame.from.bounds == target.bounds
+            && frame.from.inside == target.inside
+            && frame.from.outside == target.outside
+        {
+            self.frame = None;
+            self.geometry = target;
+            return;
+        }
         if frame.remaining == 1. {
             self.geometry = frame.from;
             return;

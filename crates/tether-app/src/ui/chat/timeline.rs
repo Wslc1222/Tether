@@ -1,4 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gpui_kit::{
     base::v_flex,
@@ -13,8 +16,11 @@ use gpui_kit::{
 use super::super::{reading_position::ReadingAnchor, Palette, TetherWindow};
 
 // 仅在主窗口构建当前帧子树期间可用。嵌套插件仍须测量自己的可用宽度。
-pub(in crate::ui) struct SidesClosed(pub bool);
-impl Global for SidesClosed {}
+pub(in crate::ui) struct ReadingLayout {
+    pub sides_closed: bool,
+    pub resizing: bool,
+}
+impl Global for ReadingLayout {}
 
 pub(in crate::ui) struct ReadingColumn {
     pub left: Pixels,
@@ -29,7 +35,9 @@ impl ReadingColumn {
     pub fn new(id: ElementId, window: &mut Window, cx: &mut App) -> Self {
         let measured = window.use_keyed_state((id.clone(), "chat-width"), cx, |_, _| px(0.));
         let width = *measured.read(cx);
-        let immersive = width >= px(1150.) && cx.try_global::<SidesClosed>().is_some_and(|s| s.0);
+        let shell = cx.try_global::<ReadingLayout>();
+        let immersive = width >= px(1150.) && shell.is_some_and(|s| s.sides_closed);
+        let resizing = shell.is_some_and(|s| s.resizing);
         let wide = Palette::current(cx).reading_width == tether_plugins::ReadingWidth::Wide;
         let outside_avatar = (width - px(740.)) / 2. >= px(56.);
         let (left, right) = if outside_avatar {
@@ -46,17 +54,18 @@ impl ReadingColumn {
             } else {
                 px(740.)
             },
-            gpui_kit::base::motion::Transition::new(cx.theme().motion_tokens().duration_normal)
-                .easing(cx.theme().motion_tokens().easing_move.clone()),
+            gpui_kit::base::motion::Transition::new(if resizing || cx.reduce_motion() {
+                std::time::Duration::ZERO
+            } else {
+                cx.theme().motion_tokens().duration_normal
+            })
+            .easing(cx.theme().motion_tokens().easing_move.clone()),
             window,
             cx,
         );
-        // 上下排版时不保留头像列，直接使用两侧安全边距之间的全部宽度。
-        let limit = if outside_avatar {
-            limit
-        } else {
-            width.max(px(740.))
-        };
+        // 头像移到外侧的临界宽度为 740 + 2×56。提前逐步留出边距，
+        // 避免跨过临界点时正文突然缩窄并重新换行。
+        let limit = if outside_avatar { limit } else { px(740.) };
         let rail_inset = if immersive {
             ((width - limit) / 2. - px(24.) - super::minimap::hot_width()).max(px(0.))
         } else {
@@ -125,6 +134,8 @@ struct ViewportLayout {
     laid_out_offset: Option<Pixels>,
     tail_padding: Pixels,
     last_anchor: Option<ReadingAnchor>,
+    #[cfg(test)]
+    corrections: usize,
 }
 
 pub(super) const TRACK_INSET: Pixels = px(4.);
@@ -234,6 +245,20 @@ impl ChatViewport {
         self.layout.borrow_mut().dragging = false;
     }
 
+    pub(in crate::ui) fn tracking_rows(&self) -> bool {
+        let state = self.layout.borrow();
+        !state.dragging && matches!(state.intent, ScrollIntent::Browse)
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn browsing_state(&self) -> (bool, usize) {
+        let layout = self.layout.borrow();
+        (
+            matches!(layout.intent, ScrollIntent::Browse),
+            layout.corrections,
+        )
+    }
+
     pub(in crate::ui) fn active_index(&self) -> Option<usize> {
         self.layout.borrow().active
     }
@@ -266,9 +291,11 @@ impl ChatViewport {
             )
         } else {
             let bottom = -(max - layout.tail_padding).max(px(0.));
+            // 只比较上次实际布局与本次输入，范围变动及越界回弹不表示主动追底。
+            // 临时补白使当前位置正好等于 max 时，向下滚仍然是有效的追底请求。
             (
-                offset < previous && offset <= bottom,
-                offset != previous && clamped != previous,
+                offset < previous && clamped <= bottom,
+                clamped != previous.clamp(-max, px(0.)),
             )
         };
         if layout.follow && toward_bottom {
@@ -302,17 +329,9 @@ impl ChatViewport {
     ) -> (usize, Option<usize>, Pixels) {
         let mut layout = self.layout.borrow_mut();
         let count = keys.len();
-        if layout.follow != follow {
-            layout.follow = follow;
-            if !matches!(layout.intent, ScrollIntent::AlignItem(_)) {
-                layout.intent = if follow {
-                    ScrollIntent::Latest
-                } else {
-                    ScrollIntent::Browse
-                };
-                layout.laid_out_offset = None;
-                layout.browse_anchor = None;
-            }
+        layout.follow = follow;
+        if !follow && matches!(layout.intent, ScrollIntent::Latest) {
+            layout.intent = ScrollIntent::Browse;
         }
         self.observe_scroll(&mut layout, None);
         // 拖动时保留页面与补白，松手后的首帧再执行定位或追底，避免轨道中途塌缩。
@@ -345,19 +364,80 @@ impl ChatViewport {
 
     pub(in crate::ui) fn measure(
         &self,
-        content: Div,
+        mut content: TimelineContent,
         measure: TimelineMeasure,
         cx: &Context<TetherWindow>,
-    ) -> Div {
+    ) -> MeasuredContent {
         let viewport = self.clone();
         let view = cx.weak_entity();
         let TimelineMeasure {
             items,
+            reading_rows,
             target,
-            keep_position,
             on_anchor,
         } = measure;
-        content.on_children_prepainted(move |children, window, cx| {
+        let layout = self.layout.borrow();
+        // 尾部计划、思考占位或异步 Markdown 暂时缩短时，GPUI 会先钳制滚动范围。
+        // 只兜住读者当前所需高度，滚离、追底或换页即释放，不固定历史最大高度。
+        let scroll = &self.timeline_scroll;
+        if layout.follow
+            && !layout.dragging
+            && matches!(layout.intent, ScrollIntent::Browse)
+            && scroll.offset().y < px(0.)
+            && !reading_rows.is_empty()
+        {
+            if let Some(previous) = scroll.bounds_for_item(0) {
+                let spare = scroll.max_offset().y + scroll.offset().y;
+                let floor = (previous.size.height - spare.max(px(0.))).ceil();
+                content.layout = content.layout.min_h(floor);
+            }
+        }
+        // 在滚动容器钳制偏移、子树生成命中区域之前读取本帧排版。只跟踪一个
+        // 阅读锚点的内容坐标，不把经过像素吸附的绘制位置写回原始滚轮偏移。
+        let probe = layout
+            .browse_anchor
+            .as_ref()
+            .filter(|_| !layout.dragging && matches!(layout.intent, ScrollIntent::Browse))
+            .and_then(|(key, old_top)| {
+                let (_, index) = reading_rows.iter().find(|(id, _)| id == key)?;
+                let child = content.children.get_mut(*index)?;
+                let id = Rc::new(Cell::new(None));
+                *child = AnchorItem {
+                    child: std::mem::replace(child, div().into_any_element()),
+                    id: id.clone(),
+                }
+                .into_any();
+                let old_top = *old_top;
+                let viewport = self.clone();
+                Some(
+                    canvas(
+                        move |bounds, window, _| {
+                            let Some(id) = id.get() else {
+                                return;
+                            };
+                            let top = window.layout_bounds(id).top() - bounds.top();
+                            let shift = window.pixel_snap(old_top - top);
+                            if shift != px(0.) {
+                                let scroll = &viewport.timeline_scroll;
+                                let mut offset = scroll.offset();
+                                offset.y += shift;
+                                scroll.set_offset(offset);
+                                #[cfg(test)]
+                                {
+                                    viewport.layout.borrow_mut().corrections += 1;
+                                }
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .into_any_element(),
+                )
+            });
+        drop(layout);
+        let content = content.layout.children(content.children);
+        let body = content.on_children_prepainted(move |children, window, cx| {
             let scroll = &viewport.timeline_scroll;
             let offset = scroll.offset().y;
             let max = scroll.max_offset().y;
@@ -405,41 +485,39 @@ impl ChatViewport {
                 } else {
                     top.clamp(px(0.), max)
                 };
-            } else if !layout.dragging {
-                if keep_position && matches!(layout.intent, ScrollIntent::Browse) {
-                    if let Some((key, delta)) = &layout.browse_anchor {
-                        if let Some(item) = items.iter().find(|item| &item.id == key) {
-                            if let Some((_, top)) =
-                                offsets.iter().find(|(index, _)| *index == item.index)
-                            {
-                                next_offset = (*delta - *top).clamp(-max, px(0.));
-                            }
-                        }
-                    }
-                }
-                if -offset <= (max - layout.tail_padding).max(px(0.)) {
-                    next_padding = px(0.);
-                }
+            } else if !layout.dragging && -offset <= (max - layout.tail_padding).max(px(0.)) {
+                next_padding = px(0.);
             }
 
-            let geometry_changed =
-                (next_offset - offset).abs() > px(0.01) || next_padding != layout.tail_padding;
+            let geometry_changed = window.pixel_snap(next_offset) != window.pixel_snap(offset)
+                || next_padding != layout.tail_padding;
             let active_item =
                 active.and_then(|index| items.iter().find(|item| item.index == index));
-            if keep_position && !geometry_changed {
-                layout.browse_anchor = active_item.and_then(|item| {
-                    offsets
-                        .iter()
-                        .find(|(index, _)| *index == item.index)
-                        .map(|(_, top)| (item.id.clone(), *top + window.pixel_snap(offset)))
-                });
+            if matches!(layout.intent, ScrollIntent::Browse) && !layout.dragging {
+                layout.browse_anchor = reading_rows
+                    .iter()
+                    .find_map(|(key, index)| {
+                        let child = children.get(*index)?;
+                        (child.top() <= bounds.top() && child.bottom() > bounds.top())
+                            .then_some((key, child.top() - origin))
+                    })
+                    .map(|(key, top)| (key.clone(), top))
+                    .or_else(|| {
+                        active_item.and_then(|item| {
+                            children
+                                .get(item.child)
+                                .map(|child| (item.id.clone(), child.top() - origin))
+                        })
+                    });
             }
             let anchor = if latest {
                 Some(ReadingAnchor::Latest)
             } else {
                 active_item.map(|item| ReadingAnchor::Turn(item.id.clone()))
             };
-            let anchor = anchor.filter(|anchor| layout.last_anchor.as_ref() != Some(anchor));
+            let anchor = anchor.filter(|anchor| {
+                on_anchor.is_some() && layout.last_anchor.as_ref() != Some(anchor)
+            });
             if !geometry_changed && !rail_changed && anchor.is_none() {
                 return;
             }
@@ -453,8 +531,15 @@ impl ChatViewport {
                 if let Some((anchor, on_anchor)) = anchor.zip(on_anchor) {
                     on_anchor(anchor, &viewport, cx);
                 }
-                if geometry_changed {
+                if geometry_changed && viewport.timeline_scroll.offset().y == offset {
                     let mut layout = viewport.layout.borrow_mut();
+                    if layout.dragging || layout.laid_out_offset != Some(offset) {
+                        return;
+                    }
+                    #[cfg(test)]
+                    {
+                        layout.corrections += 1;
+                    }
                     layout.tail_padding = next_padding;
                     layout.laid_out_offset = Some(next_offset);
                     // 子项和 AppKit 卡片已预绘制，下一帧再应用新的位置。
@@ -473,8 +558,68 @@ impl ChatViewport {
                     }
                 }
             });
-        })
+        });
+        MeasuredContent { body, probe }
     }
+}
+
+// 只转发原节点的布局 ID，不额外创建布局盒或改变 Markdown 的状态路径。
+struct AnchorItem {
+    child: AnyElement,
+    id: Rc<Cell<Option<LayoutId>>>,
+}
+impl Element for AnchorItem {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let id = self.child.request_layout(window, cx);
+        self.id.set(Some(id));
+        (id, ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+pub(in crate::ui) struct TimelineContent {
+    layout: Div,
+    children: Vec<AnyElement>,
+}
+pub(in crate::ui) struct MeasuredContent {
+    body: Div,
+    probe: Option<AnyElement>,
 }
 
 pub(in crate::ui) struct TimelineItem {
@@ -487,8 +632,8 @@ pub(in crate::ui) type OnReadingAnchor = Rc<dyn Fn(ReadingAnchor, &ChatViewport,
 
 pub(in crate::ui) struct TimelineMeasure {
     pub items: Vec<TimelineItem>,
+    pub reading_rows: Vec<(String, usize)>,
     pub target: Option<usize>,
-    pub keep_position: bool,
     pub on_anchor: Option<OnReadingAnchor>,
 }
 
@@ -499,23 +644,27 @@ pub(in crate::ui) fn timeline_content(
     empty: Option<AnyElement>,
     gap: Pixels,
     tail_padding: Pixels,
-) -> Div {
-    v_flex()
+) -> TimelineContent {
+    let layout = v_flex()
         .w_full()
         .mx_auto()
         .gap(gap)
-        .when(empty.is_some(), |content| content.min_h_full())
-        .children(header)
-        .children(items)
-        .children(empty.map(|empty| {
+        .when(empty.is_some(), |content| content.min_h_full());
+    let mut children = header;
+    children.extend(items);
+    if let Some(empty) = empty {
+        children.push(
             v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .child(empty)
-        }))
-        .children(footer)
-        .child(div().pt_4().child(div().h(tail_padding)))
+                .into_any_element(),
+        );
+    }
+    children.extend(footer);
+    children.push(div().pt_4().child(div().h(tail_padding)).into_any_element());
+    TimelineContent { layout, children }
 }
 
 pub(in crate::ui) struct Timeline {
@@ -523,7 +672,7 @@ pub(in crate::ui) struct Timeline {
     pub selector: &'static str,
     pub viewport: ChatViewport,
     pub focus: FocusHandle,
-    pub content: Div,
+    pub content: MeasuredContent,
     pub column: ReadingColumn,
     pub rail: Option<super::minimap::Minimap>,
     pub sync_embeds: bool,
@@ -577,6 +726,7 @@ impl Timeline {
         let _ = self.sync_embeds;
         timeline
             .child(self.column.measure)
+            .children(self.content.probe)
             .child(
                 div()
                     .id(self.id)
@@ -589,7 +739,7 @@ impl Timeline {
                     .pt_5()
                     .overflow_y_scroll()
                     .track_scroll(&self.viewport.timeline_scroll)
-                    .child(self.content.max_w(self.column.limit)),
+                    .child(self.content.body.max_w(self.column.limit)),
             )
             .when_some(self.rail, |timeline, rail| {
                 timeline

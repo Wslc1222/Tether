@@ -1328,8 +1328,11 @@ impl TetherWindow {
             self.plugins.select_session_tab();
         }
         if changed {
-            if id.is_some() {
-                window.blur(cx);
+            if let Some(id) = id {
+                // 同一共享编辑器跨槽移动时仍由原焦点接收键盘输入。
+                if !self.plugins.shared_editor_focused(id, window, cx) {
+                    window.blur(cx);
+                }
             } else if self.view == View::Command {
                 self.open_unread_session(cx);
                 self.focus_composer(window, cx);
@@ -1551,8 +1554,11 @@ impl TetherWindow {
     }
 
     pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        self.prepare_question_draft(window, cx);
-        self.refresh_slash_composer(window, cx);
+        let backdrop = self.plugins.active_command_tab.is_some();
+        if !backdrop {
+            self.prepare_question_draft(window, cx);
+            self.refresh_slash_composer(window, cx);
+        }
         let viewport = self.state.active().map(|row| {
             let id = &row.session.id;
             self.session_viewports
@@ -1567,7 +1573,11 @@ impl TetherWindow {
                 })
                 .clone()
         });
-        let Some(id) = self.composer_id().filter(|_| self.runtime.is_some()) else {
+        let Some(id) = self
+            .composer_id()
+            .or_else(|| self.state.active().map(|row| row.session.id.as_str()))
+            .filter(|id| self.runtime.is_some() && self.drafts.contains_key(*id))
+        else {
             return self.empty_console(cx);
         };
         let row = self.state.active();
@@ -1642,6 +1652,8 @@ impl TetherWindow {
         let mut turn_starts = starts[earlier_turns..].iter().copied().peekable();
         let first_event = all_events.len() - events.len();
         let mut turn_children = Vec::new();
+        let track_rows = viewport.as_ref().is_some_and(ChatViewport::tracking_rows);
+        let mut reading_rows = Vec::new();
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
         let mut items = Vec::new();
@@ -1808,6 +1820,13 @@ impl TetherWindow {
             } else {
                 item
             };
+            // 阅读锚点细化到实际消息行，缩略图和持久化仍以轮次为单位。
+            if track_rows {
+                reading_rows.push((
+                    event.id.clone(),
+                    items.len() + usize::from(earlier_turns > 0),
+                ));
+            }
             if message_menu.is_empty() || empty_completion {
                 items.push(item.into_any_element());
             } else {
@@ -2014,8 +2033,8 @@ impl TetherWindow {
             content,
             TimelineMeasure {
                 items: turn_children,
+                reading_rows,
                 target: target_turn,
-                keep_position: false,
                 on_anchor: Some(std::rc::Rc::new({
                     let id = id.to_owned();
                     let view = cx.weak_entity();
@@ -2081,7 +2100,7 @@ impl TetherWindow {
             focus: self.timeline_focus.clone(),
             content,
             rail,
-            sync_embeds: true,
+            sync_embeds: !backdrop,
         }
         .render(cx);
         let view = cx.entity().downgrade();
