@@ -587,14 +587,26 @@ async fn handle_method(
             let mut routes = std::collections::BTreeMap::new();
             for mut route in p.items {
                 route.session_id = route.session_id.trim().to_owned();
-                route.action_id = route.action_id.trim().to_owned();
+                route.request_id = route.request_id.map(|s| s.trim().to_owned());
+                route.action_id = route.action_id.map(|s| s.trim().to_owned());
                 route.subtitle = route.subtitle.map(|s| s.trim().to_owned());
                 if route.session_id.is_empty()
-                    || route.action_id.is_empty()
+                    || route.request_id.as_deref() == Some("")
+                    || route.action_id.as_deref() == Some("")
                     || route.subtitle.as_deref() == Some("")
                 {
                     return Err(RpcError::invalid_params(
-                        "session_id、action_id 和提供的 subtitle 须非空",
+                        "session_id、request_id、action_id 和 subtitle 提供时须非空",
+                    ));
+                }
+                for (i, event) in route.suppress_events.iter().enumerate() {
+                    if route.suppress_events[..i].contains(event) {
+                        return Err(RpcError::invalid_params("suppress_events 中的事件重复"));
+                    }
+                }
+                if route.action_id.is_none() && route.suppress_events.len() != 4 {
+                    return Err(RpcError::invalid_params(
+                        "仅抑制全部四种事件时可省略 action_id",
                     ));
                 }
                 if routes.insert(route.session_id.clone(), route).is_some() {
@@ -638,6 +650,7 @@ async fn handle_method(
                             })
                         });
                     data.snapshot.views.insert(p.slot, p.root);
+                    *data.snapshot.render_generations.entry(p.slot).or_default() += 1;
                 });
             Ok(json!({ "ok": true }))
         }
@@ -668,6 +681,7 @@ async fn handle_method(
                         .and_then(|root| root.find_by_key_mut(&p.key))
                     {
                         *node = p.node;
+                        *data.snapshot.render_generations.entry(p.slot).or_default() += 1;
                         patched = true;
                         ctx.dispatcher
                             .view

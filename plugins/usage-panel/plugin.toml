@@ -1,13 +1,14 @@
 id = "usage-panel"
-name = "用量面板"
+name = "用量与额度"
 version = "3.0.0"
 protocol_version = 3
-entry = "python3 main.py"
+entry = "python3 -B main.py"
 description = "显示当前会话的上下文占用、缓存命中率、轮次性能及当前视图相关的执行器套餐额度。"
 icon = "gauge"
 subscribe = ["sessions", "usage", "runners", "accounts", "workspaces", "focus"]
 slots = ["popover", "right_panel", "command_tab"]
-popover_size = "md"
+popover_size = "lg"
+right_panel_width = 380
 popover_header = false
 panel_header = false
 
@@ -17,7 +18,7 @@ composer_footer = true
 [[entries.header_actions]]
 id = "usage_summary"
 icon = "gauge"
-label = "用量面板"
+label = "用量与额度"
 mode = "popover"
 scope = "context"
 surfaces = ["card", "panel", "tab"]

@@ -77,6 +77,7 @@ class AgentGroupPlugin:
         self.sessions = {}
         self.dirty_unread_sessions: dict[str, dict[str, str | None]] = {}
         self.unread_clears = {}
+        self.notification_items = None
         self.session_tags_dirty = False
         self.workspaces = {}
         self.runners = {}
@@ -168,7 +169,8 @@ class AgentGroupPlugin:
             self.group_id = groups[0]["id"]
             self.topic_id = groups[0]["active_topic_id"]
         for sid, (topic_id, _, _) in self.store.session_bindings.items():
-            if self.sessions.get(sid, {}).get("unread"):
+            session = self.sessions.get(sid, {})
+            if session.get("unread") and session.get("status") != "running":
                 self.dirty_unread_sessions.setdefault(topic_id, {})[sid] = None
         self.update_app(params.get("app", {}))
 
@@ -181,7 +183,7 @@ class AgentGroupPlugin:
         self.rpc("bots.list", {}, on_bots)
         mcp.register_resources(self)
         self.orchestrator.initialize()
-        self.sync_session_tags()
+        self.sync_session_tags(force=True)
         self.group_changed()
         self.sync_view_context(*self.selected_group())
 
@@ -234,6 +236,29 @@ class AgentGroupPlugin:
             self.store.add_topic_unread(topic_id)
         self.group_changed(group_id)
 
+    def on_lead_message(self, group_id, topic_id, message, member):
+        self.store.bump_group_lead_activity(group_id)
+        self.received(group_id, topic_id)
+        name = execution_name(member, message.get("instance_slot"))
+        payload = {"group_id": group_id, "topic_id": topic_id}
+        if session_id := message.get("session_id"):
+            payload["session_id"] = session_id
+        content = message["content"].strip()
+        params = {
+            "title": f"{name} 发来消息",
+            "body": content.splitlines()[0][:120] if content else "[图片]",
+            "action_id": "open_group", "payload": payload,
+            "suppress_when_view_active": group_id == self.group_id and topic_id == self.topic_id,
+        }
+        if subtitle := self.store.message_subtitle(topic_id, name):
+            params["subtitle"] = subtitle
+
+        def notified(ok, _result, error):
+            if not ok and error.get("code") != "unavailable":
+                self.log("warning", error.get("message", "群聊消息提醒失败"))
+
+        self.rpc("app.notify", params, notified)
+
     def track_session_unread(self, group_id, session_id, request_id, *, read_if_visible):
         binding = self.store.session_bindings.get(session_id)
         if session_id not in self.sessions or binding is None:
@@ -251,12 +276,13 @@ class AgentGroupPlugin:
             if not pending:
                 self.dirty_unread_sessions.pop(topic_id)
 
-    def clear_session_unread(self, group_id, session_id=None, *, topic_id=None, only_visible=False):
+    def clear_session_unread(self, group_id, session_id=None, *, topic_id=None, only_visible=False,
+                             expected_request_id=None):
         topic_id = topic_id or self.store.get_group(group_id)["topic_id"]
         if only_visible and not (self.visible and self.topic_id == topic_id):
             return
         pending = self.dirty_unread_sessions.get(topic_id)
-        if not pending:
+        if not pending or (expected_request_id is not None and pending.get(session_id) != expected_request_id):
             return
         active = self.store.active_group_session_ids(group_id, topic_id=topic_id) & self.sessions.keys()
         for sid in pending.keys() - active:
@@ -305,11 +331,11 @@ class AgentGroupPlugin:
 
         self.rpc("core.get_title_generation_config", {}, configured)
 
-    def sync_session_tags(self):
+    def sync_session_tags(self, *, force=False):
         self.session_tags_dirty = False
         tags = []
-        notifications = []
-        for session_id, tag in self.store.session_tags().items():
+        bindings = self.store.session_tags()
+        for session_id, tag in bindings.items():
             tags.append({
                 "session_id": session_id,
                 "item": {
@@ -322,21 +348,41 @@ class AgentGroupPlugin:
                     "payload": {"group_id": tag["group_id"], "topic_id": tag["topic_id"]},
                 },
             })
-            notification = {
-                "session_id": session_id,
-                "action_id": "open_group",
-                "payload": {
-                    "group_id": tag["group_id"],
-                    "topic_id": tag["topic_id"],
-                    "session_id": session_id,
-                },
-            }
-            subtitle = (tag.get("label") or "").strip()
-            if subtitle:
-                notification["subtitle"] = subtitle
-            notifications.append(notification)
         self.rpc("ui.set_session_tags", {"tags": tags})
-        self.rpc("ui.set_session_notifications", {"items": notifications})
+        self.sync_session_notifications(force=force, bindings=bindings)
+
+    def sync_session_notifications(self, force=False, *, bindings=None):
+        requests = self.orchestrator._group_requests
+        if requests and bindings is None:
+            bindings = self.store.session_tags()
+        items = []
+        for sid, (group_id, request_id) in sorted(requests.items()):
+            tag = bindings.get(sid)
+            if not tag or tag["group_id"] != group_id:
+                continue
+            item = {"session_id": sid, "request_id": request_id}
+            if tag["is_lead"]:
+                topic_id = tag["topic_id"]
+                item.update(
+                    action_id="open_group",
+                    payload={"group_id": group_id, "topic_id": topic_id, "session_id": sid},
+                    suppress_events=["completed"],
+                    suppress_when_view_active=group_id == self.group_id and topic_id == self.topic_id,
+                )
+                if subtitle := tag["label"].strip():
+                    item["subtitle"] = subtitle
+            else:
+                item["suppress_events"] = ["completed", "failed", "question", "approval"]
+            items.append(item)
+        if not force and items == self.notification_items:
+            return
+        self.notification_items = items
+
+        def synced(ok, _result, _error):
+            if not ok and self.notification_items is items:
+                self.notification_items = None
+
+        self.rpc("ui.set_session_notifications", {"items": items}, synced)
 
     def update_app(self, state):
         self.active_workspace_id = state.get("active_workspace_id")
@@ -401,6 +447,7 @@ class AgentGroupPlugin:
             self.canvas_page = 0
             self.decision_picks.clear()
             self.group_id, self.topic_id = group_id, topic_id
+            self.sync_session_notifications()
             self.control_index = 0
             self.patch_ids.clear()
             self.displayed.clear()

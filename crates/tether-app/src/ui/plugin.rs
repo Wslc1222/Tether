@@ -3724,19 +3724,24 @@ impl PluginRenderer<'_, '_> {
             UiNode::Icon {
                 name, tone, size, ..
             } => {
-                let icon = surfaces::plugin_icon(name).unwrap_or(AppIcon::Blocks);
-                let px_size = size.unwrap_or(14.).clamp(10., 32.);
+                let size = px(size.unwrap_or(14.).clamp(10., 32.));
+                let icon = if let Some(id) = name.strip_prefix("runner:") {
+                    super::model_picker::runner_icon(self.console, id, size, self.cx)
+                } else {
+                    Icon::new(surfaces::plugin_icon(name).unwrap_or(AppIcon::Blocks))
+                        .size(size)
+                        .text_color(
+                            tone_color(tone.as_deref(), self.cx)
+                                .or(self.primary_foreground)
+                                .unwrap_or(palette.text_secondary),
+                        )
+                        .into_any_element()
+                };
                 div()
                     .id(path)
                     .debug_selector(|| "plugin-node:icon".into())
                     .flex_shrink_0()
-                    .child(
-                        Icon::new(icon).size(px(px_size)).text_color(
-                            tone_color(tone.as_deref(), self.cx)
-                                .or(self.primary_foreground)
-                                .unwrap_or(palette.text_secondary),
-                        ),
-                    )
+                    .child(icon)
                     .into_any_element()
             }
             UiNode::Alert {

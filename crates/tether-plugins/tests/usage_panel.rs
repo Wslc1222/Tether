@@ -14,6 +14,7 @@ const WAIT: Duration = Duration::from_secs(5);
 
 struct Panel {
     child: Child,
+    badge: Value,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
 }
@@ -21,7 +22,7 @@ struct Panel {
 impl Panel {
     async fn start(sessions: Value, runners: Value, accounts: Value) -> Self {
         let mut child = Command::new("python3")
-            .arg("main.py")
+            .args(["-B", "main.py"])
             .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/usage-panel"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -32,6 +33,7 @@ impl Panel {
         let output = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut panel = Self {
             child,
+            badge: Value::Null,
             input,
             output,
         };
@@ -82,12 +84,24 @@ impl Panel {
     }
 
     async fn receive_frame(&mut self) -> RpcFrame {
-        let line = timeout(WAIT, self.output.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+        loop {
+            let line = timeout(WAIT, self.output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame =
+                serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
+            if let RpcFrame::Event { event, params } = &frame {
+                if event == "ui.set_badge" {
+                    assert_eq!(params["target"], "header");
+                    assert_eq!(params["action_id"], "usage_summary");
+                    self.badge = params.clone();
+                    continue;
+                }
+            }
+            return frame;
+        }
     }
 
     async fn view(&mut self, page: &str) -> (Vec<StatusItem>, Value) {
@@ -115,21 +129,21 @@ impl Panel {
         let root = serde_json::to_value(root).unwrap();
         let header = &root["children"][0];
         assert_eq!(header["direction"], "row");
-        assert_eq!(header["children"][0]["value"], "用量面板");
+        assert_eq!(nodes(header, "icon")[0]["name"], "gauge");
+        assert_eq!(nodes(header, "text")[0]["value"], "用量与额度");
         let buttons = nodes(header, "button");
-        assert_eq!(buttons.len(), 3);
         for (button, action, icon) in [
-            (buttons[0], "refresh_accounts", "refresh-cw"),
-            (buttons[1], "open_analytics", "maximize-2"),
-            (buttons[2], "close_panel", "close"),
+            (buttons[buttons.len() - 2], "refresh_accounts", "refresh-cw"),
+            (buttons[buttons.len() - 1], "close_panel", "close"),
         ] {
             assert_eq!(button["action_id"], action);
             assert_eq!(button["icon"], icon);
             assert_eq!(button["icon_only"], true);
-            assert_eq!(button["tone"], "ghost");
-            assert_eq!(button["size"], "xs");
         }
-        let tabs = &root["children"][1];
+        assert!(!nodes(&root, "button")
+            .iter()
+            .any(|n| n["icon"] == "maximize-2" || n["action_id"] == "open_analytics"));
+        let tabs = nodes(&root, "segmented")[0];
         assert_eq!(tabs["kind"], "segmented");
         assert_eq!(tabs["selected"], page);
         assert_eq!(tabs["action_id"], "set_page");
@@ -137,46 +151,21 @@ impl Panel {
         assert_eq!(
             tabs["options"],
             json!([
-                {"value":"context","label":"上下文"},{"value":"cache","label":"缓存"},
-                {"value":"perf","label":"性能"},{"value":"quota","label":"额度"}
+                {"value":"quota","label":"额度"},{"value":"context","label":"上下文"},
+                {"value":"cache","label":"缓存"},{"value":"perf","label":"性能"}
             ])
         );
         assert!(nodes(&root, "scroll").is_empty());
         root
     }
 
-    async fn quota_pages(&mut self, slots: usize) -> Vec<Value> {
-        let total = slots.div_ceil(2);
-        let (_, first) = self.view("quota").await;
-        let mut pages = vec![first];
-        for page in 1..=total {
-            let root = pages.last().unwrap();
-            let caption = format!("{page} / {total} 页 · {slots} 项额度");
-            assert!(nodes(root, "text")
-                .iter()
-                .any(|node| node["value"] == caption));
-            let next = nodes(root, "button")
-                .into_iter()
-                .find(|button| {
-                    button["action_id"] == "quota_page" && button["payload"]["delta"] == 1
-                })
-                .unwrap();
-            assert_eq!(next["disabled"] == true, page == total);
-            if page < total {
-                self.send("ui.action", json!({
-                    "action_id":"quota_page", "source":"slot", "slot":"popover", "payload":next["payload"]
-                })).await;
-                pages.push(self.root("quota").await);
-            }
-        }
-        // 切换业务焦点时保留页码，翻回首页再比较下一轮排序。
-        for previous in pages[..total - 1].iter().rev() {
-            self.send("ui.action", json!({
-                "action_id":"quota_page", "source":"slot", "slot":"popover", "payload":{"delta":-1}
-            })).await;
-            assert_eq!(self.root("quota").await, *previous);
-        }
-        pages
+    async fn select_runner(&mut self, id: &str) -> Value {
+        self.send(
+            "ui.action",
+            json!({"action_id":"quota_runner","payload":{"runner":id}}),
+        )
+        .await;
+        self.root("quota").await
     }
 
     async fn action(&mut self, id: &str, target: Option<&str>) {
@@ -257,6 +246,12 @@ fn meters(root: &Value) -> Vec<&Value> {
 }
 
 fn row<'a>(root: &'a Value, label: &str) -> &'a Value {
+    if let Some(stat) = nodes(root, "stat")
+        .into_iter()
+        .find(|n| n["label"] == label)
+    {
+        return &stat["value"];
+    }
     nodes(root, "key_value")
         .into_iter()
         .flat_map(|table| table["items"].as_array().unwrap())
@@ -276,7 +271,7 @@ async fn capsules_open_switch_and_close_segmented_popover() {
             PluginSlot::CommandTab
         ]
     );
-    assert_eq!(manifest.popover_size, PopoverSize::Md);
+    assert_eq!(manifest.popover_size, PopoverSize::Lg);
     assert!(!manifest.popover_header);
     assert!(!manifest.panel_header);
     assert_eq!(manifest.entries.header_actions.len(), 1);
@@ -308,6 +303,8 @@ async fn capsules_open_switch_and_close_segmented_popover() {
     )
     .await;
     panel.visibility(true).await;
+    panel.view("quota").await;
+    panel.action("set_page", Some("context")).await;
     let (items, root) = panel.view("context").await;
     let ring = nodes(&root, "chart")[0];
     assert_eq!(ring["variant"], "ring");
@@ -316,8 +313,8 @@ async fn capsules_open_switch_and_close_segmented_popover() {
     assert!((ring["value"].as_f64().unwrap() - 91200. / 272000.).abs() < 1e-6);
     assert_eq!(items[0].tooltip.as_deref(), Some("上下文占用 91.2k / 272k"));
     assert_eq!(row(&root, "剩余空间"), "180.8k");
-    assert_eq!(nodes(&root, "stat")[0]["value"], "34%");
-    assert_eq!(nodes(&root, "stat")[0]["unit"], "91.2k / 272k");
+    assert_eq!(row(&root, "已用 / 窗口总量"), "91.2k / 272k");
+    assert_eq!(nodes(&root, "grid")[0]["columns"], 2);
     assert_eq!(items.len(), 4);
     assert_eq!(items[0].tone.as_deref(), Some("warning"));
     assert_eq!(items[1].tone.as_deref(), Some("muted"));
@@ -367,7 +364,7 @@ async fn capsules_open_switch_and_close_segmented_popover() {
         ["context", "cache", "account"]
     );
     assert_eq!(nodes(&root, "stat")[1]["value"], "48.2");
-    assert_eq!(row(&root, "每个 token 耗时"), "21 ms/tok");
+    assert_eq!(row(&root, "单 Token"), "20.7");
     panel
         .send(
             "settings.updated",
@@ -442,6 +439,8 @@ async fn legacy_cache_counts_are_normalized_on_context_and_cache_pages() {
             "output_tokens": 28383, "reasoning_tokens": 12921, "total_tokens": 2605537},
     }}]), json!([]), json!([])).await;
     panel.visibility(true).await;
+    panel.view("quota").await;
+    panel.action("set_page", Some("context")).await;
     let (items, root) = panel.view("context").await;
     assert_eq!(items[0].label, "缓存 95%");
     assert_eq!(
@@ -450,13 +449,13 @@ async fn legacy_cache_counts_are_normalized_on_context_and_cache_pages() {
     );
     assert_eq!(row(&root, "本轮输入"), "932.2k");
     assert_eq!(row(&root, "本轮输出"), "8.2k");
-    assert_eq!(row(&root, "累计输入"), "2.6M");
+    assert_eq!(row(&root, "会话累计"), "2.6M");
     panel.action("set_page", Some("cache")).await;
     let (_, root) = panel.view("cache").await;
-    assert_eq!(row(&root, "本轮未命中"), "50.2k");
-    assert_eq!(row(&root, "累计总输入"), "2.6M");
-    assert_eq!(row(&root, "累计命中率"), "92%");
-    assert!(row(&root, "本轮缓存写入").is_null());
+    assert_eq!(row(&root, "未命中输入"), "50.2k");
+    assert_eq!(meters(&root)[0]["title"], "累计命中率");
+    assert_eq!(meters(&root)[0]["value_label"], "92%");
+    assert_eq!(row(&root, "缓存写入"), "—");
 
     // 历史数据的缓存命中少于未缓存输入，需要用总计识别旧口径。
     panel
@@ -470,9 +469,9 @@ async fn legacy_cache_counts_are_normalized_on_context_and_cache_pages() {
         .await;
     let (items, root) = panel.view("cache").await;
     assert_eq!(items[0].label, "缓存 39%");
-    assert_eq!(row(&root, "本轮命中"), "40k");
-    assert_eq!(row(&root, "本轮未命中"), "62k");
-    assert_eq!(row(&root, "本轮缓存写入"), "2k");
+    assert_eq!(row(&root, "命中输入"), "40k");
+    assert_eq!(row(&root, "未命中输入"), "62k");
+    assert_eq!(row(&root, "缓存写入"), "2k");
     panel.action("set_page", Some("context")).await;
     let (_, root) = panel.view("context").await;
     assert_eq!(row(&root, "本轮输入"), "102k");
@@ -489,7 +488,7 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
             "output_tps": 48.2, "tool_calls": 2, "output_tokens": 200, "reasoning_tokens": 40},
     }}]), json!([]), json!([])).await;
     panel.visibility(true).await;
-    panel.view("context").await;
+    panel.view("quota").await;
     panel.action("open_panel", Some("perf")).await;
     let (_, root) = panel.view("perf").await;
     let metrics = nodes(&root, "stat");
@@ -498,16 +497,23 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
     assert_eq!(metrics[1]["label"], "净速率");
     assert_eq!(metrics[1]["unit"], "tok/s");
     assert_eq!(nodes(&root, "stat")[1]["value"], "48.2");
-    assert_eq!(row(&root, "每个 token 耗时"), "21 ms/tok");
-    for (key, value) in [
-        ("首正文", "0.91s"),
-        ("本轮总耗时", "2.35s"),
-        ("启动", "200ms"),
-        ("净生成", "1.07s"),
-        ("工具等待", "430ms"),
-        ("工具调用", "2 次"),
-    ] {
-        assert_eq!(row(&root, key), value);
+    assert_eq!(row(&root, "单 Token"), "20.7");
+    assert_eq!(row(&root, "工具调用"), "2");
+    let duration = nodes(&root, "row")
+        .into_iter()
+        .find(|n| n["key"] == "turn-duration")
+        .unwrap();
+    let widths: Vec<_> = duration["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node_style"]["flex_grow"].as_f64().unwrap())
+        .collect();
+    for (actual, ms) in widths.iter().zip([200., 1070., 430.]) {
+        assert!((actual - ms / 17.).abs() < 0.001);
+    }
+    for label in ["启动 200ms", "净生成 1.07s", "工具等待 430ms"] {
+        assert!(nodes(&root, "text").iter().any(|n| n["value"] == label));
     }
     assert_eq!(row(&root, "推理占比"), "20%");
     assert!(nodes(&root, "text")
@@ -528,12 +534,9 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
             nodes(&root, "empty_state")[0]["title"],
             "发送首条消息后显示用量统计"
         );
-        let guide = nodes(&root, "button")
-            .into_iter()
-            .find(|n| n["action_id"] == "set_page")
-            .unwrap();
-        assert_eq!(guide["payload"], json!({"value":"quota"}));
-        assert_eq!(guide["label"], "查看执行器额度");
+        assert!(!nodes(&root, "button")
+            .iter()
+            .any(|n| n["action_id"] == "set_page"));
     }
     panel
         .send(
@@ -593,14 +596,18 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
         assert_eq!(stats[1]["value"], tps);
         assert!(row(&root, "首正文").is_null());
         if tps == "12.5" {
-            assert_eq!(row(&root, "每个 token 耗时"), "80 ms/tok");
+            assert_eq!(row(&root, "单 Token"), "80.0");
         }
-        assert_eq!(row(&root, "推理占比"), &reasoning);
+        assert_eq!(row(&root, "推理占比"), reasoning.as_str().unwrap_or("—"));
         if tps == "0.0" {
-            assert_eq!(row(&root, "净生成"), "0ms");
-            assert_eq!(row(&root, "工具等待"), "0ms");
-            assert_eq!(row(&root, "工具调用"), "0 次");
-            assert!(row(&root, "每个 token 耗时").is_null());
+            assert!(nodes(&root, "text")
+                .iter()
+                .any(|n| n["value"] == "净生成 0ms"));
+            assert!(nodes(&root, "text")
+                .iter()
+                .any(|n| n["value"] == "工具等待 0ms"));
+            assert_eq!(row(&root, "工具调用"), "0");
+            assert_eq!(row(&root, "单 Token"), "—");
         }
     }
     panel.finish().await;
@@ -632,54 +639,48 @@ async fn quota_paginates_windows_and_refreshes_all_available_runners() {
     )
     .await;
     panel.visibility(true).await;
-    let (items, empty) = panel.view("context").await;
-    assert_eq!(
-        nodes(&empty, "empty_state")[0]["title"],
-        "发送首条消息后显示用量统计"
-    );
+    let (items, first) = panel.view("quota").await;
     assert_eq!(items[0].label, "额度 95%");
     assert!(items[0]
         .tooltip
         .as_deref()
         .unwrap()
         .contains("Claude / GPT · 每周 · 剩余 80%"));
-    let guide = nodes(&empty, "button")
-        .into_iter()
-        .find(|node| node["action_id"] == "set_page")
-        .unwrap();
-    panel
-        .action("set_page", guide["payload"]["value"].as_str())
-        .await;
-    // 每页两项，两组各四个额度窗口，最后一页为离线执行器。
-    let pages = panel.quota_pages(9).await;
-    for (page, (id, name)) in pages.iter().zip([
-        ("agy", "Antigravity"),
-        ("agy", "Antigravity"),
-        ("codex", "Codex"),
-        ("codex", "Codex"),
-        ("offline", "离线执行器"),
-    ]) {
-        let groups = quota_cards(page);
-        assert_eq!(groups.len(), 1);
-        let card = groups[0];
-        assert_eq!(nodes(card, "text")[0]["value"], name);
-        if id == "offline" {
-            assert!(nodes(card, "text")
-                .iter()
-                .any(|node| node["value"] == "尚未获取"));
-            assert!(nodes(card, "chart").is_empty());
-            continue;
+    assert_eq!(panel.badge["tone"], "danger");
+    assert_eq!(
+        nodes(quota_cards(&first)[0], "icon")[0]["name"],
+        "runner:agy"
+    );
+    assert!(nodes(&first, "badge")
+        .iter()
+        .any(|n| n["label"] == "最低剩余 0%"));
+    let mut pages = vec![first];
+    for id in ["agy", "codex"] {
+        if id == "codex" {
+            pages.push(panel.select_runner(id).await);
         }
-        if id == "agy" {
-            assert_eq!(nodes(card, "badge")[0]["label"], "Pro");
-        }
-        let charts = nodes(card, "chart");
-        assert_eq!(charts.len(), 1);
-        let chart = charts[0];
-        assert_eq!(chart["key"], format!("quota-meter-{id}"));
-        assert_eq!(chart["variant"], "meter");
-        assert_eq!(chart["items"].as_array().unwrap().len(), 2);
+        let root = pages.last().unwrap();
+        assert_eq!(meters(root).len(), 3);
+        assert_eq!(quota_cards(root).len(), 1);
+        let next = nodes(&root["children"][0], "button")
+            .into_iter()
+            .find(|b| b["payload"]["delta"] == 1)
+            .unwrap();
+        panel
+            .send(
+                "ui.action",
+                json!({"action_id":"quota_page","payload":next["payload"]}),
+            )
+            .await;
+        let second = panel.root("quota").await;
+        assert_eq!(meters(&second).len(), 1);
+        pages.push(second);
     }
+    let offline = panel.select_runner("offline").await;
+    assert!(meters(&offline).is_empty());
+    assert!(nodes(&offline, "badge")
+        .iter()
+        .any(|n| n["label"] == "尚未获取"));
     let bars: Vec<_> = pages.iter().flat_map(meters).collect();
     assert_eq!(bars.len(), 8);
     for (bar, (label, remaining, color)) in bars.iter().zip([
@@ -715,7 +716,10 @@ async fn quota_paginates_windows_and_refreshes_all_available_runners() {
         "已请求刷新额度"
     );
     let refreshing = |root: &Value| {
-        let refresh = nodes(root, "button")[0];
+        let refresh = nodes(root, "button")
+            .into_iter()
+            .find(|b| b["action_id"] == "refresh_accounts")
+            .unwrap();
         refresh["disabled"] == true && refresh["tooltip"] == "正在刷新额度…"
     };
     assert!(refreshing(&panel.root("quota").await));
@@ -781,6 +785,10 @@ async fn footer_and_visible_bars_use_remaining_quota_and_inclusive_alert_thresho
         assert_eq!(items[0].label, format!("额度 {remaining}%"));
         assert_eq!(items[0].tone.as_deref(), Some(tone));
         assert_eq!(meters(&root)[0]["value_label"], format!("{remaining}%"));
+        if remaining <= 20 {
+            assert_eq!(panel.badge["tone"], tone);
+            assert_eq!(panel.badge["dot"], true);
+        }
     }
     panel.finish().await;
 }
@@ -801,23 +809,24 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
                 "limits":[{"label":"每周","used_percent":15}]}]),
     ).await;
     panel.visibility(true).await;
+    panel.view("quota").await;
+    panel.action("set_page", Some("context")).await;
     let (items, root) = panel.view("context").await;
     assert_eq!(items[0].label, "上下文 12%");
     assert_eq!(row(&root, "剩余空间"), "88");
     let mut group = json!({"view":"plugin:agent-group","workspace_id":"group-ws","session_id":null,
                          "runner_ids":["third","second","third"]});
     panel.send("app.focus_changed", group.clone()).await;
-    let quota = panel.quota_pages(3).await;
-    let names = |pages: &[Value]| {
-        pages
-            .iter()
-            .flat_map(quota_cards)
-            .map(|card| nodes(card, "text")[0]["value"].clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(names(&quota), ["成员甲", "成员乙", "指挥台"]);
-    assert_eq!(nodes(&quota[0], "badge")[0]["label"], "Pro");
-    assert_eq!(meters(&quota[0])[0]["value_label"], "85%");
+    let (_, quota) = panel.view("quota").await;
+    assert_eq!(
+        nodes(quota_cards(&quota)[0], "icon")[0]["name"],
+        "runner:third"
+    );
+    assert!(!nodes(&quota, "icon")
+        .iter()
+        .any(|n| n["name"] == "runner:first"));
+    assert!(nodes(&quota, "badge").iter().any(|n| n["label"] == "Pro"));
+    assert_eq!(meters(&quota)[0]["value_label"], "85%");
     panel.action("refresh_accounts", None).await;
     let RpcFrame::Request { id, method, params } = panel.receive_frame().await else {
         panic!("没有刷新额度")
@@ -833,7 +842,7 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
     let (_, empty) = panel.view("context").await;
     assert_eq!(
         nodes(&empty, "empty_state")[0]["title"],
-        "选择会话后查看用量"
+        "当前工作区暂无相关会话采样"
     );
     group["session_id"] = json!("member");
     panel.send("app.focus_changed", group).await;
@@ -841,9 +850,10 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
     panel.send("core.usage_updated",json!({"session_id":"member","usage":{"context":{"used_tokens":47,"window_tokens":100}}})).await;
     assert_eq!(row(&panel.root("context").await, "剩余空间"), "53");
     panel.action("set_page", Some("quota")).await;
+    let (_, quota) = panel.view("quota").await;
     assert_eq!(
-        names(&panel.quota_pages(3).await),
-        ["成员乙", "成员甲", "指挥台"]
+        nodes(quota_cards(&quota)[0], "icon")[0]["name"],
+        "runner:second"
     );
     panel
         .send(
@@ -854,9 +864,10 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
         .await;
     assert_eq!(panel.items().await[0].label, "上下文 72%");
     panel.send("app.focus_changed",json!({"view":"command","workspace_id":"command-ws","session_id":"session","runner_ids":["third","first"]})).await;
+    let (_, quota) = panel.view("quota").await;
     assert_eq!(
-        names(&panel.quota_pages(3).await),
-        ["指挥台", "成员甲", "成员乙"]
+        nodes(quota_cards(&quota)[0], "icon")[0]["name"],
+        "runner:first"
     );
     panel.action("set_page", Some("context")).await;
     assert_eq!(row(&panel.view("context").await.1, "剩余空间"), "28");
@@ -871,13 +882,14 @@ async fn analytics_tab_opens_requeries_filters_and_navigates() {
         json!([{"runner_id":"alpha","state":"ok","limits":[{"id":"week","used_percent":30}]}]),
     ).await;
     panel.visibility(true).await;
-    panel.view("context").await;
-    panel.action("open_analytics", None).await;
-    assert_eq!(panel.receive("ui.set_popover").await, json!({"open":false}));
-    assert_eq!(
-        panel.receive("ui.set_command_tab").await,
-        json!({"open":true,"focus":true,"title":"用量分析","icon":"gauge"})
-    );
+    panel.view("quota").await;
+    panel.visibility(false).await;
+    panel
+        .send(
+            "ui.slot_state",
+            json!({"slot":"command_tab","visible":true}),
+        )
+        .await;
     let tab = |params: Value| {
         assert_eq!(params["slot"], "command_tab");
         let root = params["root"].clone();
@@ -888,7 +900,12 @@ async fn analytics_tab_opens_requeries_filters_and_navigates() {
     };
     let first = tab(panel.receive("ui.render").await);
     assert_eq!(nodes(&first, "empty_state").len(), 1);
-    panel.visibility(false).await;
+    panel
+        .send(
+            "ui.slot_state",
+            json!({"slot":"command_tab","visible":false}),
+        )
+        .await;
     panel
         .send(
             "core.usage_updated",

@@ -14,25 +14,10 @@ if plugin_dir not in sys.path:
 
 from ledger import Ledger, normalized_input_tokens, now_ms, remaining_percent
 from analytics_ui import (
-    Analysis,
-    MISSING,
-    action_button_style,
-    bar_chart,
-    build_recent_day_series,
-    clamp_bar_value,
-    compact,
-    hero_card_style,
-    kpi_tile_style,
-    limit_label,
-    meter_chart,
-    panel_card_style,
-    percent_label,
-    quota_meter_items,
-    quota_tone,
-    reset_caption,
-    ring_chart,
-    text,
-    tone_color,
+    Analysis, MISSING, PANEL_WINDOWS, brand, build_recent_day_series, button, cache_rows,
+    caption, card, choice, clamp_ratio, compact, daily_bars, grid, kpi, limit_label,
+    meter_chart, percent_label, quota_card, quota_tone, reset_caption, ring_chart, row,
+    runner_status, text, tone_color,
 )
 
 
@@ -40,8 +25,7 @@ ICONS = {"context": "layers", "cache": "archive", "perf": "clock", "quota": "gau
 FOCUS_REQUEST = "initial-focus"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
-PANELS = {"context": "上下文", "cache": "缓存", "perf": "性能", "quota": "额度"}
-CARD_QUOTA_WINDOW_LIMIT = 2
+PANELS = {"quota": "额度", "context": "上下文", "cache": "缓存", "perf": "性能"}
 
 
 def notify(event, **params):
@@ -66,13 +50,6 @@ def risk(percent, warn=80, danger=95):
     if percent >= danger:
         return "danger"
     return "warning" if percent > warn else "info"
-
-
-def key_value(*items):
-    return {
-        "kind": "key_value",
-        "items": [{"key": label, "value": value} for label, value in items],
-    }
 
 
 def latency(ms):
@@ -123,230 +100,63 @@ def limit_summary(limit):
     return MISSING
 
 
-def context_panel(usage, warn):
-    used, window, percent = context_values(usage)
-    tone = risk(percent, warn)
-    remaining = max(0, window - used) if percent is not None else None
+def session_detail(page, usage, warn):
+    if not any(usage.get(key) for key in ("context", "last_turn", "session_total", "last_turn_metrics")):
+        return [dict(kind="empty_state", title="发送首条消息后显示用量统计")]
     turn = usage.get("last_turn") or {}
     total = usage.get("session_total") or {}
-    turn_input, turn_output = normalized_input_tokens(turn), turn.get("output_tokens")
-    rows = [
-        ("累计输入", compact(normalized_input_tokens(total))),
-        ("累计输出", compact(total.get("output_tokens"))),
-    ]
-    if total.get("reasoning_tokens"):
-        rows.append(("累计推理", compact(total["reasoning_tokens"])))
-    rows.append(("累计总计", compact(total.get("total_tokens"))))
+    turn_input = normalized_input_tokens(turn)
+    if page == "context":
+        used, window, percent = context_values(usage)
+        remaining = max(0, window - used) if percent is not None else None
+        tone = risk(percent, warn)
+        return [
+            row(ring_chart("ctx-ring", percent, tone_color(tone), size=98, subtitle="占用"),
+                dict(kind="column", grow=True, gap="xs", align="start", children=[
+                    dict(kind="stat", label="已用 / 窗口总量", value=f"{compact(used)} / {compact(window)}"),
+                    dict(kind="badge", label=f"告警阈值 {warn:g}%", tone=tone),
+                ]), gap="md", wrap=False),
+            grid(2, 110, [kpi("本轮输入", compact(turn_input)), kpi("本轮输出", compact(turn.get("output_tokens"))),
+                          kpi("剩余空间", compact(remaining)), kpi("会话累计", compact(total.get("total_tokens")))]),
+        ]
+    if page == "cache":
+        hit = turn.get("cached_input_tokens")
+        miss = turn_input - hit if turn_input is not None and hit is not None else None
+        overall = cache_percent(total)
+        return [
+            row(ring_chart("cache-ring", cache_percent(turn), "$accent", size=98, subtitle="命中"),
+                dict(kind="box", grow=True, children=[cache_rows(hit, miss, turn.get("cache_write_tokens"))]),
+                gap="md", wrap=False),
+            meter_chart("cache-overall", [dict(title="累计命中率", color="$accent",
+                       value=clamp_ratio((overall or 0) / 100), value_label=percent_label(overall))]),
+        ]
 
-    ring_value_label = percent_label(percent) if percent is not None else compact(used)
-    ring_subtitle = "占用" if percent is not None else "Token"
-    hero = {
-        "kind": "box",
-        "direction": "row",
-        "align": "center",
-        "gap": "sm",
-        "node_style": hero_card_style(padding=(10, 12), radius=10, tone=tone),
-        "children": [
-            ring_chart(
-                "ctx-ring",
-                percent,
-                tone_color(tone),
-                size=76,
-                ring_width=7,
-                value_label=ring_value_label,
-                subtitle=ring_subtitle,
-            ),
-            {
-                "kind": "column",
-                "gap": "xs",
-                "grow": True,
-                "children": [
-                    {
-                        "kind": "stat",
-                        "label": "上下文占用",
-                        "value": ring_value_label,
-                        "unit": f"{compact(used)} / {compact(window)}" if window else None,
-                        "tone": tone if tone in ("warning", "danger") else None,
-                    },
-                    key_value(
-                        ("本轮输入", compact(turn_input)),
-                        ("本轮输出", compact(turn_output)),
-                        ("剩余空间", compact(remaining)),
-                    ),
-                ],
-            },
-        ],
-    }
-    totals_card = {
-        "kind": "box",
-        "direction": "column",
-        "node_style": kpi_tile_style(padding=(8, 12), radius=8),
-        "children": [key_value(*rows)],
-    }
-    return [hero, totals_card]
-
-
-def cache_panel(usage):
-    turn = usage.get("last_turn") or {}
-    total = usage.get("session_total") or {}
-    turn_input, cached = normalized_input_tokens(turn), turn.get("cached_input_tokens")
-    percent = cache_percent(turn)
-    tone = "success" if percent is not None and percent >= 50 else ("info" if percent is not None else "muted")
-    missed = turn_input - cached if turn_input is not None and cached is not None else None
-    rows = [("本轮命中", compact(cached)), ("本轮未命中", compact(missed))]
-    if turn.get("cache_write_tokens") is not None:
-        rows.append(("本轮缓存写入", compact(turn["cache_write_tokens"])))
-    totals = [
-        ("累计命中率", percent_label(cache_percent(total))),
-        ("累计缓存命中", compact(total.get("cached_input_tokens"))),
-        ("累计总输入", compact(normalized_input_tokens(total))),
-    ]
-    hero = {
-        "kind": "box",
-        "direction": "row",
-        "align": "center",
-        "gap": "sm",
-        "node_style": hero_card_style(padding=(10, 12), radius=10),
-        "children": [
-            ring_chart(
-                "cache-ring",
-                percent,
-                tone_color(tone),
-                size=76,
-                ring_width=7,
-                subtitle="命中",
-            ),
-            {
-                "kind": "column",
-                "gap": "xs",
-                "grow": True,
-                "children": [
-                    {
-                        "kind": "stat",
-                        "label": "本轮缓存命中率",
-                        "value": percent_label(percent),
-                        "unit": f"{compact(cached)} / {compact(turn_input)}" if turn_input else None,
-                    },
-                    key_value(*rows),
-                ],
-            },
-        ],
-    }
-    totals_card = {
-        "kind": "box",
-        "direction": "column",
-        "node_style": kpi_tile_style(padding=(8, 12), radius=8),
-        "children": [key_value(*totals)],
-    }
-    return [hero, totals_card]
-
-
-def performance_panel(usage):
     metrics = usage.get("last_turn_metrics") or {}
     if not any(value is not None for value in metrics.values()):
-        return [text("执行器尚未提供本轮性能指标", "caption", "muted")]
-
-    ttft, tps = metrics.get("ttft_ms"), metrics.get("output_tps")
-    kpis = [
-        {"kind": "stat", "label": "首响 TTFT", "value": latency(ttft)},
-        {"kind": "stat", "label": "净速率", "value": f"{tps:.1f}" if tps is not None else MISSING,
-         "unit": "tok/s"},
-    ]
-    rows = [
-        (label, latency(metrics[key]))
-        for label, key in (("首正文", "first_text_ms"), ("本轮总耗时", "duration_ms"),
-                           ("启动", "startup_ms"), ("净生成", "generation_ms"),
-                           ("工具等待", "tool_and_wait_ms"))
-        if metrics.get(key) is not None
-    ]
-    if metrics.get("tool_calls") is not None:
-        rows.append(("工具调用", f"{metrics['tool_calls']} 次"))
+        return [caption("执行器尚未提供本轮性能指标")]
+    tps = metrics.get("output_tps")
+    calls = metrics.get("tool_calls")
     reasoning, output = metrics.get("reasoning_tokens"), metrics.get("output_tokens")
-    if reasoning is not None and output is not None and output > 0:
-        rows.append(("推理占比", percent_label(100 * reasoning / output)))
-    if tps and tps > 0:
-        rows.append(("每个 token 耗时", f"{1000 / tps:.0f} ms/tok"))
-    nodes = [
-        {
-            "kind": "grid",
-            "columns": 2,
-            "gap": "sm",
-            "children": [
-                {
-                    "kind": "box",
-                    "direction": "column",
-                    "node_style": kpi_tile_style(padding=(10, 12), radius=8, interactive=True),
-                    "children": [stat],
-                }
-                for stat in kpis
-            ],
-        },
+    ratio = 100 * reasoning / output if reasoning is not None and output else None
+    times = [("启动", metrics.get("startup_ms"), "$status.warning"),
+             ("净生成", metrics.get("generation_ms"), "$accent"),
+             ("工具等待", metrics.get("tool_and_wait_ms"), "$text.secondary")]
+    duration = sum(value or 0 for _, value, _ in times)
+    segments = [dict(kind="box", height=9, children=[],
+                     node_style=dict(width=0, flex_grow=100 * value / duration, bg=color))
+                for _, value, color in times if value and duration]
+    return [
+        grid(2, 110, [kpi("首响 TTFT", latency(metrics.get("ttft_ms"))),
+                      kpi("净速率", f"{tps:.1f}" if tps is not None else MISSING, unit="tok/s")]),
+        dict(kind="row", key="turn-duration", wrap=False, gap="none", children=segments,
+             node_style=dict(height=9, radius=6, bg="$surface.inset", overflow="hidden")),
+        dict(kind="row", gap="xs", wrap=False, justify="between",
+             children=[caption(f"{label} {latency(value)}") for label, value, _ in times]),
+        grid(3, 80, [kpi("工具调用", str(calls) if calls is not None else MISSING, unit="次"),
+                     kpi("推理占比", percent_label(ratio)),
+                     kpi("单 Token", f"{1000 / tps:.1f}" if tps and tps > 0 else MISSING, unit="ms")]),
+        caption("净速率已扣除工具与等待耗时"),
     ]
-    if rows:
-        nodes.append({
-            "kind": "box",
-            "direction": "column",
-            "node_style": kpi_tile_style(padding=(8, 12), radius=8),
-            "children": [key_value(*rows)],
-        })
-    nodes.append(text("净速率已扣除工具与等待耗时", "caption", "muted"))
-    return nodes
-
-
-def quota_card_nodes(name, account, runner_id, *, compact=False, meter_items=None):
-    key_prefix = "quota" if compact else "panel-quota"
-    heading = [text(name, "label")]
-    plan = (account.get("plan") or {}).get("label")
-    if plan:
-        heading.append({"kind": "badge", "label": plan, "tone": "muted"})
-    heading.extend([{"kind": "spacer", "size": "flex"}, text("剩余额度", "caption", "muted")])
-    items = [{"kind": "box", "direction": "row", "align": "center", "gap": "xs",
-              "children": heading}]
-    state = account.get("state")
-    worst_tone = None
-    if state != "ok":
-        status = {
-            "unsupported": "暂不支持额度查询",
-            "signed_out": "未登录",
-            "error": account.get("message") or "获取额度失败",
-        }.get(state, "尚未获取")
-        items.append(text(status, "caption", "warning" if state == "error" else "muted"))
-    elif not account.get("limits"):
-        items.append(text("暂无额度数据", "caption", "muted"))
-    else:
-        limits = account["limits"]
-        for limit in limits:
-            t = quota_tone(remaining_percent(limit))
-            if t == "danger":
-                worst_tone = "danger"
-                break
-            if t == "warning":
-                worst_tone = "warning"
-        resolved = meter_items if meter_items is not None else quota_meter_items(limits)
-        items.append(meter_chart(f"{key_prefix}-meter-{runner_id}", resolved, compact=compact))
-    style = panel_card_style(padding=(4 if compact else 10, 12), radius=10, tone=worst_tone)
-    if compact:
-        style["gap"] = 2
-    return {
-        "kind": "box",
-        "direction": "column",
-        "gap": "xs",
-        "key": f"{key_prefix}-card-{runner_id}",
-        "node_style": style,
-        "children": items,
-    }
-
-
-def open_analytics_button(label="打开会话用量分析"):
-    return {
-        "kind": "button",
-        "label": label,
-        "action_id": "open_analytics",
-        "icon": "maximize-2",
-        "size": "xs",
-        "full_width": True,
-        "node_style": action_button_style(radius=8),
-    }
 
 
 class UsagePanel:
@@ -362,9 +172,15 @@ class UsagePanel:
         self.panel_visible = False
         self.tab_visible = False
         self.active_surface_mode = None
-        self.page = "context"
+        self.page = "quota"
         self.no_session_page = "quota"
-        self.quota_page = 0
+        self.quota_page = self.heat_page = self.runner_page = 0
+        self.selected_runner = None
+        self.folded = set()
+        self.panel_days = 7
+        self.signal = None
+        self.failed = set()
+        self.updated = now_ms()
         self.refresh_requests = {}
         self.refresh_sequence = 0
         self.dialog_id = None
@@ -374,21 +190,44 @@ class UsagePanel:
     def current_page(self):
         return self.page if self.focus and self.focus.get("session_id") else self.no_session_page
 
-    def _effective_session_id(self):
-        if self.focus and self.focus.get("session_id"):
-            return self.focus.get("session_id")
-        return self.active_session_id
+    def account(self, rid):
+        if rid in self.failed:
+            return {"state": "error"}
+        return self.accounts.get(rid) or {}
 
-    def _ordered_runner_ids(self, session):
-        active_runner = session.get("runner_id")
-        focus_runners = (self.focus or {}).get("runner_ids", [])
-        return list(dict.fromkeys([
-            *([active_runner] if active_runner else []),
-            *focus_runners, *self.runners, *self.accounts,
-        ]))
+    def runner_name(self, rid):
+        return self.runners.get(rid, {}).get("display_name") or rid
+
+    def runner_ids(self):
+        focus = self.focus or {}
+        session = self.sessions.get(focus.get("session_id")) or {}
+        relevant = focus.get("runner_ids") or []
+        if not relevant and focus.get("view") == "command":
+            relevant = [*self.runners, *self.accounts]
+        return list(dict.fromkeys(filter(None, [session.get("runner_id"), *relevant])))
+
+    def update_signal(self):
+        if self.focus is None:
+            return
+        values = [(runner_status(self.account(rid))[0], rid) for rid in self.runner_ids()]
+        low = min(((v, rid) for v, rid in values if v is not None and v <= 20), default=None)
+        signal = None
+        if low:
+            value, rid = low
+            signal = dict(tone=quota_tone(value), tooltip=f"{self.runner_name(rid)} · 最低剩余 {percent_label(value)}")
+        if self.signal != signal:
+            notify("ui.set_badge", target="header", action_id=SUMMARY, dot=bool(signal), **(signal or {}))
+            self.signal = signal
+
+    def updated_label(self):
+        if self.refresh_requests:
+            return "刷新中…"
+        failed = self.failed or any(a.get("state") == "error" for a in self.accounts.values())
+        return time.strftime("%H:%M", time.localtime(self.updated / 1000)) + (" 尝试刷新" if failed else " 更新")
 
     def _refresh_visible_surfaces(self):
         self.render_footer()
+        self.update_signal()
         self.render_popover()
         self.render_right_panel()
         self.render_analysis()
@@ -399,9 +238,18 @@ class UsagePanel:
             # 新焦点事件可能先于启动查询回执到达。
             if self.focus is None:
                 self.handle("app.focus_changed", frame.get("result") or {})
-        elif self.refresh_requests.pop(request_id, None) is not None:
+        elif request_id in self.refresh_requests:
+            rid = self.refresh_requests.pop(request_id)
+            self.updated = now_ms()
+            was_failed = rid in self.failed
             if not frame["ok"]:
+                self.failed.add(rid)
                 notify("app.toast", message="刷新额度失败，请稍后重试", tone="warning")
+            else:
+                self.failed.discard(rid)
+            if was_failed != (rid in self.failed) and rid == self.sessions.get(self.active_session_id, {}).get("runner_id"):
+                self.render_footer()
+            self.update_signal()
             self.render_popover()
             self.render_right_panel()
             self.render_analysis()
@@ -430,6 +278,7 @@ class UsagePanel:
             self.runners = {item["id"]: item for item in snapshot.get("runners", [])}
             self.accounts = {item["runner_id"]: item for item in snapshot.get("accounts", [])}
             self.settings = params["settings"]
+            self.updated = max((a.get("updated_at_ms") or 0 for a in self.accounts.values()), default=0) or now_ms()
             request(FOCUS_REQUEST, "app.get_focus_context")
             self.render_footer()
             workspaces = {w["id"]: w["name"] for w in snapshot.get("workspaces", [])}
@@ -439,6 +288,9 @@ class UsagePanel:
         elif event == "app.focus_changed":
             if self.focus != params:
                 self.focus = params
+                self.selected_runner = None
+                self.quota_page = self.heat_page = self.runner_page = 0
+                self.update_signal()
                 if self.popover_visible:
                     self.render_footer()
                 self.render_popover()
@@ -475,10 +327,10 @@ class UsagePanel:
                 self.focus = {**self.focus, "session_id": None}
             if session_id == self.active_session_id or (focused and event == "core.session_deleted"):
                 self.render_footer()
-            if focused:
+            self.update_signal()
+            if focused or (self.focus and not self.focus.get("session_id")):
                 self.render_popover()
-            if focused or session_id == self.active_session_id:
-                self.render_right_panel()
+            self.render_right_panel()
             self.render_analysis()
             return
         elif event == "core.workspace_changed":
@@ -490,6 +342,8 @@ class UsagePanel:
             self.runners = {item["id"]: item for item in params["runners"]}
         elif event == "core.account_updated":
             account = params["account"]
+            self.updated = max(self.updated, account.get("updated_at_ms") or now_ms())
+            self.failed.discard(account["runner_id"])
             self.accounts[account["runner_id"]] = account
             self.ledger.record_account(account)
         elif event == "settings.updated":
@@ -540,13 +394,18 @@ class UsagePanel:
         elif event == "ui.action":
             action = params["action_id"]
             payload = params.get("payload") or {}
-            if action == "open_analytics":
-                if params.get("slot") == "right_panel":
-                    notify("ui.set_right_panel", open=False)
-                else:
-                    notify("ui.set_popover", open=False)
-                notify("ui.set_command_tab", open=True, title="用量分析", icon="gauge", focus=True)
-                self.render_analysis(opening=True)
+            if action == "panel_days" and payload.get("value") in PANEL_WINDOWS:
+                self.panel_days = int(payload["value"])
+                self.render_right_panel()
+                return
+            if action == "fold_runner":
+                self.folded.symmetric_difference_update({payload["runner"]})
+                self.render_right_panel()
+                return
+            if action == "quota_runner":
+                self.selected_runner = payload.get("runner") or None
+                self.quota_page = 0
+                self.render_popover()
                 return
             if action == "close_right_panel":
                 notify("ui.set_right_panel", open=False)
@@ -570,10 +429,13 @@ class UsagePanel:
             if action == "close_panel":
                 notify("ui.set_popover", open=False)
                 return
-            if action == "quota_page":
+            if action in ("quota_page", "heat_page", "runner_page"):
                 delta = payload.get("delta")
-                if isinstance(delta, int) and not isinstance(delta, bool):
-                    self.quota_page = max(0, self.quota_page + delta)
+                if type(delta) is int:
+                    setattr(self, action, max(0, getattr(self, action) + delta))
+                    if action == "runner_page":
+                        self.selected_runner = None
+                        self.quota_page = 0
                     self.render_popover()
                 return
             if action in ("open_panel", "set_page"):
@@ -583,6 +445,7 @@ class UsagePanel:
                 if action == "open_panel" and self.popover_visible and self.current_page == panel:
                     notify("ui.set_popover", open=False, action_id=SUMMARY)
                     return
+                self.heat_page = self.quota_page = 0
                 if self.focus is not None and not self.focus.get("session_id"):
                     self.no_session_page = panel
                 else:
@@ -618,14 +481,14 @@ class UsagePanel:
             return
         self._refresh_visible_surfaces()
 
-    def render_analysis(self, opening=False):
-        if opening or self.tab_visible:
+    def render_analysis(self):
+        if self.tab_visible:
             notify("ui.render", slot="command_tab", root=self.analysis.render(self))
 
     def render_footer(self):
         session = self.sessions.get(self.active_session_id) or {}
         usage = session.get("usage") or {}
-        account = self.accounts.get(session.get("runner_id")) or {}
+        account = self.account(session.get("runner_id"))
         warn = self.settings.get("warn_context_percent", 80)
         items = []
         if self.settings.get("show_footer", True):
@@ -672,315 +535,185 @@ class UsagePanel:
                 ])
                 item("account", f"额度 {percent_label(remaining)}", tooltip,
                      panel="quota", tone=quota_tone(remaining))
+            elif account.get("state") in ("error", "signed_out"):
+                status = runner_status(account)[1]
+                item("account", f"额度 {status}", "点击查看执行器额度", panel="quota", tone="warning")
         notify("ui.set_status_items", items=items)
+
+    def header(self, runners, *, panel=False, pages=1):
+        children = [dict(kind="icon", name="gauge", tone="accent", size=15), text("用量与额度", "label"),
+                    dict(kind="spacer", size="flex")]
+        if pages > 1:
+            quota = self.current_page == "quota"
+            page = self.quota_page if quota else self.heat_page
+            action = "quota_page" if quota else "heat_page"
+            children.extend([
+                button(action, "上一页", payload=dict(delta=-1), icon="chevron-left", icon_only=True,
+                       tone="ghost", disabled=page == 0),
+                caption(f"{page+1}/{pages}"),
+                button(action, "下一页", payload=dict(delta=1), icon="chevron-right", icon_only=True,
+                       tone="ghost", disabled=page == pages-1),
+            ])
+        children.extend([
+            dict(kind="badge", label="当前会话" if self.focus.get("session_id") else f"{len(runners)} 执行器", tone="muted"),
+            button(REFRESH, "刷新额度", icon="refresh-cw", icon_only=True, tone="ghost",
+                   tooltip="正在刷新额度…" if self.refresh_requests else "刷新额度", disabled=bool(self.refresh_requests)),
+            button("close_right_panel" if panel else "close_panel", "关闭", icon="close", icon_only=True, tone="ghost"),
+        ])
+        head = row(*children, wrap=False, node_style=dict(
+            height=42 if panel else 32, padding=[0, 10] if panel else 0, gap=3, flex_shrink=0))
+        head["key"] = "right-panel-header" if panel else "usage-header"
+        return head
+
+    def heat(self, section, *, panel=False):
+        workspace = self.focus.get("workspace_id")
+        sessions = []
+        for session in self.sessions.values():
+            if not workspace or session.get("workspace_id") != workspace:
+                continue
+            usage = session.get("usage") or {}
+            metrics = usage.get("last_turn_metrics") or {}
+            if section == "perf":
+                ttft, tps = metrics.get("ttft_ms"), metrics.get("output_tps")
+                if ttft is None and tps is None:
+                    continue
+                sample = (latency(ttft), f"{tps:.1f} tok/s" if tps is not None else MISSING)
+            else:
+                sample = (context_values(usage)[2] if section == "context"
+                          else cache_percent(usage.get("last_turn") or {}))
+                if sample is None:
+                    continue
+            activity = max(session.get("updated_at_ms") or 0, usage.get("updated_at_ms") or 0)
+            sessions.append((session.get("status") == "running", activity, session, sample))
+        sessions.sort(key=lambda item: item[:2], reverse=True)
+        pages = max(1, (len(sessions)+3)//4)
+        if not panel:
+            self.heat_page = min(self.heat_page, pages-1)
+            sessions = sessions[self.heat_page*4:self.heat_page*4+4]
+        title = {"context": "当前工作区上下文热度", "cache": "活跃会话 · 本轮缓存命中率",
+                 "perf": "活跃会话 · 首响与净速率"}[section]
+        rows = [text(title, "label")]
+        for _, _, session, sample in sessions:
+            name = session.get("title") or "未命名会话"
+            if section == "perf":
+                content = row(dict(kind="box", grow=True, children=[text(name, "caption")]),
+                              caption(sample[0]), text(sample[1], "label"), wrap=False)
+            else:
+                tone = risk(sample, self.settings.get("warn_context_percent", 80)) if section == "context" else "accent"
+                content = meter_chart(f"heat-{session['id']}", [dict(title=name, value=clamp_ratio(sample/100),
+                                      value_label=percent_label(sample), color=tone_color(tone))])
+            rows.append(dict(kind="box", action_id="analysis_session", payload=dict(session_id=session["id"]),
+                             tooltip=name, node_style=dict(hover=dict(bg="$surface.soft"), radius=6), children=[content]))
+        if not sessions:
+            rows.append(dict(kind="empty_state", title="当前工作区暂无相关会话采样" if workspace else "请选择工作区"))
+        return card(*rows, key="session-heat"), pages
 
     def render_popover(self):
         if not self.popover_visible or self.focus is None:
             return
-        session_id = self.focus.get("session_id")
-        session = self.sessions.get(session_id) or {}
-        usage = session.get("usage") or {}
-        warn = self.settings.get("warn_context_percent", 80)
-        page = self.current_page
-        header = {
-            "kind": "box", "direction": "row", "align": "center", "gap": "xs",
-            "children": [
-                text("用量面板", "label"), {"kind": "spacer", "size": "flex"},
-                {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
-                 "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs",
-                 "tooltip": "正在刷新额度…" if self.refresh_requests else "刷新额度",
-                 "disabled": bool(self.refresh_requests)},
-                {"kind": "button", "label": "用量分析", "action_id": "open_analytics",
-                 "icon": "maximize-2", "icon_only": True, "tone": "ghost", "size": "xs",
-                 "tooltip": "在新标签页打开会话用量分析"},
-                {"kind": "button", "label": "关闭", "action_id": "close_panel",
-                 "icon": "close", "icon_only": True, "tone": "ghost", "size": "xs"},
-            ],
-        }
-        tabs = {
-            "kind": "segmented", "key": "usage-pages", "full_width": True,
-            "action_id": "set_page", "selected": page,
-            "options": [{"value": key, "label": label} for key, label in PANELS.items()],
-        }
-        if page == "quota":
-            runner_ids = self._ordered_runner_ids(session)
-            # 按跨执行器的最坏情况预留两组标题、重置说明、翻页栏和分析按钮。
-            entries = []
-            total_slots = 0
-            for runner_id in runner_ids:
-                account = self.accounts.get(runner_id, {})
-                limits = account.get("limits") if account.get("state") == "ok" else None
-                weight = len(limits) if limits else 1
-                entries.append((runner_id, account, limits, weight))
-                total_slots += weight
-            total_pages = max(1, (total_slots + CARD_QUOTA_WINDOW_LIMIT - 1) // CARD_QUOTA_WINDOW_LIMIT)
-            self.quota_page = min(max(self.quota_page, 0), total_pages - 1)
-            start = self.quota_page * CARD_QUOTA_WINDOW_LIMIT
-            end = start + CARD_QUOTA_WINDOW_LIMIT
-            cursor = 0
-            content = []
-            for runner_id, account, limits, weight in entries:
-                r_start = cursor
-                r_end = cursor + weight
-                cursor = r_end
-                lo = max(start, r_start)
-                hi = min(end, r_end)
-                if lo >= hi:
-                    continue
-                name = self.runners.get(runner_id, {}).get("display_name") or runner_id
-                meter_items = None
-                if limits:
-                    meter_items = quota_meter_items(limits)[lo - r_start:hi - r_start]
-                content.append(quota_card_nodes(
-                    name, account, runner_id, compact=True, meter_items=meter_items,
-                ))
-            if total_pages > 1:
-                content.append({
-                    "kind": "row",
-                    "key": "quota-pagination",
-                    "align": "center",
-                    "gap": "xs",
-                    "wrap": False,
-                    "node_style": {**kpi_tile_style(padding=(2, 6), radius=8), "flex_shrink": 0},
-                    "children": [
-                        {"kind": "button", "label": "上一页", "action_id": "quota_page",
-                         "payload": {"delta": -1}, "icon": "chevron-left", "icon_only": True,
-                         "tone": "ghost", "size": "xs", "disabled": self.quota_page <= 0},
-                        {"kind": "spacer", "size": "flex"},
-                        text(f"{self.quota_page + 1} / {total_pages} 页 · {total_slots} 项额度", "caption", "muted"),
-                        {"kind": "spacer", "size": "flex"},
-                        {"kind": "button", "label": "下一页", "action_id": "quota_page",
-                         "payload": {"delta": 1}, "icon": "chevron-right", "icon_only": True,
-                         "tone": "ghost", "size": "xs", "disabled": self.quota_page >= total_pages - 1},
-                    ],
-                })
-            if not runner_ids:
-                content.append(text("暂无执行器", "caption", "muted"))
-        elif not any(usage.get(key) for key in ("context", "last_turn", "session_total", "last_turn_metrics")):
-            content = [
-                {"kind": "empty_state", "title": "发送首条消息后显示用量统计" if session_id else "选择会话后查看用量"},
-                {"kind": "divider"},
-                {"kind": "button", "label": "查看执行器额度", "icon": "gauge",
-                 "action_id": "set_page", "payload": {"value": "quota"}, "full_width": True,
-                 "node_style": action_button_style(radius=8)},
-            ]
-        elif page == "context":
-            content = context_panel(usage, warn)
-        elif page == "cache":
-            content = cache_panel(usage)
+        runners = self.runner_ids()
+        section = self.current_page
+        pages = 1
+        if section == "quota" and runners:
+            if self.selected_runner not in runners:
+                self.selected_runner = None
+            primary = self.selected_runner or runners[0]
+            account = self.account(primary)
+            limits = account.get("limits") if account.get("state") == "ok" else []
+            pages = max(1, (len(limits)+2)//3)
+            self.quota_page = min(self.quota_page, pages-1)
+            # 矮窗内最多两行摘要，执行器较多时在筛选行切换候选组。
+            others = runners[1:]
+            last = max(0, (len(others)-1)//2)
+            self.runner_page = min(self.runner_page, last)
+            visible = others[self.runner_page*2:self.runner_page*2+2]
+            chips = []
+            for rid in ["", runners[0], *visible]:
+                selected = (self.selected_runner or "") == rid
+                name = self.runner_name(rid) if rid else "全部"
+                label = [text(name, "caption", "accent" if selected else "neutral")]
+                if rid:
+                    low, _ = runner_status(self.account(rid))
+                    label.insert(0, dict(kind="dot", tone=quota_tone(low), size=6))
+                chips.append(dict(kind="box", direction="row", align="center", gap="xs", height=24,
+                                  fit_content=True, tooltip=name, action_id="quota_runner", payload=dict(runner=rid),
+                                  node_style=dict(padding=[0, 6], radius=12, bg="$tint.selected" if selected else "$surface.soft",
+                                                  border_width=int(selected), border_color="$border.highlight",
+                                                  hover=dict(bg="$tint.soft")), children=label))
+            if last:
+                chips.append(button("runner_page", "切换执行器", icon="chevron-right", icon_only=True,
+                                    tone="ghost", payload=dict(delta=1 if self.runner_page < last else -last)))
+            content = [dict(kind="row", gap="xs", wrap=False, justify="between", align="center", children=chips),
+                       quota_card(primary, self.runner_name(primary), account, "quota", page=self.quota_page)]
+            if not self.selected_runner:
+                for rid in visible:
+                    low, status = runner_status(self.account(rid))
+                    label = f"最低剩余 {percent_label(low)}" if low is not None else status
+                    content.append(dict(kind="box", direction="row", align="center", gap="xs", height=31,
+                                        action_id="quota_runner", payload=dict(runner=rid),
+                                        node_style=dict(padding=[0, 8], bg="$surface.soft", radius=8,
+                                                        hover=dict(bg="$tint.soft")), children=[
+                        brand(rid, 15), text(self.runner_name(rid), "caption"), dict(kind="spacer", size="flex"),
+                        dict(kind="badge", label=label, tone=quota_tone(low)),
+                        dict(kind="icon", name="chevron-right", size=12),
+                    ]))
+        elif section == "quota":
+            content = [dict(kind="empty_state", title="当前视图暂无关联执行器")]
+        elif self.focus.get("session_id"):
+            session = self.sessions.get(self.focus["session_id"]) or {}
+            content = session_detail(section, session.get("usage") or {}, self.settings.get("warn_context_percent", 80))
         else:
-            content = performance_panel(usage)
-
-        footer = open_analytics_button()
-        root = {
-            "kind": "box",
-            "min_height": 168,
-            "gap": "sm",
-            "children": [header, tabs, *content, footer],
-        }
-        if page == "quota":
-            root["node_style"] = {"gap": 4}
-            footer["node_style"]["flex_shrink"] = 0
+            heat, pages = self.heat(section)
+            content = [heat]
+        tabs = choice("set_page", PANELS, section)
+        tabs.update(key="usage-pages", full_width=True)
+        root = dict(kind="box", gap="none", node_style=dict(gap=6), children=[
+            self.header(runners, pages=pages), dict(kind="divider"), tabs, *content, caption(self.updated_label()),
+        ])
         notify("ui.render", slot="popover", root=root)
 
     def render_right_panel(self):
-        if not self.panel_visible:
+        if not self.panel_visible or self.focus is None:
             return
-        session_id = self._effective_session_id()
-        session = self.sessions.get(session_id) or {}
-        usage = session.get("usage") or {}
-        warn = self.settings.get("warn_context_percent", 80)
-
-        header = {
-            "kind": "box",
-            "key": "right-panel-header",
-            "direction": "row",
-            "align": "center",
-            "gap": "xs",
-            "node_style": {
-                "height": 42,
-                "padding": [0, 10, 0, 12],
-                "flex_shrink": 0,
-                "bg": "$surface.island",
-            },
-            "children": [
-                text("用量纵览", "label", node_style={"text_color": "$text.primary"}),
-                {"kind": "spacer", "size": "flex"},
-                {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
-                 "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs",
-                 "tooltip": "正在刷新额度…" if self.refresh_requests else "刷新额度",
-                 "disabled": bool(self.refresh_requests)},
-                {"kind": "button", "label": "展开分析", "action_id": "open_analytics",
-                 "icon": "maximize-2", "icon_only": True, "tone": "ghost", "size": "xs",
-                 "tooltip": "在新标签页打开全宽用量分析"},
-                {"kind": "button", "label": "关闭", "action_id": "close_right_panel",
-                 "icon": "close", "icon_only": True, "tone": "ghost", "size": "xs"},
-            ],
-        }
-
-        used, window, ctx_pct = context_values(usage)
-        ctx_tone = risk(ctx_pct, warn)
-        turn = usage.get("last_turn") or {}
-        turn_input, cached = normalized_input_tokens(turn), turn.get("cached_input_tokens")
-        hit_pct = cache_percent(turn)
-        hit_tone = "success" if hit_pct is not None and hit_pct >= 50 else ("info" if hit_pct is not None else "muted")
-
-        gauges = {
-            "kind": "grid",
-            "columns": 2,
-            "gap": "sm",
-            "children": [
-                {
-                    "kind": "box",
-                    "direction": "column",
-                    "align": "center",
-                    "gap": "xs",
-                    "key": "panel-ctx-card",
-                    "node_style": hero_card_style(padding=(10, 8), radius=10, tone=ctx_tone),
-                    "children": [
-                        ring_chart(
-                            "panel-ctx-ring",
-                            ctx_pct,
-                            tone_color(ctx_tone),
-                            size=68,
-                            ring_width=6,
-                            value_label=percent_label(ctx_pct) if ctx_pct is not None else compact(used),
-                            subtitle="上下文",
-                        ),
-                        text(f"{compact(used)} / {compact(window)}" if window else "无窗口数据", "caption", "muted"),
-                    ],
-                },
-                {
-                    "kind": "box",
-                    "direction": "column",
-                    "align": "center",
-                    "gap": "xs",
-                    "key": "panel-cache-card",
-                    "node_style": hero_card_style(padding=(10, 8), radius=10),
-                    "children": [
-                        ring_chart(
-                            "panel-cache-ring",
-                            hit_pct,
-                            tone_color(hit_tone),
-                            size=68,
-                            ring_width=6,
-                            subtitle="缓存",
-                        ),
-                        text(f"{compact(cached)} / {compact(turn_input)}" if turn_input else "暂无样本", "caption", "muted"),
-                    ],
-                },
-            ],
-        }
-
-        sections = [gauges]
-
-        # 性能与累计快照
-        metrics = usage.get("last_turn_metrics") or {}
-        total = usage.get("session_total") or {}
-        ttft, tps = metrics.get("ttft_ms"), metrics.get("output_tps")
-        kpi_nodes = []
-        if ttft is not None or tps is not None:
-            kpi_nodes.append({
-                "kind": "box",
-                "direction": "column",
-                "node_style": kpi_tile_style(padding=(8, 10), radius=8),
-                "children": [{"kind": "stat", "label": "首响 TTFT", "value": latency(ttft)}],
-            })
-            kpi_nodes.append({
-                "kind": "box",
-                "direction": "column",
-                "node_style": kpi_tile_style(padding=(8, 10), radius=8),
-                "children": [{"kind": "stat", "label": "净速率",
-                              "value": f"{tps:.1f}" if tps is not None else MISSING, "unit": "tok/s"}],
-            })
-            sections.append({"kind": "grid", "columns": 2, "gap": "sm", "children": kpi_nodes})
-        elif total.get("total_tokens") is not None:
-            sections.append({
-                "kind": "box",
-                "direction": "column",
-                "node_style": kpi_tile_style(padding=(8, 10), radius=8),
-                "children": [key_value(
-                    ("累计总计", compact(total.get("total_tokens"))),
-                    ("累计输出", compact(total.get("output_tokens"))),
-                )],
-            })
-
-        # 近 7 天趋势图（原生 bar）
+        runners = self.runner_ids()
         now = now_ms()
-        report_7d = self.ledger.analyze(7, now)
-        series_7d = build_recent_day_series(report_7d["days"], now, 7)
-        total_7d = sum(val for _, val in series_7d)
-        groups_7d = [
-            {
-                "label": day_key[8:] if len(day_key) >= 10 else day_key,
-                "series": [{
-                    "value": clamp_bar_value(val),
-                    "color": "$accent",
-                    "label": f"{day_key} · {compact(val)}",
-                }],
-            }
-            for day_key, val in series_7d
-        ]
-        trend_children = [
-            {
-                "kind": "box",
-                "direction": "row",
-                "align": "center",
-                "gap": "xs",
-                "children": [
-                    text("近 7 天消耗趋势", "label"),
-                    {"kind": "spacer", "size": "flex"},
-                    text(compact(total_7d), "caption", "muted"),
-                ],
-            },
-            bar_chart("panel-7d-bar", groups_7d, height=88),
-        ]
-        if total_7d == 0:
-            trend_children.append(text("追踪期内暂无新增消耗", "caption", "muted"))
-        sections.append({
-            "kind": "box",
-            "direction": "column",
-            "gap": "xs",
-            "key": "panel-7d-card",
-            "node_style": panel_card_style(padding=(10, 12), radius=10),
-            "children": trend_children,
-        })
-
-        # 执行器额度窗口纵览
-        runner_ids = self._ordered_runner_ids(session)
-        if runner_ids:
-            sections.append(text("执行器额度窗口", "label"))
-            for runner_id in runner_ids:
-                name = self.runners.get(runner_id, {}).get("display_name") or runner_id
-                sections.append(quota_card_nodes(
-                    name,
-                    self.accounts.get(runner_id, {}),
-                    runner_id,
-                ))
+        samples = self.ledger.analyze_account_deltas(self.panel_days, now)
+        spacer = dict(kind="spacer", size="flex")
+        body = [row(text("执行器套餐额度", "label"), spacer,
+                    choice("panel_days", PANEL_WINDOWS, str(self.panel_days)), gap="xs")]
+        for rid in runners:
+            body.append(quota_card(rid, self.runner_name(rid), self.account(rid), "panel", samples, rid in self.folded))
+        if not runners:
+            body.append(caption("当前视图暂无关联执行器"))
+        body.append(caption(self.updated_label()))
+        if self.focus.get("session_id"):
+            session = self.sessions.get(self.focus["session_id"]) or {}
+            usage = session.get("usage") or {}
+            used, _, percent = context_values(usage)
+            metrics = usage.get("last_turn_metrics") or {}
+            tps = metrics.get("output_tps")
+            gauges = [
+                ring_chart("panel-ctx-ring", percent, tone_color(risk(percent, self.settings.get("warn_context_percent", 80))),
+                           size=96, value_label=percent_label(percent) if percent is not None else compact(used), subtitle="上下文占用"),
+                ring_chart("panel-cache-ring", cache_percent(usage.get("last_turn") or {}), "$accent",
+                           size=96, subtitle="缓存命中率"),
+            ]
+            body.append(card(text("当前会话脉搏", "label"),
+                             grid(2, 105, [dict(kind="box", align="center", children=[gauge]) for gauge in gauges]),
+                             grid(3, 80, [kpi("TTFT", latency(metrics.get("ttft_ms"))),
+                                          kpi("净速率", f"{tps:.1f}" if tps is not None else MISSING, unit="tok/s"),
+                                          kpi("累计 Token", compact((usage.get("session_total") or {}).get("total_tokens")))])))
         else:
-            sections.append(text("暂无执行器", "caption", "muted"))
-
-        sections.append(open_analytics_button("打开全宽深度分析"))
-        body = {
-            "kind": "scroll",
-            "grow": True,
-            "key": "right-panel-scroll",
-            "children": [{
-                "kind": "box",
-                "direction": "column",
-                "gap": "sm",
-                "node_style": {"padding": [12, 12, 16, 12]},
-                "children": sections,
-            }],
-        }
-        root = {
-            "kind": "box",
-            "direction": "column",
-            "grow": True,
-            "node_style": {"gap": 0},
-            "children": [header, {"kind": "divider"}, body],
-        }
-        notify("ui.render", slot="right_panel", root=root)
+            body.append(self.heat("context", panel=True)[0])
+        week = build_recent_day_series(self.ledger.analyze(7, now)["days"], now)
+        total = sum(n for _, n in week)
+        body.append(card(row(text("近 7 天消耗", "label"), spacer, caption(f"全局 {compact(total)} · 日均 {compact(round(total/7))}")),
+                         daily_bars("panel-7d-bar", week)))
+        notify("ui.render", slot="right_panel", root=dict(kind="box", grow=True, node_style=dict(gap=0), children=[
+            self.header(runners, panel=True), dict(kind="divider"),
+            dict(kind="scroll", grow=True, children=[dict(kind="box", gap="md",
+                 node_style=dict(padding=[12, 12, 16, 12], flex_shrink=0), children=body)]),
+        ]))
 
 
 def main():

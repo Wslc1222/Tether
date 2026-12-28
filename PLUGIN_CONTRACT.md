@@ -443,6 +443,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。
 - `box.padding_x` 和 `box.padding_y` 分别覆盖水平和垂直内边距，未设置的轴沿用 `padding`。启用 `accent_bar` 时，在实际左内边距上额外留出 7px。`divider.orientation` 默认 `horizontal`，设为 `vertical` 时绘制 1px 宽的分割线，在横排中拉伸至容器的内容高度。
 - `skeleton` 接受可选的 `key`、`width`、`height`、`radius`、`lines` 和 `secondary`。宽、高、圆角以像素计，`height` 是每行高度，`lines` 默认 1，`secondary: true` 使用更浅的占位底色。
+- `icon.name` 支持 `runner:<runner_id>`。桌面按执行器 ID 查找已注册的品牌 SVG，沿用模型选择器的主题配色，未注册时显示 `square-terminal`。尺寸沿用 `icon.size`，品牌图标不使用 `tone` 覆盖品牌色。
 - `text.shimmer: true` 为非选择文本启用扫光。 `badge.pulse: true` 显示呼吸状态点，`dot.pulse: true` 为点启用相同的呼吸效果。循环动效按 24 FPS 采样，简洁档显示静态状态。
 - 通用语义色 `tone: "neutral"` 跟随主题主文字色，浅色主题为深炭色，深色主题为亮白色。
 - `progress.variant` 默认 `bar`，`circle` 显示居中的圆环卡片。`value` 范围为 0 至 1，省略或传 null 时显示未定态脉冲。可选 `color` 仅接受 `#RRGGBB` 六位十六进制颜色，优先于 `tone`。圆环的 `size` 可选 `sm`（40px）或默认的 `md`（48px），`value_label` 显示在环心，`label` 位于圆环下方。两种进度样式都支持底部辅助文案 `caption` 和整块悬停提示 `tooltip`。
@@ -532,7 +533,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 | `ring` | 必填比例 `value` 和 `color`。可选 `size`（直径，默认 96）、`ring_width`（1 到 128，默认 8，最多半径）、`value_label`（默认百分比）、`subtitle`。 |
 | `bar` | 非空 `groups: [{label, series: [{value, color, label?}]}]`，每组至少一个系列。值为 0 到 10⁹。默认并排，`stacked: true` 堆叠。可选 `height`（默认 112）、`max_value`（1 到 10⁹，默认取最大柱值或堆叠总高，超出截断）。 |
 | `sparkline` | 必填 `points`（至少两点，每点 −10⁹ 到 10⁹）和 `color`，可选 `height`（默认 48）和 `area`（默认 false）。等值序列居中。 |
-| `meter` | 非空 `items: [{title, value, color, value_label?, reset?}]`，比例 `value` 决定条长，右侧数值默认百分比，`reset` 为下方重置说明。 |
+| `meter` | 非空 `items: [{title, value, color, value_label?, reset?}]`，比例 `value` 决定条长，标题行依次显示可截断的标题、可选重置说明 `reset` 和加粗的着色数值（默认百分比），下方为 6px 圆角进度条。 |
 
 `vector` 必填 `width`、`height`、`commands`（最多 256 条）。`view_box: [x,y,width,height]` 默认 `[0,0,width,height]`，等比居中并裁剪。仅接受以下类型化指令，不接收 SVG 或任意路径字符串。坐标 −4096 到 4096，指令尺寸使用视框单位。各指令可选 `fill`、`stroke`、`stroke_width`（0 到 128，默认 1）与 `opacity`（默认 1），省略颜色即不绘制对应部分。
 

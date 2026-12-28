@@ -280,7 +280,7 @@ impl PluginRenderer<'_, '_> {
                 )
             }
             ChartData::Meter { items } => {
-                root.gap_3()
+                root.gap_2()
                     .children(items.iter().enumerate().map(|(i, item)| {
                         let color = resolve_color_ref(&item.color, &p);
                         let value = item.value.0;
@@ -291,7 +291,7 @@ impl PluginRenderer<'_, '_> {
                             .child(
                                 h_flex()
                                     .id(field(i, "meter-header"))
-                                    .justify_between()
+                                    .min_w_0()
                                     .gap_1()
                                     .child(
                                         Label::new(item.title.clone())
@@ -299,10 +299,22 @@ impl PluginRenderer<'_, '_> {
                                             .when_some(self.frame.foreground, |el, c| {
                                                 el.text_color(c)
                                             })
+                                            .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .text_sm(),
                                     )
+                                    .children(item.reset.clone().map(|reset| {
+                                        Label::new(reset)
+                                            .id(field(i, "meter-reset"))
+                                            .text_xs()
+                                            .text_color(
+                                                self.frame.foreground.unwrap_or(p.text_secondary),
+                                            )
+                                            .min_w_0()
+                                            .max_w(relative(0.5))
+                                            .truncate()
+                                    }))
                                     .child(
                                         Label::new(
                                             item.value_label
@@ -311,7 +323,9 @@ impl PluginRenderer<'_, '_> {
                                         )
                                         .id(field(i, "meter-value"))
                                         .text_xs()
-                                        .when_some(self.frame.foreground, |el, c| el.text_color(c))
+                                        .flex_shrink_0()
+                                        .font_bold()
+                                        .text_color(self.frame.foreground.unwrap_or(color))
                                         .font_features(tabular_numbers()),
                                     ),
                             )
@@ -332,13 +346,6 @@ impl PluginRenderer<'_, '_> {
                                 })
                                 .h(px(6.)),
                             )
-                            .children(item.reset.clone().map(|s| {
-                                Label::new(s)
-                                    .id(field(i, "meter-reset"))
-                                    .text_xs()
-                                    .text_color(self.frame.foreground.unwrap_or(p.text_secondary))
-                                    .truncate()
-                            }))
                     }))
             }
         };
@@ -540,6 +547,102 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn usage_cards_fit_the_shortest_desktop_popover(cx: &mut TestAppContext) {
+        // 540px 窗口扣掉 103px 顶栏、19px 下沿、20px 内边距、2px 描边和 18px 把手。
+        let output = std::process::Command::new("python3")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/usage-panel"))
+            .args(["-B", "-c", r#"
+import main
+p=main.UsagePanel()
+p.popover_visible=True
+ids=["alpha","beta","gamma"]
+p.focus=dict(view="command",session_id="current",runner_ids=ids)
+p.runners={r:dict(display_name="Example Runner" if r=="alpha" else r) for r in ids}
+p.accounts={r:dict(state="ok",plan=dict(label="Plus"),limits=[
+    dict(label="窗口 "+str(i),used_percent=1+i*10) for i in range(4)]) for r in ids}
+p.sessions={"current":dict(runner_id="alpha",usage=dict(context=dict(used_tokens=50000,window_tokens=200000),
+    last_turn=dict(input_tokens=5000,cached_input_tokens=2000,output_tokens=1800),
+    last_turn_metrics=dict(startup_ms=300,generation_ms=1800,tool_and_wait_ms=130,output_tps=100.5,ttft_ms=300)))}
+for p.page in main.PANELS:
+    p.render_popover()
+"#]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        cx.update(gpui_kit::init);
+        let frames = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(frames.lines().count(), 4);
+        for frame in frames.lines() {
+            let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+            let node = serde_json::from_value(frame["params"]["root"].clone()).unwrap();
+            let handle = cx.open_window(size(px(318.), px(600.)), |window, cx| {
+                Fixture(
+                    cx.new(|cx| TetherWindow::loading(window, cx, View::Command, false)),
+                    node,
+                )
+            });
+            let mut visual = VisualTestContext::from_window(handle.into(), cx);
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let labels = base::test_support::texts(window);
+                let end = labels
+                    .iter()
+                    .find(|t| t.text().ends_with(" 更新"))
+                    .expect("更新时间");
+                assert!(
+                    end.bounds().bottom() <= px(378.),
+                    "{} 超高 {:?}",
+                    frame["params"]["root"]["children"][2]["selected"],
+                    end.bounds()
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn runner_icons_keep_requested_size_with_or_without_a_brand(cx: &mut TestAppContext) {
+        use tether_core::{SqliteStore, TetherRuntime};
+        let runtime =
+            TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let console = crate::state::ConsoleState::load(&runtime).unwrap();
+        let id = console.runner_brands.keys().next().unwrap().clone();
+        assert!(crate::icons::has_runner_icon(&id));
+        cx.update(gpui_kit::init);
+        let icon = |id: &str, size| {
+            serde_json::from_value(
+                json!({"kind":"row","align":"center","children":[{"kind":"icon", "name":format!("runner:{id}"),"size":size}]}),
+            )
+            .unwrap()
+        };
+        let handle = cx.open_window(size(px(300.), px(120.)), |window, cx| {
+            Fixture(
+                cx.new(|cx| {
+                    let mut view = TetherWindow::loading(window, cx, View::Command, false);
+                    view.state = console;
+                    view
+                }),
+                icon(&id, 18),
+            )
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        for (name, pixels) in [(id.as_str(), 18), ("missing-runner", 24)] {
+            handle
+                .update(&mut visual, |fixture, _, cx| {
+                    fixture.1 = icon(name, pixels);
+                    cx.notify();
+                })
+                .unwrap();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                visual.debug_bounds("plugin-node:icon").unwrap().size.height,
+                px(pixels as f32)
+            );
+        }
+    }
+
+    #[gpui_kit::test]
     fn repeated_chart_labels_are_accessible_and_keep_ids_when_values_change(
         cx: &mut TestAppContext,
     ) {
@@ -597,6 +700,16 @@ mod tests {
             })
         };
         let before = snapshot(&mut visual, "50%");
+        visual.update(|window, _| {
+            let labels = base::test_support::texts(window);
+            let bounds = |name: &str| labels.iter().find(|t| t.text() == name).unwrap().bounds();
+            let title = bounds("额度");
+            let reset = bounds("明日重置");
+            let value = bounds("50%");
+            assert!(title.right() <= reset.left() && reset.right() <= value.left());
+            assert!((title.center().y - reset.center().y).abs() <= px(1.));
+            assert_eq!(reset.center().y, value.center().y);
+        });
         handle
             .update(&mut visual, |fixture, _, cx| {
                 fixture.1 = charts(0.75);

@@ -365,6 +365,8 @@ class Ledger:
               SUM(CASE WHEN cache_rate_valid=1 AND input_tokens>0 THEN input_tokens END) AS hit_rate,
             MAX(timestamp_ms) AS activity"""
         summary = dict(self.db.execute(query + f"""SELECT {metrics}, COUNT(*) AS samples,
+            SUM(input_tokens) AS input_tokens,
+            SUM(CASE WHEN cache_rate_valid=1 THEN cached_input_tokens END) AS cached_input_tokens,
             MAX(crossing) AS crossing, SUM(CASE WHEN crossing THEN total_tokens END) AS catchup_tokens
             FROM entries""", params).fetchone())
         summary["has_cross_window_catchup"] = bool(summary.pop("crossing"))

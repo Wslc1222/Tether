@@ -1971,8 +1971,61 @@ fn notification_frames_validate_required_fields_and_route_shape() {
             valid
         );
     }
-    assert!(frames.is_valid(
-        &json!({"event":"app.notify","params":{"title":"更新","action_id":"open","payload":false}})
-    ));
+    for (item, valid) in [
+        (
+            json!({"session_id":"s","action_id":"open","request_id":"turn","suppress_events":["question"],"suppress_when_view_active":true}),
+            true,
+        ),
+        (
+            json!({"session_id":"s","suppress_events":["completed","failed","question","approval"]}),
+            true,
+        ),
+        (json!({"session_id":"s"}), false),
+        (
+            json!({"session_id":"s","suppress_events":["completed","failed","question"]}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","action_id":"open","suppress_events":["failed","failed"]}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","action_id":"open","suppress_events":["unknown"]}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","action_id":null,"suppress_events":["completed","failed","question","approval"]}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","action_id":"open","request_id":null}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","action_id":"open","request_id":" "}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","action_id":"open","suppress_when_view_active":null}),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            frames.is_valid(
+                &json!({"id":1,"method":"ui.set_session_notifications","params":{"items":[item]}})
+            ),
+            valid,
+            "{item}"
+        );
+    }
+    for (flag, valid) in [
+        (json!(true), true),
+        (json!(null), false),
+        (json!("true"), false),
+    ] {
+        assert_eq!(frames.is_valid(
+            &json!({"event":"app.notify","params":{"title":"更新","action_id":"open","payload":false,"suppress_when_view_active":flag}})
+        ),valid);
+    }
     assert!(!frames.is_valid(&json!({"id":1,"method":"app.notify","params":{}})));
 }

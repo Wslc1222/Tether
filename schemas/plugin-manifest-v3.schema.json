@@ -52,7 +52,7 @@
           "additionalProperties": false,
           "required": ["icon", "label", "target"]
         },
-        "session_notifications": {"type": "boolean", "default": false, "description": "允许 startup 子进程通过 ui.set_session_notifications 全量设置会话系统提醒点击路由。"},
+        "session_notifications": {"type": "boolean", "default": false, "description": "允许 startup 子进程通过 ui.set_session_notifications 全量设置会话系统提醒的点击路由与抑制规则。"},
         "session_tags": {"type": "boolean", "description": "声明插件通过 ui.set_session_tags 提供会话行图标或文字标签。"},
         "turn_annotations": {"type": "boolean"}
       },

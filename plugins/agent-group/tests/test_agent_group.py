@@ -335,6 +335,35 @@ class StoreTests(unittest.TestCase):
             self.assertIsNone(reopened.get_member(members[0]["id"])["permission_mode"])
             self.assertIsNone(reopened.get_member_template(templates[0]["id"])["permission_mode"])
 
+    def test_lead_activity_migration_uses_completed_messages_once(self):
+        store = self.store
+        gid = self.group_id
+        mid = store.add_member(gid, "规划", "runner", is_lead=True)["id"]
+        other = store.create_group("无 Lead", "workspace")
+        worker = store.add_member(other["id"], "开发", "runner")
+        with patch("store.now_ms", return_value=2000):
+            store.append_message(gid, "member", "规划", sender_id=mid, images=[PNG])
+        with patch("store.now_ms", return_value=3000):
+            for whitespace in ("  ", "\n\t", "\r\n\u3000\u00a0\u2003"):
+                store.append_message(gid, "member", "规划", whitespace, sender_id=mid)
+            store.append_message(gid, "member", "规划", "失败", status="failed", sender_id=mid)
+            store.append_message(other["id"], "member", "开发", "完成", sender_id=worker["id"])
+        directory = Path(self.directory) / "legacy"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "groups.db")) as legacy:
+            store.connection.backup(legacy)
+            legacy.execute("ALTER TABLE groups DROP COLUMN lead_activity_at_ms")
+        with closing(Store(directory)) as migrated:
+            self.assertEqual(dict(migrated.connection.execute("SELECT id, lead_activity_at_ms FROM groups")),
+                             {gid: 2000, other["id"]: other["created_at_ms"]})
+            self.assertNotIn("lead_activity_at_ms", migrated.get_group(gid))
+            self.assertTrue(all("lead_activity_at_ms" not in group for group in migrated.list_groups()))
+            migrated.bump_group_lead_activity(gid, ts=other["created_at_ms"] + 10)
+        with closing(Store(directory)) as reopened:
+            self.assertEqual(reopened.connection.execute(
+                "SELECT lead_activity_at_ms FROM groups WHERE id = ?", (gid,),
+            ).fetchone()[0], other["created_at_ms"] + 10)
+
     def test_reset_keeps_original_session_and_summary(self):
         member = self.store.add_member(self.group_id, "开发", "runner")
         self.store.update_member(member["id"], session_id="original", prompt_seeded=True)
@@ -342,7 +371,7 @@ class StoreTests(unittest.TestCase):
         message = self.store.append_message(
             self.group_id, "member", "开发", "已完成设计", sender_id=member["id"], session_id="original",
         )
-        self.assertEqual(self.store.session_tags(), {"original": {"group_id": self.group_id, "topic_id": message["topic_id"], "label": "协作组 · 开发"}})
+        self.assertEqual(self.store.session_tags(), {"original": {"group_id": self.group_id, "topic_id": message["topic_id"], "label": "协作组 · 开发", "is_lead": False}})
         updated = self.store.reset_member_session(member["id"], "设计已完成", message["id"])
         self.assertIsNone(updated["session_id"])
         self.assertIsNone(updated["delegated_thinking_level"])
@@ -823,7 +852,10 @@ class RelayHost:
     def message_changed(self, group_id, message_id):
         self.patches.append(message_id)
 
-    def received(self, group_id, topic_id):
+    def on_lead_message(self, group_id, topic_id, message, member):
+        pass
+
+    def sync_session_notifications(self):
         pass
 
     def generate_topic_title(self, group_id, topic_id, text):
@@ -841,7 +873,7 @@ class RelayHost:
     def forget_session_unread(self, session_id):
         pass
 
-    def clear_session_unread(self, group_id, *, only_visible):
+    def clear_session_unread(self, group_id, session_id, **kwargs):
         pass
 
 
@@ -2829,6 +2861,7 @@ class ProtocolTests(unittest.TestCase):
         self.slot_visible("right_panel", True)
         self.addCleanup(self.plugin.store.close)
         initialization = self.frames()
+        self.initial_routes, = [f for f in initialization if f.get("method") == "ui.set_session_notifications"]
         self.initial_context, = [f["params"] for f in initialization if f.get("method") == "app.set_view_context"]
         self.reply(next(frame for frame in initialization if frame["method"] == "bots.list"),
                    {"bots": [{"id": "bot", "display_name": "Bot"}]})
@@ -2862,6 +2895,12 @@ class ProtocolTests(unittest.TestCase):
             else:
                 frames.append(frame)
         return frames
+
+    def expect_notification_sync(self):
+        request, = self.frames()
+        self.assertEqual(request["method"], "ui.set_session_notifications")
+        self.reply(request, {"ok": True})
+        return request["params"]["items"]
 
     def title_config_request(self):
         request, = [f for f in self.frames(include_title_config=True)
@@ -5252,6 +5291,7 @@ class ProtocolTests(unittest.TestCase):
             prompt, = self.frames()
             self.assertEqual((prompt["method"], prompt["params"]["session_id"]), ("core.send_prompt", f"session-{key}"))
             self.reply(prompt, {"request_id": f"request-{key}"})
+            self.expect_notification_sync()
         active_a, active_b = relay.turns[(self.plugin.topic_id, a)], relay.turns[(self.plugin.topic_id, b)]
         serial = relay.post_message(group_id, "@all 逐个汇报")["relay_run_id"]
         queued_a = relay.post_message(group_id, "@开发 后续检查", delivery_mode="queue")["relay_run_id"]
@@ -5338,6 +5378,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual((prompt["method"], prompt["params"]["session_id"]),
                              ("core.send_prompt", f"session-{next_member}"))
             self.reply(prompt, {"request_id": f"serial-{next_member}"})
+            self.expect_notification_sync()
         self.assertEqual({turn.member_id for turn in relay.turns.values()}, {c})
 
         self.plugin.handle_frame({"event": "core.session_updated", "params": {
@@ -5373,20 +5414,13 @@ class ProtocolTests(unittest.TestCase):
         store.update_member(member["id"], session_id="dev-session")
         self.plugin.select_group(other)
         self.plugin.sync_session_tags()
-        request, notification_request = self.frames()
+        request, = self.frames()
         tag, = request["params"]["tags"]
         self.assertEqual(tag, {"session_id": "dev-session", "item": {
             "id": "agent-group", "label": "研发 · 开发", "tooltip": "群聊：研发 · 开发",
             "icon": "messages-square", "tone": "info", "action_id": "open_group",
             "payload": {"group_id": group_id, "topic_id": topic_id},
         }})
-        self.assertEqual(notification_request["method"], "ui.set_session_notifications")
-        self.assertEqual(notification_request["params"], {"items": [{
-            "session_id": "dev-session",
-            "action_id": "open_group",
-            "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "dev-session"},
-            "subtitle": "研发 · 开发",
-        }]})
         frame = {"event": "ui.action", "params": {
             "source": "session_tag", "slot": None, "action_id": "open_group", "payload": tag["item"]["payload"],
         }}
@@ -5404,11 +5438,203 @@ class ProtocolTests(unittest.TestCase):
             "event": "app.toast", "params": {"message": "目标群聊或话题已不可用", "tone": "warning"},
         }])
 
+    def test_notification_sync_retries_latest_failure_and_ignores_stale_failure(self):
+        self.assertEqual(self.initial_routes["params"]["items"], [])
+        gid, sid, rid = self.start_bound_group_turn()
+        active, = self.frames()
+        self.assertEqual(active["params"]["items"][0]["request_id"], rid)
+        self.plugin.handle_frame({"id": self.initial_routes["id"], "ok": False})
+        self.plugin.sync_session_notifications()
+        self.assertEqual(self.frames(), [])
+        self.plugin.handle_frame({"id": active["id"], "ok": False})
+        self.session_event(sid, rid, "prompt", sender="local")
+        self.assertEqual(self.expect_notification_sync(), active["params"]["items"])
+        self.plugin.sync_session_notifications()
+        self.assertEqual(self.frames(), [])
+        self.session_event(sid, "console", "prompt", sender="local")
+        self.assertEqual(self.expect_notification_sync(), [])
+        self.session_event(sid, rid, "cancelled")
+        self.session_event(sid, "console", "completed")
+        self.assertEqual(self.frames(), [])
+        self.action("send", group_id=gid, value="再执行")
+        sent, = self.frames()
+        self.reply(sent, {"request_id": "next"})
+        item, = self.expect_notification_sync()
+        self.assertEqual((item["session_id"], item["request_id"]), (sid, "next"))
+
+    @patch("store.now_ms", return_value=0)
+    def test_sidebar_order_follows_only_creation_and_lead_messages(self, _clock):
+        store = self.plugin.store
+        relay = self.plugin.orchestrator
+        a, b = [store.create_group(name, "ws")["id"] for name in ("甲", "乙")]
+        leads = {gid: store.add_member(gid, "规划", "runner", is_lead=True)["id"] for gid in (a, b)}
+        worker = store.add_member(a, "开发", "runner")["id"]
+
+        def check(*expected):
+            groups = store.list_groups()
+            self.assertEqual([g["id"] for g in groups], list(expected))
+            sidebar = ui.build_left_sidebar(groups, self.plugin.workspaces, None, set(), 0)
+            rows = find_ui(sidebar, key="workspace-ws")["children"][1:]
+            self.assertEqual([row["payload"]["group_id"] for row in rows], list(expected))
+
+        check(b, a)
+        for gid, other in ((a, b), (b, a)):
+            relay.post_message(gid, "进度", "member", leads[gid])
+            check(gid, other)
+        message = store.append_message(a, "member", "开发", sender_id=worker, status="streaming")
+        store.append_message_delta(message["id"], "进度")
+        store.flush_message_deltas()
+        check(b, a)
+        store.update_message(message["id"], status="completed")
+        relay.post_message(a, "完成", "member", worker)
+        store.update_topic(message["topic_id"], title="新标题")
+        check(b, a)
+        c = store.create_group("丙", "ws")["id"]
+        check(c, b, a)
+        self.assertEqual(dict(store.connection.execute("SELECT id, lead_activity_at_ms FROM groups")),
+                         {a: 2, b: 3, c: 4})
+
+    def test_lead_post_empty_completion_images_and_reset(self):
+        gid, sid, rid = self.start_bound_group_turn()
+        store = self.plugin.store
+        tid = self.plugin.topic_id
+        member = store.member_for_session(sid)
+        self.plugin.set_visible(False)
+        _, frames = self.mcp_call("post_group_message", caller=sid, group_id=gid, content="  " + "字" * 125 + "\n尾行")
+        notice, = [f for f in frames if f.get("method") == "app.notify"]
+        self.assertEqual(notice["params"], {
+            "title": "开发 发来消息", "subtitle": store.session_tags()[sid]["label"], "body": "字" * 120,
+            "action_id": "open_group", "payload": {"group_id": gid, "topic_id": tid, "session_id": sid},
+            "suppress_when_view_active": True,
+        })
+        self.plugin.handle_frame({"id": notice["id"], "ok": False, "error": {"code": "unavailable"}})
+        self.assertEqual(self.frames(), [])
+        self.plugin.orchestrator.post_message(gid, "", "member", member["id"], images=[PNG])
+        image, = self.frames()
+        self.assertEqual(image["params"]["body"], "[图片]")
+        self.session_event(sid, rid, "completed")
+        self.assertEqual(self.expect_notification_sync(), [])
+        self.plugin.orchestrator.reset_member(member["id"])
+        sent, = self.frames()
+        self.assertEqual(sent["method"], "core.send_prompt")
+        self.reply(sent, {"request_id": "reset"})
+        self.session_event(sid, "reset", "assistant_delta", text="摘要")
+        self.session_event(sid, "reset", "completed")
+        self.assertFalse(any(f.get("method") == "app.notify" for f in self.frames()))
+        self.assertIsNone(store.member_for_session(sid))
+        self.assertEqual(store.get_topic(tid)["unread_count"], 2)
+
+    def test_lead_post_then_terminal_only_notifies_for_new_completed_text(self):
+        self.plugin.set_visible(False)
+        for status in ("failed", "cancelled", "completed"):
+            with self.subTest(status=status):
+                gid, sid, rid = self.start_bound_group_turn(group_name=status)
+                self.mcp_call("post_group_message", caller=sid, group_id=gid, content="进度")
+                self.session_event(sid, rid, "assistant_delta", text="  \n结果\n说明")
+                self.session_event(sid, rid, status)
+                bodies = [f["params"]["body"] for f in self.frames() if f.get("method") == "app.notify"]
+                self.assertEqual(bodies, ["结果"] if status == "completed" else [])
+                self.assertEqual(self.plugin.store.get_group(gid)["unread_count"], 1 + len(bodies))
+
+    def test_two_active_topics_switch_and_complete(self):
+        gid, sid, rid = self.start_bound_group_turn()
+        store = self.plugin.store
+        first = self.plugin.topic_id
+        second = store.create_topic(gid, "新话题")["id"]
+        mid = store.member_for_session(sid)["id"]
+        store.update_member(mid, session_id="second")
+        self.plugin.sessions["second"] = {**self.plugin.sessions[sid], "id": "second"}
+        self.plugin.select_group(gid, second)
+        self.action("send", group_id=gid, value="并发任务")
+        sent = next(f for f in self.frames() if f.get("method") == "core.send_prompt")
+        self.reply(sent, {"request_id": "r2"})
+
+        def flags():
+            sync, = [f for f in self.frames() if f.get("method") == "ui.set_session_notifications"]
+            return {item["payload"]["topic_id"]: item["suppress_when_view_active"]
+                    for item in sync["params"]["items"]}
+
+        self.assertEqual(flags(), {first: False, second: True})
+        self.plugin.select_group(store.create_group("其他群", "ws")["id"])
+        self.assertEqual(flags(), {first: False, second: False})
+        self.plugin.select_group(gid, first)
+        self.assertEqual(flags(), {first: True, second: False})
+        for session, request, visible in (("second", "r2", False), (sid, rid, True)):
+            self.session_event(session, request, "assistant_delta", text="完成")
+            self.session_event(session, request, "completed")
+            notice, = [f["params"] for f in self.frames() if f.get("method") == "app.notify"]
+            self.assertEqual(notice["suppress_when_view_active"], visible)
+        self.assertEqual([store.get_topic(t)["unread_count"] for t in (first, second)], [0, 1])
+
+    def test_idle_lead_change_preserves_old_unread_and_routes_next_request(self):
+        store = self.plugin.store
+        group = store.create_group("轮值", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        self.plugin.set_visible(False)
+        self.plugin.select_group(gid)
+        old = store.add_member(gid, "原负责人", "runner", is_lead=True)
+        new = store.add_member(gid, "新负责人", "runner")
+        for member, sid in ((old, "old"), (new, "new")):
+            store.update_member(member["id"], session_id=sid)
+            self.plugin.sessions[sid] = {"id": sid, "status": "idle", "thinking_level": "high"}
+        self.plugin.dirty_unread_sessions[tid] = {"old": None}
+        store.add_topic_unread(tid)
+        _, frames = self.mcp_call("update_group", group_id=gid, lead_member_id=new["id"])
+        self.assertFalse(any(f.get("method") in ("ui.set_session_notifications", "core.update_session")
+                             for f in frames))
+        self.assertEqual({sid: tag["is_lead"] for sid, tag in store.session_tags().items()},
+                         {"old": False, "new": True})
+        relay = self.plugin.orchestrator
+        relay._control_updated("approval", "old", {"approval_id": "a", "request_id": "console"})
+        relay._control_updated("approval", "old", None)
+        relay.post_message(gid, "旧负责人进度", "member", old["id"])
+        self.assertFalse(any(f.get("method") in ("app.notify", "core.update_session") for f in self.frames()))
+        self.assertEqual(self.plugin.dirty_unread_sessions[tid], {"old": None})
+        self.assertEqual(store.get_topic(tid)["unread_count"], 1)
+        relay.post_message(gid, "新任务")
+        sent, = self.frames()
+        self.reply(sent, {"request_id": "next"})
+        item, = self.expect_notification_sync()
+        self.assertEqual((item["session_id"], item["suppress_events"]), ("new", ["completed"]))
+
+    def test_non_lead_background_terminal_and_delayed_controls(self):
+        self.plugin.set_visible(False)
+        for status in ("completed", "failed"):
+            gid, sid, rid = self.start_bound_group_turn(group_name=status, is_lead=False)
+            self.assertEqual(self.expect_notification_sync(), [{
+                "session_id": sid, "request_id": rid,
+                "suppress_events": ["completed", "failed", "question", "approval"],
+            }])
+            relay = self.plugin.orchestrator
+            relay.post_message(gid, "外部消息", "bot")
+            relay.post_message(gid, "进度", "member", self.plugin.store.member_for_session(sid)["id"])
+            if status == "failed":
+                for kind in ("approval", "question"):
+                    relay._control_updated(kind, sid, {f"{kind}_id": kind, "request_id": rid})
+            self.session_event(sid, rid, "assistant_delta", text="执行中")
+            self.session_event(sid, rid, status)
+            frames = self.frames()
+            self.assertFalse(any(f.get("method") == "app.notify" for f in frames))
+            if status == "failed":
+                self.assertFalse(any(f.get("method") == "core.update_session" for f in frames))
+                relay._control_updated("approval", sid, None)
+                self.assertEqual(self.unread_updates(), [])
+                relay._control_updated("question", sid, None)
+                frames = self.frames()
+            clear, = [f["params"] for f in frames if f.get("method") == "core.update_session"]
+            self.assertEqual(clear, {"session_id": sid, "unread": False, "unread_request_id": rid})
+            self.assertEqual(self.plugin.store.get_group(gid)["unread_count"], 0)
+            self.session_event(sid, "console", "prompt", sender="local")
+            relay._control_updated("approval", sid, {"approval_id": "a", "request_id": "console"})
+            self.session_event(sid, "console", "completed")
+            relay._control_updated("approval", sid, None)
+            self.assertEqual(self.unread_updates(), [])
+
     def test_session_notifications_sync_lifecycle(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
         topic_id = store.get_group(group_id)["topic_id"]
-        member = store.add_member(group_id, "开发", "runner")
+        member = store.add_member(group_id, "开发", "runner", is_lead=True)
         self.plugin.sessions["s-1"] = {"id": "s-1", "status": "idle", "model": "model", "thinking_level": "high"}
         store.update_member(member["id"], session_id="s-1")
         self.plugin.select_group(group_id)
@@ -5419,8 +5645,12 @@ class ProtocolTests(unittest.TestCase):
             return matches[-1] if matches else None
 
         self.plugin.sync_session_tags()
+        self.assertIsNone(last_notifications())
+        self.plugin.orchestrator._group_requests["s-1"] = (group_id, "r1")
+        self.plugin.sync_session_notifications()
         self.assertEqual(last_notifications(), [{
-            "session_id": "s-1", "action_id": "open_group",
+            "session_id": "s-1", "request_id": "r1", "action_id": "open_group",
+            "suppress_events": ["completed"], "suppress_when_view_active": True,
             "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-1"},
             "subtitle": "研发 · 开发",
         }])
@@ -5434,22 +5664,19 @@ class ProtocolTests(unittest.TestCase):
         title_req = next(f for f in self.frames() if f.get("method") == "core.generate_session_title")
         self.reply(title_req, {"title": "通知路由"})
         self.assertEqual(last_notifications(), [{
-            "session_id": "s-1", "action_id": "open_group",
+            "session_id": "s-1", "request_id": "r1", "action_id": "open_group",
+            "suppress_events": ["completed"], "suppress_when_view_active": True,
             "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-1"},
             "subtitle": "研发 · 通知路由 · 开发",
         }])
 
         # 空白 label 不上报 subtitle 字段
-        original_session_tags = store.session_tags
-        store.session_tags = lambda: {"s-blank": {"group_id": group_id, "topic_id": topic_id, "label": "   "}}
-        try:
+        tags = store.session_tags()
+        tags["s-1"]["label"] = "   "
+        with patch.object(store, "session_tags", return_value=tags):
             self.plugin.sync_session_tags()
-            self.assertEqual(last_notifications(), [{
-                "session_id": "s-blank", "action_id": "open_group",
-                "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-blank"},
-            }])
-        finally:
-            store.session_tags = original_session_tags
+            item, = last_notifications()
+            self.assertNotIn("subtitle", item)
 
         # 删除会话后清空路由
         self.plugin.handle_frame({"event": "core.session_deleted", "params": {"session_id": "s-1"}})
@@ -5457,9 +5684,11 @@ class ProtocolTests(unittest.TestCase):
 
         # 重新绑定会话后再次上报，归档群聊后清空路由
         store.update_member(member["id"], session_id="s-2")
+        self.plugin.orchestrator._group_requests["s-2"] = (group_id, "r2")
         self.plugin.sync_session_tags()
         self.assertEqual(last_notifications(), [{
-            "session_id": "s-2", "action_id": "open_group",
+            "session_id": "s-2", "request_id": "r2", "action_id": "open_group",
+            "suppress_events": ["completed"], "suppress_when_view_active": True,
             "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-2"},
             "subtitle": "研发 · 通知路由 · 开发",
         }])
@@ -5728,15 +5957,15 @@ class ProtocolTests(unittest.TestCase):
         restarted.select_group(other)
         self.assertEqual(updates(), [{"session_id": "other", "unread": False}])
 
-    def start_bound_group_turn(self, *, group_name="研发"):
+    def start_bound_group_turn(self, *, group_name="研发", is_lead=True):
         store = self.plugin.store
         group_id = store.create_group(group_name, "ws")["id"]
-        member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="high", is_lead=True)
+        member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="high", is_lead=is_lead)
         sid = f"session-{group_name}"
         store.update_member(member["id"], session_id=sid)
         self.plugin.sessions[sid] = {"id": sid, "status": "completed", "model": "model", "thinking_level": "high"}
         self.plugin.select_group(group_id)
-        self.action("send", group_id=group_id, value="继续研发")
+        self.action("send", group_id=group_id, value="继续研发" if is_lead else "@开发 继续研发")
         request = next(frame for frame in self.frames() if frame.get("method") == "core.send_prompt")
         request_id = f"request-{group_name}"
         self.reply(request, {"request_id": request_id})
@@ -5797,10 +6026,119 @@ class ProtocolTests(unittest.TestCase):
         self.reply(request, {})
         self.assertEqual(self.plugin.dirty_unread_sessions, {})
 
+    def test_steer_on_running_startup_session_without_original_prompt(self):
+        cases = []
+        sessions = []
+        for is_lead in (False, True):
+            for prompt_first in (False, True):
+                sid = f"running-{is_lead}-{prompt_first}"
+                gid = self.plugin.store.create_group(sid, "ws")["id"]
+                member = self.plugin.store.add_member(gid, "开发", "runner", is_lead=is_lead)
+                self.plugin.store.update_member(member["id"], session_id=sid)
+                sessions.append({"id": sid, "status": "running", "thinking_level": "high", "unread": True})
+                cases.append((gid, sid, prompt_first))
+
+        self.plugin = AgentGroupPlugin(self.output, lambda: self.now)
+        params = self.initial_frame["params"]
+        self.plugin.handle_frame({"event": "host.init", "params": {
+            **params, "snapshot": {**params["snapshot"], "sessions": sessions},
+        }})
+        self.addCleanup(self.plugin.store.close)
+        relay = self.plugin.orchestrator
+        startup = self.frames()
+        self.assertFalse(any(f.get("method") == "core.update_session" for f in startup))
+        self.assertEqual(self.plugin.dirty_unread_sessions, {})
+        for gid, sid, prompt_first in cases:
+            with self.subTest(session=sid):
+                self.plugin.select_group(gid)
+                rid = f"console-{sid}"
+                self.assertNotIn(sid, relay._observed_requests)
+                with patch.object(self.plugin, "track_session_unread", wraps=self.plugin.track_session_unread) as track:
+                    post = relay.post_message(gid, "@开发 补充", delivery_mode="steer")
+                    request, = self.frames()
+                    self.assertEqual(request["method"], "core.submit_follow_up")
+                    result = {"outcome": "steered", "request_id": rid}
+                    if not prompt_first:
+                        self.reply(request, result)
+                    self.session_event(sid, rid, "prompt", sender=request["params"]["sender"])
+                    self.session_event(sid, rid, "assistant_delta", text="已处理")
+                    self.assertNotIn(sid, relay._group_requests)
+                    self.assertEqual(self.frames(), [])
+                    if prompt_first:
+                        self.reply(request, result)
+                    self.assertEqual(post["dispatches"][0]["delivery"], "steered")
+                    self.assertNotIn(sid, relay._group_requests)
+                    self.session_event(sid, rid, "completed")
+                    track.assert_not_called()
+                self.assertFalse(any(f.get("method") in ("ui.set_session_notifications", "core.update_session")
+                                     for f in self.frames()))
+                self.assertEqual(self.plugin.store.list_messages(gid)[-1]["content"], "已处理")
+
+    def test_unobserved_running_session_steer_can_start_new_group_request(self):
+        store = self.plugin.store
+        gid = store.create_group("研发", "ws")["id"]
+        member = store.add_member(gid, "开发", "runner")
+        store.update_member(member["id"], session_id="sid")
+        self.plugin.select_group(gid)
+        self.plugin.handle_frame({"event": "core.session_updated", "params": {
+            "session": {"id": "sid", "status": "running", "thinking_level": "high"},
+        }})
+        self.plugin.orchestrator.post_message(gid, "@开发 补充", delivery_mode="steer")
+        request, = self.frames()
+        self.session_event("sid", "fresh", "prompt", sender=request["params"]["sender"])
+        self.assertEqual(self.frames(), [])
+        self.reply(request, {"outcome": "started", "request_id": "fresh"})
+        rule, = self.expect_notification_sync()
+        self.assertEqual(rule["request_id"], "fresh")
+        self.session_event("sid", "fresh", "completed")
+        clear, = self.unread_updates()
+        self.assertEqual(clear["params"]["unread_request_id"], "fresh")
+
+    def test_group_steer_on_console_request_never_claims_notifications_or_unread(self):
+        store = self.plugin.store
+        relay = self.plugin.orchestrator
+        for is_lead in (False, True):
+            for order in ("prompt_first", "steered_first", "started_first"):
+                with self.subTest(is_lead=is_lead, order=order):
+                    sid = f"{is_lead}-{order}"
+                    gid = store.create_group(sid, "ws")["id"]
+                    member = store.add_member(gid, "开发", "runner", is_lead=is_lead)
+                    store.update_member(member["id"], session_id=sid)
+                    self.plugin.sessions[sid] = {"id": sid, "status": "running", "thinking_level": "high"}
+                    self.plugin.select_group(gid)
+                    rid = f"console-{sid}"
+                    self.session_event(sid, rid, "prompt", sender="local")
+                    with patch.object(self.plugin, "track_session_unread", wraps=self.plugin.track_session_unread) as track:
+                        for text in ("首次插话", "再次插话"):
+                            relay.post_message(gid, f"@开发 {text}", delivery_mode="steer")
+                            follow_up, = self.frames()
+                            self.assertEqual(follow_up["method"], "core.submit_follow_up")
+                            outcome = "started" if order == "started_first" and text == "首次插话" else "steered"
+                            result = {"outcome": outcome, "request_id": rid}
+                            if order != "prompt_first":
+                                self.reply(follow_up, result)
+                            self.session_event(sid, rid, "prompt", sender=follow_up["params"]["sender"])
+                            if order == "prompt_first":
+                                self.reply(follow_up, result)
+                            self.assertNotIn(sid, relay._group_requests)
+                            self.session_event(sid, rid, "prompt", sender="local")
+                            self.assertNotIn(sid, relay._group_requests)
+                            self.assertEqual(self.frames(), [])
+                        self.session_event(sid, rid, "assistant_delta", text="插话结果")
+                        self.session_event(sid, rid, "completed")
+                        track.assert_not_called()
+                    self.assertFalse(any(f.get("method") in ("ui.set_session_notifications", "core.update_session")
+                                         for f in self.frames()))
+                    self.assertEqual(store.list_messages(gid)[-1]["status"], "completed")
+                    self.assertTrue(any(m["content"] == "插话结果" for m in store.list_messages(gid)))
+
     def test_console_steer_on_same_request_preserves_group_unread_tracking(self):
         group_id, sid, request_id = self.start_bound_group_turn()
         self.plugin.set_visible(False)
         self.session_event(sid, request_id, "prompt", sender="local", text="原生插话")
+        self.assertEqual(self.plugin.orchestrator._group_requests[sid], (group_id, request_id))
+        route, = self.expect_notification_sync()
+        self.assertEqual((route["session_id"], route["request_id"]), (sid, request_id))
         self.assertEqual(self.plugin.dirty_unread_sessions, {self.plugin.topic_id: {sid: request_id}})
         self.assertEqual(self.unread_updates(), [])
         self.plugin.set_visible(True)
@@ -6380,7 +6718,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual([row[k] for k in ("active_topic_count", "running_count", "queued_count",
                                            "waiting_count", "stalled_count", "has_attention")], [2, 2, 1, 2, 1, True])
         self.assertEqual(row["latest_message_id"], new["id"])
+        self.assertNotIn("lead_activity_at_ms", row)
         cursor = row["last_activity_at_ms"]
+        store.bump_group_lead_activity(gid)
         self.assertEqual(self.mcp_call("list_groups", updated_after_ms=cursor)[0]["groups"], [])
         store.append_message_delta(old["id"], "先发后完成")
         store.flush_message_deltas()
@@ -6892,7 +7232,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(any(frame.get("id") == "bot-post" for frame in prepared))
         sent = next(frame for frame in prepared if frame.get("method") == "core.send_prompt")
         self.reply(sent, {"request_id": "审查轮次"})
-        response, = self.frames()
+        routes, response = self.frames()
+        self.assertEqual(routes["method"], "ui.set_session_notifications")
         self.assertEqual(response["id"], "bot-post")
         bot_post = response["result"]["structured_content"]
         self.assertEqual(bot_post["message"]["sender_name"], "Bot")
@@ -6959,6 +7300,7 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIn("[当前运行状态] 开发-1：运行中\n", request["params"]["prompt"])
                 self.assertNotIn("编译内部命令", request["params"]["prompt"])
             self.reply(request, {"request_id": f"request-{slot}"})
+            self.expect_notification_sync()
             self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
                 "session_id": f"slot-{slot}", "request_id": f"request-{slot}",
                 "kind": {"type": "tool_call", "tool_name": "编译内部命令", "ok": None},
@@ -8572,6 +8914,7 @@ class ProtocolTests(unittest.TestCase):
         self.action("send", value="@开发 开始")
         sent, = self.frames()
         self.reply(sent, {"request_id": "active"})
+        self.expect_notification_sync()
 
         def session_status(status):
             self.plugin.handle_frame({"event": "core.session_updated", "params": {
@@ -8647,6 +8990,7 @@ class ProtocolTests(unittest.TestCase):
                 self.action("send", value="@开发 开始")
                 sent, = self.frames()
                 self.reply(sent, {"request_id": "active"})
+                self.expect_notification_sync()
                 relay = self.plugin.orchestrator
                 active = relay.turns[(self.plugin.topic_id, member["id"])]
                 self.plugin.handle_frame({"event": "core.session_updated", "params": {
@@ -8719,7 +9063,8 @@ class ProtocolTests(unittest.TestCase):
         fresh = next(frame for frame in created if frame.get("method") == "core.send_prompt")
         self.assertFalse(any(frame.get("id") == "aggregate" for frame in created))
         self.reply(send, {"request_id": "active"})
-        self.assertEqual(self.frames(), [])
+        route, = self.expect_notification_sync()
+        self.assertEqual(route["request_id"], "active")
         self.plugin.handle_frame({"id": fresh["id"], "ok": False, "error": {"message": "执行器不可用"}})
         response = next(frame for frame in self.frames() if frame.get("id") == "aggregate")
         dispatches = response["result"]["structured_content"]["dispatches"]
@@ -8757,7 +9102,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.frames(), [])
         self.assertEqual(store.get_member(timeout_member["id"])["session_id"], "recovered-session")
         self.reply(sent, {"request_id": "recovered-request"})
-        reply, = self.frames()
+        routes, reply = self.frames()
+        self.assertEqual(routes["method"], "ui.set_session_notifications")
         self.assertEqual((reply["id"], reply["result"]["structured_content"]["dispatches"][0]["delivery"]),
                          ("retry", "started"))
 
@@ -8792,12 +9138,16 @@ class ProtocolTests(unittest.TestCase):
                     "session_id": session_id, "request_id": request_id,
                     "kind": {"type": "prompt", "sender": submitted["params"]["sender"]},
                 }}})
-                reply, = self.frames()
+                frames = self.frames()
+                if call_id == "start":
+                    self.assertEqual(frames.pop(0)["method"], "ui.set_session_notifications")
+                reply, = frames
                 dispatch, = reply["result"]["structured_content"]["dispatches"]
                 self.assertEqual((reply["id"], dispatch["delivery"]), (call_id, delivery))
                 self.assertIsNone(relay.next_dispatch_deadline())
                 turn = relay.turns[(member["topic_id"], member["id"])]
                 self.assertEqual(turn.request_id, request_id)
+                self.assertEqual(relay._group_requests[session_id], (group_id, request_id))
                 clock = deadline + 1
                 self.plugin.poll_watchdog()
                 self.reply(submitted, rpc_result)

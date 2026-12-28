@@ -1079,17 +1079,24 @@ def expect(i, error=None):
     else:
         assert response['result']=={'ok':True}, response
 assert json.loads(sys.stdin.readline())['event']=='host.init'
-item=dict(session_id=' s ',action_id=' open ',subtitle=' 群 ',payload=[1])
+events=['completed','failed','question','approval']
+item=dict(session_id=' s ',request_id=' turn ',action_id=' open ',subtitle=' 群 ',payload=[1],
+          suppress_events=['question'],suppress_when_view_active=True)
 if os.path.exists('allowed'):
     for i in range(40):
         send(i,dict(items=[dict(item,session_id=str(i))]))
     send(40,dict(items=[]))
-    send(41,dict(items=[item]))
+    send(41,dict(items=[item,dict(session_id='silent',suppress_events=events)]))
     for i in range(42):
         expect(i)
     for params in [[[]], dict(items=[['s','open',None]]), dict(items={}),
                    dict(items=[item,dict(item,session_id='s')]),dict(items=[],extra=True),
-                   *[dict(items=[dict(item,**{k:' '})]) for k in ('action_id','session_id','subtitle','extra')]]:
+                   dict(items=[dict(session_id='s')]),
+                   dict(items=[dict(session_id='s',suppress_events=events[:3])]),
+                   dict(items=[dict(item,suppress_events=['failed','failed'])]),
+                   dict(items=[dict(item,suppress_events=['unknown'])]),
+                   dict(items=[dict(item,suppress_when_view_active=1)]),
+                   *[dict(items=[dict(item,**{k:v})]) for k in ('action_id','session_id','request_id','subtitle','extra') for v in (' ',None)]]:
         send(42,params)
         expect(42,'invalid_params')
 else:
@@ -1125,9 +1132,14 @@ for line in sys.stdin:
         })
         .await;
         let routes = host.snapshot("routing").unwrap().session_notifications;
-        assert_eq!(routes.len(), usize::from(allowed));
+        assert_eq!(routes.len(), if allowed { 2 } else { 0 });
         if allowed {
-            assert_eq!(routes["s"].action_id, "open");
+            assert_eq!(routes["silent"].action_id, None);
+            assert_eq!(routes["silent"].request_id, None);
+            assert!(!routes["silent"].suppress_when_view_active);
+            assert_eq!(routes["s"].request_id.as_deref(), Some("turn"));
+            assert!(routes["s"].suppress_when_view_active);
+            assert_eq!(routes["s"].action_id.as_deref(), Some("open"));
             assert_eq!(routes["s"].subtitle.as_deref(), Some("群"));
             assert_eq!(routes["s"].payload, Some(json!([1])));
             for enabled in [false, true] {

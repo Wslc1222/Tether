@@ -60,12 +60,19 @@ _AVATAR_TABLES = {
     "member_templates": ("template", "name"),
 }
 
+NEXT_LEAD_ACTIVITY = """max(?, (SELECT coalesce(max(coalesce(lead_activity_at_ms, created_at_ms)) + 1, ?)
+                                FROM groups))"""
+SESSION_LABEL_PREFIX = """g.name || ' · ' || CASE WHEN t.title_auto = 0 OR
+                          (SELECT count(*) FROM group_topics WHERE group_id = g.id) > 1
+                          THEN t.title || ' · ' ELSE '' END"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    lead_activity_at_ms INTEGER,
     lead_member_id TEXT REFERENCES group_members(id) ON DELETE SET NULL,
     summary TEXT NOT NULL DEFAULT '',
     summary_until_msg_id INTEGER NOT NULL DEFAULT 0,
@@ -256,7 +263,7 @@ def message_text(message: dict[str, Any]) -> str:
 def _record(row: sqlite3.Row, directory=None) -> dict[str, Any]:
     record = {
         key: row[key] for key in row.keys()
-        if key not in {"alias", "max_hops", "hops_used", "recent_speakers_json", "tab_order"}
+        if key not in {"alias", "max_hops", "hops_used", "recent_speakers_json", "tab_order", "lead_activity_at_ms"}
     }
     for name, column in JSON_COLUMNS.items():
         if column in record:
@@ -332,6 +339,7 @@ class Store:
             END
         """)
         for table, column, column_type in (
+            ("groups", "lead_activity_at_ms", "INTEGER"),
             ("groups", "avatar_json", "TEXT"),
             ("group_members", "avatar_json", "TEXT"),
             ("member_templates", "avatar_json", "TEXT"),
@@ -362,6 +370,18 @@ class Store:
                 self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
         with self.connection:
             self.connection.execute("BEGIN")
+            self.connection.create_function("python_strip", 1, str.strip)
+            self.connection.execute("""
+                UPDATE groups SET lead_activity_at_ms = coalesce(
+                    (SELECT max(coalesce(m.updated_at_ms, m.created_at_ms))
+                     FROM group_messages m
+                     WHERE m.group_id = groups.id AND m.sender_type = 'member'
+                       AND groups.lead_member_id IS NOT NULL AND m.sender_id = groups.lead_member_id
+                       AND m.status = 'completed' AND (python_strip(m.content) != '' OR m.images_json != '[]')),
+                    groups.created_at_ms
+                ) WHERE lead_activity_at_ms IS NULL
+            """)
+            self.connection.create_function("python_strip", 1, None)
             for table in ("group_members", "member_templates"):
                 if not any(row["name"] == "permission_mode" for row in self.connection.execute(f"PRAGMA table_info({table})")):
                     self.connection.execute(f"ALTER TABLE {table} ADD COLUMN permission_mode TEXT")
@@ -516,14 +536,23 @@ class Store:
         with self.connection:
             self.connection.execute(
                 f"""INSERT INTO groups (id, name, workspace_id, description,
-                   created_at_ms, updated_at_ms{", max_hops" if legacy else ""})
-                   VALUES (?, ?, ?, ?, ?, ?{", 4" if legacy else ""})""",
-                (group_id, fields["name"], fields["workspace_id"], description.strip(), ts, ts),
+                   created_at_ms, updated_at_ms, lead_activity_at_ms{", max_hops" if legacy else ""})
+                   VALUES (?, ?, ?, ?, ?, ?, {NEXT_LEAD_ACTIVITY}{", 4" if legacy else ""})""",
+                (group_id, fields["name"], fields["workspace_id"], description.strip(), ts, ts, ts, ts),
             )
             self._insert_topic(group_id, DEFAULT_TOPIC_TITLE, ts)
             for member in members:
                 self._insert_member(group_id, uuid.uuid4().hex, member)
         return self.get_group(group_id)
+
+    def bump_group_lead_activity(self, group_id: str, ts: int | None = None) -> None:
+        if ts is None:
+            ts = now_ms()
+        with self.connection:
+            self.connection.execute(
+                f"UPDATE groups SET lead_activity_at_ms = {NEXT_LEAD_ACTIVITY} WHERE id = ?",
+                (ts, ts, group_id),
+            )
 
     def get_group(self, group_id: str, topic_id: str | None = None) -> dict[str, Any] | None:
         group = self._one("SELECT * FROM groups WHERE id = ?", (group_id,))
@@ -560,7 +589,7 @@ class Store:
                    ORDER BY id DESC LIMIT 1
                )
                WHERE g.archived = 0 OR ?
-               ORDER BY g.updated_at_ms DESC, g.rowid DESC""",
+               ORDER BY coalesce(g.lead_activity_at_ms, g.created_at_ms) DESC, g.created_at_ms DESC, g.rowid DESC""",
             (include_archived,),
         )
 
@@ -1292,14 +1321,22 @@ class Store:
     def reset_instance_session(self, member_id: str, slot_index: int, summary: str, summary_until_msg_id: int):
         return self.reset_member_session(member_id, summary, summary_until_msg_id, slot_index)
 
-    def session_tags(self) -> dict[str, dict[str, str]]:
+    def message_subtitle(self, topic_id: str, member_name: str) -> str:
+        return self.connection.execute(
+            f"""SELECT {SESSION_LABEL_PREFIX} || ? FROM group_topics t JOIN groups g ON g.id = t.group_id
+                WHERE t.id = ?""", (member_name, topic_id),
+        ).fetchone()[0].strip()
+
+    def session_tags(self) -> dict[str, dict[str, str | bool]]:
         return {
-            row["session_id"]: {"group_id": row["group_id"], "topic_id": row["topic_id"], "label": row["label"]}
+            row["session_id"]: {
+                "group_id": row["group_id"], "topic_id": row["topic_id"],
+                "label": row["label"], "is_lead": bool(row["is_lead"]),
+            }
             for row in self.connection.execute(
-                """SELECT s.session_id, s.group_id, s.topic_id,
-                          g.name || ' · ' || CASE WHEN t.title_auto = 0 OR
-                            (SELECT count(*) FROM group_topics WHERE group_id = g.id) > 1
-                            THEN t.title || ' · ' ELSE '' END || m.display_name ||
+                f"""SELECT s.session_id, s.group_id, s.topic_id,
+                          g.lead_member_id IS NOT NULL AND g.lead_member_id = s.member_id AS is_lead,
+                          {SESSION_LABEL_PREFIX} || m.display_name ||
                           CASE WHEN s.slot_index > 0 THEN '-' || s.slot_index ELSE '' END AS label
                    FROM topic_member_sessions s JOIN groups g ON g.id = s.group_id
                    JOIN group_members m ON m.id = s.member_id JOIN group_topics t ON t.id = s.topic_id

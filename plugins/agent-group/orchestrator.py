@@ -205,6 +205,7 @@ class Turn:
     delivery_mode: str = "queue"
     dispatch: Dispatch | None = None
     steered_request_id: str | None = None
+    pending_ownership: bool = False
     submitting_follow_up: bool = False
     submitting_prompt: bool = False
     timed_out: bool = False
@@ -589,8 +590,8 @@ class Orchestrator:
         ]
         self._dispatches.update((entry["id"], dispatch) for entry, dispatch in zip(pending, dispatches))
 
-        if sender_type != "user":
-            self.app.received(group_id, topic_id)
+        if sender_type == "member" and member is not None and member["is_lead"]:
+            self.app.on_lead_message(group_id, topic_id, message, member)
         self._pump(group_id, topic_id)
         self.app.group_changed(group_id)
         for entry, dispatch in zip(pending, dispatches):
@@ -1550,13 +1551,11 @@ class Orchestrator:
                         return
                     if ok:
                         outcome = result["outcome"]
-                        if outcome == "queued":
-                            self._accepted(turn, result["queued_id"], queued=True)
-                        elif outcome == "started":
-                            self._accepted(turn, result["request_id"])
-                        elif self._owns_turn(turn) and not turn.started:
-                            # 原地插话等同 request_id 的 prompt；打断续聊等新的排队 ID。
-                            turn.steered_request_id = result["request_id"]
+                        if outcome == "steered":
+                            self._steered(turn, result["request_id"])
+                        else:
+                            queued = outcome == "queued"
+                            self._accepted(turn, result["queued_id" if queued else "request_id"], queued=queued)
                         if turn.dispatch is not None and turn.dispatch.awaiting_host:
                             turn.dispatch.resolve(outcome)
                         self._pump(turn.group_id, turn.topic_id)
@@ -1578,9 +1577,13 @@ class Orchestrator:
                         self._expired_prompts.pop(turn.sender, None)
                     return
                 if ok and result.get("request_id"):
-                    self._accepted(turn, result["request_id"])
+                    steered = result.get("steered") or result.get("delivery") == "steered"
+                    if steered:
+                        self._steered(turn, result["request_id"])
+                    else:
+                        self._accepted(turn, result["request_id"])
                     if turn.dispatch is not None and turn.dispatch.awaiting_host:
-                        turn.dispatch.resolve("started")
+                        turn.dispatch.resolve("steered" if steered else "started")
                 elif not turn.cancelled and not turn.started and (error or {}).get("code") == "busy":
                     follow_up()
                 elif not turn.started:
@@ -1618,6 +1621,27 @@ class Orchestrator:
         else:
             dispatch(session)
 
+    def _claim_group_request(self, turn: Turn) -> None:
+        self._group_requests[turn.session_id] = (turn.group_id, turn.request_id)
+        self.app.sync_session_notifications()
+        self.app.track_session_unread(turn.group_id, turn.session_id, turn.request_id, read_if_visible=False)
+
+    def _steered(self, turn: Turn, original_id: str) -> None:
+        if not self._owns_turn(turn):
+            return
+        turn.steered_request_id = original_id
+        if not turn.started:
+            return
+        # steered 返回原请求 ID。打断后另启的轮次有自己的 ID，只有新轮次归群聊。
+        if turn.request_id == original_id:
+            if self._group_requests.get(turn.session_id) == (turn.group_id, original_id):
+                self._group_requests.pop(turn.session_id)
+                self.app.forget_session_unread(turn.session_id)
+                self.app.sync_session_notifications()
+        elif turn.pending_ownership:
+            self._claim_group_request(turn)
+        turn.pending_ownership = False
+
     def _accepted(self, turn: Turn, request_id: str, queued: bool = False) -> None:
         if not self._owns_turn(turn):
             if turn.cancelled and turn.request_id is None:
@@ -1626,6 +1650,9 @@ class Orchestrator:
                 self._cancel_request(turn)
             return
         if turn.started:
+            if turn.pending_ownership and turn.request_id == request_id:
+                turn.pending_ownership = False
+                self._claim_group_request(turn)
             return
         turn.request_id = request_id
         if turn.cancelled:
@@ -1635,7 +1662,7 @@ class Orchestrator:
         elif queued:
             self._mark_queued(turn, request_id)
         else:
-            self._started(turn, request_id)
+            self._started(turn, request_id, self._observed_requests.get(turn.session_id))
             self._pump(turn.group_id, turn.topic_id)
 
     def _mark_queued(self, turn: Turn, queued_id: str) -> None:
@@ -1653,7 +1680,7 @@ class Orchestrator:
             self._cancel_request(turn)
             self._finish(turn, "cancelled")
 
-    def _started(self, turn: Turn, request_id: str) -> None:
+    def _started(self, turn: Turn, request_id: str, original_request: str | None) -> None:
         if turn.started:
             return
         previous = self.turns.get(turn.key)
@@ -1662,11 +1689,17 @@ class Orchestrator:
                 self.follow_ups[previous.sender] = previous
             self.follow_ups.pop(turn.sender, None)
             self.turns[turn.key] = turn
+        # 启动快照或 running 更新可能没有原始 prompt。忙碌会话的插话先接收输出，
+        # 未看到原请求或独立排队 ID 时，等宿主回执确认归属。
+        turn.pending_ownership = (
+            turn.submitting_follow_up and turn.delivery_mode == "steer" and not turn.queued
+            and original_request is None and turn.session_id not in self._group_requests
+        )
         turn.request_id = request_id
         turn.started = True
         turn.queued = False
-        self._group_requests[turn.session_id] = (turn.group_id, request_id)
-        self.app.track_session_unread(turn.group_id, turn.session_id, request_id, read_if_visible=False)
+        if not turn.pending_ownership and request_id not in (original_request, turn.steered_request_id):
+            self._claim_group_request(turn)
         self._paused_queues.discard(turn.session_id)
         session = self.app.sessions.get(turn.session_id, {})
         member = self.store.get_execution(turn.member_id, turn.instance_slot, topic_id=turn.topic_id)
@@ -1779,8 +1812,9 @@ class Orchestrator:
                 self.store.update_message(
                     turn.message_id, status=status, mentions=list(mentions), tool_hint=hint, thinking_level=thinking_level,
                 )
-            if status in ("completed", "failed"):
-                self.app.received(turn.group_id, turn.topic_id)
+            if (status == "completed" and member is not None and member["is_lead"]
+                    and message is not None and (message["content"].strip() or message["images"])):
+                self.app.on_lead_message(turn.group_id, turn.topic_id, message, member)
             if status == "failed":
                 self._watchdog(turn, hint or "成员会话运行失败")
             elif (status == "completed" and message is not None and member and not member["is_lead"]
@@ -1842,7 +1876,6 @@ class Orchestrator:
             turn.group_id, "system", "群聊看门狗", reason + note,
             relay_run_id=turn.run_id, reply_to_msg_id=turn.message_id, topic_id=turn.topic_id,
         )
-        self.app.received(turn.group_id, turn.topic_id)
         if run is None or lead is None or lead["id"] == turn.member_id:
             self.app.toast(reason + note, "warning")
         elif run["watchdog_wakeups"] < WATCHDOG_WAKEUP_LIMIT:
@@ -2345,6 +2378,12 @@ class Orchestrator:
             controls.pop(session_id, None)
             self._clear_emitted_controls(session_id, kind)
         has_control = self._has_control(session_id)
+        # 终态可能先于最后一张控制卡关闭。只清理仍由该群聊请求追踪的未读。
+        if (previous and previous.get("request_id") and not has_control and not member["is_lead"]
+                and session_id not in self._group_requests):
+            self.app.clear_session_unread(
+                member["group_id"], session_id, topic_id=member["topic_id"], expected_request_id=previous["request_id"],
+            )
         turn = self.turns.get(execution_key(member["id"], member.get("instance_slot"), topic_id=member["topic_id"]))
         if turn and turn.started and had_control != has_control:
             now = self.app.clock()
@@ -2416,6 +2455,11 @@ class Orchestrator:
                 self._idle_during_option_sync.add(session_id)
             if member:
                 self._terminal_sessions.discard(session_id)
+                if session_id not in self._group_requests:
+                    if idle:
+                        self._observed_requests.pop(session_id, None)
+                    elif session_id not in self._running_sessions:
+                        self.app.forget_session_unread(session_id)
                 snapshot = params["session"]
                 if idle and self.host_queues.get(session_id):
                     self._paused_queues.add(session_id)
@@ -2510,7 +2554,12 @@ class Orchestrator:
     def _read_group_result(self, session_id: str, request_id: str) -> None:
         if (owner := self._group_requests.get(session_id)) and owner[1] == request_id:
             self._group_requests.pop(session_id)
-            self.app.track_session_unread(owner[0], session_id, request_id, read_if_visible=True)
+            self.app.sync_session_notifications()
+            member = self.store.member_for_session(session_id)
+            clear = member is not None and not member["is_lead"] and not self._has_control(session_id)
+            self.app.track_session_unread(owner[0], session_id, request_id, read_if_visible=not clear)
+            if clear:
+                self.app.clear_session_unread(owner[0], session_id, topic_id=member["topic_id"], only_visible=False)
 
     def _session_event(self, event: dict) -> None:
         session_id = event["session_id"]
@@ -2531,7 +2580,8 @@ class Orchestrator:
         binding = self.store.session_bindings.get(session_id)
         if binding is None:
             if event_type == "prompt":
-                self._group_requests.pop(session_id, None)
+                if self._group_requests.pop(session_id, None):
+                    self.app.sync_session_notifications()
                 self.app.forget_session_unread(session_id)
             return
         topic_id, member_id, slot = binding
@@ -2542,15 +2592,13 @@ class Orchestrator:
             submitted = turn if turn is not None and turn.sender == sender else self.follow_ups.get(sender)
             if submitted is None or submitted.session_id != session_id:
                 owner = self._group_requests.get(session_id)
-                if turn is not None and turn.started and turn.session_id == session_id and turn.request_id == request_id:
-                    owner = (turn.group_id, request_id)
                 if owner is not None and owner[1] == request_id:
                     # 指挥台原生插话可以沿用当前群聊轮次，后续输出仍归入群聊。
-                    self._group_requests[session_id] = owner
                     self.app.track_session_unread(owner[0], session_id, request_id, read_if_visible=False)
                 else:
                     self._group_requests.pop(session_id, None)
                     self.app.forget_session_unread(session_id)
+                self.app.sync_session_notifications()
                 return
             if turn is not None and turn is not submitted and turn.started and turn.request_id == request_id:
                 # 实时插话的新 prompt 属于原请求，之后的输出仍写入原回复。
@@ -2558,8 +2606,9 @@ class Orchestrator:
                 if not submitted.cancelled:
                     member = self.store.get_execution(member_id, slot, topic_id=topic_id)
                     self._record_delivery(submitted, member, into=turn)
-                    self._group_requests[session_id] = (turn.group_id, request_id)
-                    self.app.track_session_unread(turn.group_id, session_id, request_id, read_if_visible=False)
+                    if self._group_requests.get(session_id) == (turn.group_id, request_id):
+                        self.app.sync_session_notifications()
+                        self.app.track_session_unread(turn.group_id, session_id, request_id, read_if_visible=False)
                     if submitted.dispatch is not None and submitted.dispatch.awaiting_host:
                         submitted.dispatch.resolve("steered")
                 self._pump(turn.group_id, turn.topic_id)
@@ -2571,11 +2620,11 @@ class Orchestrator:
                 self._finish(submitted, "cancelled")
             else:
                 delivery = (
-                    "steered" if request_id == original_request and not submitted.started and submitted.delivery_mode == "steer"
-                    else "started"
+                    "steered" if request_id in (original_request, submitted.steered_request_id)
+                    and not submitted.started and submitted.delivery_mode == "steer" else "started"
                 )
-                self._started(submitted, request_id)
-                if submitted.dispatch is not None and submitted.dispatch.awaiting_host:
+                self._started(submitted, request_id, original_request)
+                if not submitted.pending_ownership and submitted.dispatch is not None and submitted.dispatch.awaiting_host:
                     submitted.dispatch.resolve(delivery)
                 self._pump(submitted.group_id, submitted.topic_id)
             return

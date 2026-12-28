@@ -62,9 +62,10 @@ class UsagePanelTests(unittest.TestCase):
 
     def root(self):
         frames = self.frames()
-        if frames[0]["event"] == "ui.set_status_items":
-            self.footer = frames.pop(0)["params"]["items"]
-        frame, = frames
+        for frame in frames:
+            if frame.get("event") == "ui.set_status_items":
+                self.footer = frame["params"]["items"]
+        frame, = [f for f in frames if f.get("event") == "ui.render" and f["params"]["slot"] == "popover"]
         self.assertEqual(frame["event"], "ui.render")
         return frame["params"]["root"]["children"]
 
@@ -75,14 +76,15 @@ class UsagePanelTests(unittest.TestCase):
         self.panel.handle("app.focus_changed", focus(runners=("beta", "alpha", "beta")))
         root = self.root()
         cards = [node for node in root if node.get("key", "").startswith("quota-card-")]
-        self.assertEqual([node["children"][0]["children"][0]["value"] for node in cards],
-                         ["beta", "alpha"])
-        self.assertEqual(cards[0]["children"][0]["children"][1]["label"], "Pro")
-        self.assertEqual(cards[0]["children"][1]["variant"], "meter")
+        self.assertEqual(len(cards), 1)
+        head = cards[0]["children"][0]["children"]
+        self.assertEqual((head[0]["name"], head[1]["value"], head[2]["label"]), ("runner:beta", "beta", "Pro"))
         self.assertEqual(cards[0]["children"][1]["items"][0]["value_label"], "80%")
-        self.assertEqual(root[0]["children"][2]["action_id"], "refresh_accounts")
+        self.assertEqual(root[0]["children"][-2]["action_id"], "refresh_accounts")
+        self.assertEqual(root[-2]["payload"]["runner"], "alpha")
+        self.assertNotIn("runner:other", str(root))
         self.reply(focus("command"))
-        self.assertEqual(root[1]["selected"], "quota")
+        self.assertEqual(root[2]["selected"], "quota")
         self.assertEqual(self.frames(), [])
 
     def walk(self, node):
@@ -92,18 +94,20 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_member_usage_and_command_footer_follow_different_sessions(self):
         self.reply(focus("member"))
+        self.root()
+        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "context"}})
         stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
-        self.assertEqual(stats[0]["value"], "60%")
+        self.assertEqual(stats[0]["value"], "60 / 100")
         self.panel.handle("app.changed", {"app": {"active_session_id": None}})
         self.assertEqual(self.frames(), [{"event": "ui.set_status_items", "params": {"items": []}}])
         self.panel.handle("core.session_updated", {"session": session("member", "alpha", 81)})
         stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
-        self.assertEqual(stats[0]["value"], "81%")
+        self.assertEqual(stats[0]["value"], "81 / 100")
         self.panel.handle("core.session_deleted", {"session_id": "member"})
-        self.assertEqual(self.root()[1]["selected"], "quota")
+        self.assertEqual(self.root()[2]["selected"], "quota")
         self.panel.handle("app.focus_changed", focus("command"))
         stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
-        self.assertEqual(stats[0]["value"], "10%")
+        self.assertEqual(stats[0]["value"], "10 / 100")
 
     def test_refresh_in_progress_does_not_force_quota_after_switch(self):
         self.reply(focus())
@@ -115,10 +119,12 @@ class UsagePanelTests(unittest.TestCase):
         self.assertFalse(any("method" in f for f in self.frames()))
         self.panel.handle("app.focus_changed", focus("member"))
         self.root()
+        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "context"}})
+        self.root()
         for request in requests:
             self.panel.handle_reply({"id": request["id"], "ok": True, "result": {}})
             stats = [n for n in self.walk({"kind": "root", "children": self.root()}) if n["kind"] == "stat"]
-            self.assertEqual(stats[0]["value"], "60%")
+            self.assertEqual(stats[0]["value"], "60 / 100")
 
     def test_hidden_popover_uses_latest_focus_when_reopened(self):
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": False})
@@ -127,20 +133,18 @@ class UsagePanelTests(unittest.TestCase):
         self.assertEqual(self.frames(), [])
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": True})
         cards = [node for node in self.root() if node.get("key", "").startswith("quota-card-")]
-        self.assertEqual(cards[0]["children"][0]["children"][0]["value"], "alpha")
+        self.assertEqual(cards[0]["children"][0]["children"][1]["value"], "alpha")
 
     def test_empty_session_shortcut_and_close(self):
         self.reply(focus("command"))
         self.root()
         self.panel.handle("core.usage_updated", {"session_id": "command", "usage": {"updated_at_ms": 42}})
         root = self.root()
-        self.assertEqual(root[2]["kind"], "empty_state")
-        self.assertFalse(any(node["kind"] == "key_value" for node in root))
-        self.assertEqual(root[-1]["action_id"], "open_analytics")
-        self.assertEqual(root[-1]["label"], "打开会话用量分析")
-        quota_btn = next(node for node in root if node.get("label") == "查看执行器额度")
-        self.panel.handle("ui.action", quota_btn)
-        self.assertEqual(self.root()[1]["selected"], "quota")
+        self.assertEqual(root[2]["selected"], "quota")
+        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "context"}})
+        root = self.root()
+        self.assertEqual(root[3]["kind"], "empty_state")
+        self.assertNotIn("open_analytics", str(root))
         self.panel.handle("ui.action", root[0]["children"][-1])
         self.assertEqual(self.frames(), [{"event": "ui.set_popover", "params": {"open": False}}])
 
@@ -153,19 +157,21 @@ class UsagePanelTests(unittest.TestCase):
             "last_turn_metrics": {"ttft_ms": 1180, "output_tps": 48.2},
         }})
         root = self.root()
-        tabs = root[1]
-        self.assertEqual([opt["label"] for opt in tabs["options"]], ["上下文", "缓存", "性能", "额度"])
+        tabs = root[2]
+        self.assertEqual([opt["label"] for opt in tabs["options"]], ["额度", "上下文", "缓存", "性能"])
+        self.panel.handle("ui.action", self.footer[0])
+        root = self.root()
         self.assertEqual([item["id"] for item in self.footer if item["active"]], ["context"])
         self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "ring"
                             for n in self.walk({"kind": "root", "children": root})))
-        self.assertEqual(root[-1]["label"], "打开会话用量分析")
+        self.assertTrue(root[-1]["value"].endswith(" 更新"))
         self.panel.handle("ui.action", {"action_id": tabs["action_id"], "payload": {"value": "perf"}})
         root = self.root()
         self.assertEqual([item["id"] for item in self.footer if item["active"]], ["perf"])
-        self.assertEqual([card["children"][0]["value"] for card in root[2]["children"]], ["1.18s", "48.2"])
+        self.assertEqual([card["children"][0]["value"] for card in root[3]["children"]], ["1.18s", "48.2"])
         self.panel.handle("ui.action", self.footer[1])
         cache_root = self.root()
-        self.assertEqual(cache_root[1]["selected"], "cache")
+        self.assertEqual(cache_root[2]["selected"], "cache")
         self.assertEqual([item["id"] for item in self.footer if item["active"]], ["cache"])
         self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "ring"
                             for n in self.walk({"kind": "root", "children": cache_root})))
@@ -189,23 +195,23 @@ class UsagePanelTests(unittest.TestCase):
         self.assertIn("other", capsule["tooltip"])
         self.assertIn("5 小时", capsule["tooltip"])
         self.assertIn("2m 后重置", capsule["tooltip"])
-        self.panel.handle("ui.action", capsule)
+        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value":"quota"}})
         root = self.root()
         self.assertTrue(self.footer[-1]["active"])
         card = next(n for n in root if n.get("key") == "quota-card-other")
-        self.assertEqual(card["node_style"]["border_color"], "$status.error")
+        self.assertEqual(card["children"][0]["children"][-1]["label"], "告急")
         meter = card["children"][1]
         self.assertEqual(meter["kind"], "chart")
         self.assertEqual(meter["variant"], "meter")
         self.assertEqual([item["color"] for item in meter["items"]],
-                         ["$status.warning", "$status.error"])
+                         ["$status.warning", "$status.error", "$accent"])
         self.assertEqual([item["value_label"] for item in meter["items"]],
-                         ["20%", "5%"])
+                         ["20%", "5%", "92%"])
         self.assertNotEqual(meter["items"][0]["title"], meter["items"][1]["title"])
         self.panel.handle("ui.action", {"action_id": "quota_page", "payload": {"delta": 1}})
         card = next(n for n in self.root() if n.get("key") == "quota-card-other")
         self.assertEqual([(item["value_label"], item["color"]) for item in card["children"][1]["items"]],
-                         [("92%", "$accent"), ("0%", "$status.error")])
+                         [("0%", "$status.error")])
 
     def tab(self):
         frames = [f for f in self.frames() if f["params"].get("slot") == "command_tab"]
@@ -234,7 +240,7 @@ class UsagePanelTests(unittest.TestCase):
         self.panel.handle("ui.action", next(n for n in nodes if n.get("label") == "查看存量历史累计"))
         nodes = self.tab()
         self.assertTrue(any(n.get("value") == "50" for n in nodes))
-        self.assertTrue(any(n.get("label") == "项目甲" for n in nodes))
+        self.assertTrue(any("项目甲" in str(n.get("value")) for n in nodes))
         self.panel.handle("ui.slot_state", dict(visible, visible=False))
         self.panel.handle("core.usage_updated", {"session_id": "old", "usage": {"session_total": {"total_tokens": 72}}})
         self.assertEqual(self.frames(), [])
@@ -293,7 +299,7 @@ class UsagePanelTests(unittest.TestCase):
         self.assertFalse(self.panel.refresh_requests)
         frames = self.frames()
         self.assertTrue(any(f.get("event") == "app.toast" for f in frames))
-        buttons = frames[-1]["params"]["root"]["children"][0]["children"]
+        buttons = list(self.walk(frames[-1]["params"]["root"]))
         self.assertFalse(next(n for n in buttons if n.get("action_id") == "refresh_accounts")["disabled"])
 
     def test_double_delivery_metrics_replay_and_paging(self):
@@ -312,7 +318,7 @@ class UsagePanelTests(unittest.TestCase):
         nodes = self.tab()
         self.assertEqual(sum(n.get("action_id") == "analysis_session" for n in nodes), 20)
         daily_bar = next(n for n in nodes if n.get("key") == "analysis-daily-bar")
-        self.assertEqual(len(daily_bar["groups"]), 14)
+        self.assertEqual(len(daily_bar["groups"]), 7)
         for section in ("ranking", "daily"):
             self.panel.handle("ui.action", next(n for n in nodes if n.get("label") == "下一页"
                                                 and n["payload"]["section"] == section))
@@ -858,11 +864,12 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         pop_root = next(f["params"]["root"] for f in frames if f["event"] == "ui.render")
         pop_nodes = validate_tree(pop_root, self)
         self.assertFalse(any(n["kind"] == "scroll" for n in pop_nodes))
-        self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "ring" for n in pop_nodes))
+        self.assertEqual(next(n["selected"] for n in pop_nodes if n["kind"] == "segmented"), "quota")
+        self.assertIn("runner:alpha", str(pop_root))
         self.assertTrue(any(n.get("node_style", {}).get("inner_highlight") is True for n in pop_nodes))
         self.assertTrue(any(n.get("node_style", {}).get("elevation") == "card" for n in pop_nodes))
         self.assertTrue(any(n.get("node_style", {}).get("hover") for n in pop_nodes))
-        self.assertTrue(any(n.get("label") == "打开会话用量分析" for n in pop_nodes))
+        self.assertNotIn("open_analytics", str(pop_nodes))
 
         # 切换到 quota 分页验证 meter
         self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "quota"}})
@@ -910,15 +917,16 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         meter = next(n for n in rp_nodes if n["kind"] == "chart" and n["variant"] == "meter")
         self.assertEqual(meter["items"][0]["color"], "$status.warning")
 
-        # 从 right_panel 打开全宽分析标签页会关闭 right_panel 并打开 command_tab
-        self.panel.handle("ui.action", {"action_id": "open_analytics", "slot": "right_panel"})
-        frames = self.frames()
-        self.assertEqual(frames[0], {"event": "ui.set_right_panel", "params": {"open": False}})
-        self.assertEqual(frames[1]["event"], "ui.set_command_tab")
-        tab_root = frames[2]["params"]["root"]
-        tab_nodes = validate_tree(tab_root, self)
-        variants = {n["variant"] for n in tab_nodes if n["kind"] == "chart"}
-        self.assertEqual(variants, {"ring", "sparkline", "bar", "meter"})
+        self.assertNotIn("maximize-2", str(panel_root))
+        self.assertNotIn("open_analytics", str(panel_root))
+        self.panel.handle("ui.surface_changed", {"entry_id": "usage_summary", "mode": "tab", "visible": True})
+        frame, = self.frames()
+        tab_nodes = validate_tree(frame["params"]["root"], self)
+        self.assertEqual({n["variant"] for n in tab_nodes if n["kind"] == "chart"},
+                         {"ring", "sparkline", "bar", "meter"})
+        self.assertEqual([n["label"] for n in tab_nodes if n["kind"] == "stat"],
+                         ["总 Token", "未命中输入", "缓存命中率", "输出与推理 Token"])
+        self.assertTrue(any(n.get("key") == "analysis-breakdown" and n["variant"] == "meter" for n in tab_nodes))
 
         # 关闭 right_panel 动作
         self.panel.handle("ui.action", {"action_id": "close_right_panel", "slot": "right_panel"})
@@ -970,69 +978,138 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         }
         self.assertEqual(rendered_slots, {"popover", "right_panel", "command_tab"})
 
-    def test_card_quota_paginates_six_windows_and_keeps_footer_button(self):
+    def test_runner_selection_three_windows_and_folded_history(self):
         self.panel.runners["beta"] = {"id": "beta", "display_name": "Beta", "available": True}
-        self.panel.accounts["alpha"] = {
-            "runner_id": "alpha", "state": "ok", "plan": {"label": "Pro"},
-            "limits": [
-                {"id": f"a-{i}", "label": f"Alpha-{i}", "window_minutes": 300, "used_percent": 10 + i * 10}
-                for i in range(3)
-            ],
-        }
-        self.panel.accounts["beta"] = {
-            "runner_id": "beta", "state": "ok", "plan": {"label": "Team"},
-            "limits": [
-                {"id": f"b-{i}", "label": f"Beta-{i}", "window_minutes": 10080, "used_percent": 20 + i * 15}
-                for i in range(3)
-            ],
-        }
+        for runner in ("alpha", "beta"):
+            self.panel.accounts[runner] = dict(runner_id=runner, state="ok", plan=dict(label="Pro"), limits=[
+                dict(id=f"{runner}-{i}", label=f"{runner}-{i}", used_percent=65 + i * 10) for i in range(3)
+            ])
+        self.panel.handle("app.focus_changed", focus("s1", ("alpha", "beta")))
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": True})
-        self.frames()
-        self.panel.handle("ui.action", {"action_id": "set_page", "payload": {"value": "quota"}})
-        seen = []
-        for page in range(1, 4):
-            if page > 1:
-                self.panel.handle("ui.action", {"action_id": "quota_page", "payload": {"delta": 1}})
-            root = next(f["params"]["root"] for f in self.frames()
-                        if f.get("event") == "ui.render" and f["params"]["slot"] == "popover")
-            nodes = validate_tree(root, self)
-            header, tabs, *groups, pager, footer = root["children"]
-            self.assertEqual(len(tabs["options"]), 4)
-            self.assertEqual(len(groups), 2 if page == 2 else 1)
-            items = [item for n in nodes if n.get("variant") == "meter" for item in n["items"]]
-            self.assertEqual(len(items), 2)
-            self.assertTrue(all(item["reset"] for item in items))
-            seen.extend(item["title"] for item in items)
-            self.assertEqual(pager["key"], "quota-pagination")
-            prev, _, info, _, nxt = pager["children"]
-            self.assertEqual(info["value"], f"{page} / 3 页 · 6 项额度")
-            self.assertEqual((prev["disabled"], nxt["disabled"]), (page == 1, page == 3))
-            self.assertEqual(footer["action_id"], "open_analytics")
-            self.assertEqual(footer["label"], "打开会话用量分析")
-            for control in (pager, footer):
-                self.assertEqual(control["node_style"]["flex_shrink"], 0)
-            # 按顶栏、分段控件、翻页栏、按钮及带重置说明的 meter 估算紧凑布局高度。
-            height = 24 + 32 + 30 + 24 + root["node_style"]["gap"] * (len(root["children"]) - 1)
-            for group in groups:
-                style = group["node_style"]
-                meter = group["children"][1]
-                count = len(meter["items"])
-                height += 22 + style["gap"] + 2 * (style["padding"][0] + style["border_width"])
-                height += 56 * count + meter["node_style"]["gap"] * (count - 1)
-            self.assertLessEqual(height, 340)
 
-        # panel 态仍一次性展示全部 6 个额度窗口。
+        def tree(slot):
+            root, = [f["params"]["root"] for f in self.frames() if f.get("event") == "ui.render"
+                     and f["params"]["slot"] == slot]
+            return validate_tree(root, self)
+
+        nodes = tree("popover")
+        self.assertNotIn("quota_page", str(nodes))
+        self.assertNotIn("maximize-2", str(nodes))
+        self.assertEqual([n["size"] for n in nodes if n["kind"] == "dot"], [6, 6])
+        self.assertCountEqual([n["name"] for n in nodes if n["kind"] == "icon" and n["name"].startswith("runner:")],
+                         ["runner:alpha", "runner:beta"])
+        self.assertEqual(len(next(n["items"] for n in nodes if n.get("variant") == "meter")), 3)
+        summary = next(n for n in nodes if n.get("height") == 31)
+        self.assertIn("最低剩余 15%", str(summary))
+        self.panel.handle("ui.action", summary)
+        nodes = tree("popover")
+        self.assertIn("quota-meter-beta", str(nodes))
+        self.assertNotIn("quota-card-alpha", str(nodes))
+        self.panel.handle("ui.action", next(n for n in nodes if n.get("payload") == {"runner": ""}))
+        self.assertIn("quota-meter-alpha", str(tree("popover")))
+
         self.panel.handle("ui.slot_state", {"slot": "right_panel", "visible": True})
-        panel_root = next(f["params"]["root"] for f in self.frames()
-                          if f.get("event") == "ui.render" and f["params"]["slot"] == "right_panel")
-        panel_nodes = validate_tree(panel_root, self)
-        panel_items = [item for n in panel_nodes if n.get("kind") == "chart" and n.get("variant") == "meter"
-                       for item in n["items"]]
-        self.assertEqual(len(panel_items), 6)
-        self.assertEqual(seen, [item["title"] for item in panel_items])
-        self.panel.handle("ui.action", {"action_id": "open_analytics", "slot": "right_panel"})
-        tab_root = next(f["params"]["root"] for f in self.frames()
-                        if f.get("event") == "ui.render" and f["params"]["slot"] == "command_tab")
-        tab_items = [item for n in validate_tree(tab_root, self) if n.get("variant") == "meter"
-                     for item in n["items"]]
-        self.assertCountEqual(seen, [item["title"] for item in tab_items])
+        nodes = tree("right_panel")
+        self.assertEqual(sum(n.get("variant") == "meter" for n in nodes), 6)
+        self.panel.handle("ui.action", next(n for n in nodes if n.get("action_id") == "fold_runner"))
+        nodes = tree("right_panel")
+        self.assertEqual(sum(n.get("variant") == "meter" for n in nodes), 3)
+        self.panel.handle("ui.action", dict(action_id="panel_days", payload=dict(value="14")))
+        self.assertEqual(next(n["selected"] for n in tree("right_panel") if n.get("key") == "panel_days"), "14")
+        self.assertEqual(self.panel.folded, {"alpha"})
+        self.panel.handle("ui.slot_state", {"slot": "command_tab", "visible": True})
+        nodes = tree("command_tab")
+        self.assertEqual(sum(n.get("key", "").startswith("analysis-meter-") for n in nodes), 6)
+        self.assertIn("采样不足", str(nodes))
+        self.assertIn("runner:alpha", str(next(n for n in nodes if n.get("action_id") == "analysis_session")))
+
+    def test_signal_scope_inclusive_thresholds_and_clearing(self):
+        self.panel.handle("app.focus_changed", focus(None, ("alpha",)))
+        self.frames()
+        for used, expected in [(80, "warning"), (95, "danger"), (70, None)]:
+            self.panel.handle("core.account_updated", {"account": dict(
+                runner_id="alpha", state="ok", limits=[dict(label="测试", used_percent=used)])})
+            badge, = [f["params"] for f in self.frames() if f.get("event") == "ui.set_badge"]
+            self.assertEqual((badge["target"], badge["action_id"]), ("header", "usage_summary"))
+            self.assertEqual(badge["dot"], bool(expected))
+            self.assertEqual(badge.get("tone"), expected)
+            if expected:
+                self.assertIn(f"{100-used}%", badge["tooltip"])
+        self.panel.handle("core.account_updated", {"account": dict(
+            runner_id="outside", state="ok", limits=[dict(label="测试", reached=True)])})
+        self.assertNotIn("ui.set_badge", str(self.frames()))
+        self.panel.handle("app.focus_changed", focus(None, ("outside",)))
+        self.assertIn("danger", str(self.frames()))
+        self.panel.handle("core.account_updated", {"account": dict(runner_id="outside", state="signed_out")})
+        self.assertFalse(next(f["params"]["dot"] for f in self.frames() if f.get("event") == "ui.set_badge"))
+
+    def test_workspace_heat_prioritizes_running_and_paginates_all_sections(self):
+        for i in range(6):
+            data = session(f"recent{i}", "alpha", 20+i)
+            data.update(workspace_id="w1", updated_at_ms=i, title=f"工作项{i}", status="running" if not i else "idle")
+            data["usage"].update(last_turn=dict(input_tokens=100, cached_input_tokens=i),
+                                 last_turn_metrics=dict(output_tps=i, ttft_ms=30+i))
+            self.panel.handle("core.session_updated", {"session": data})
+        self.panel.handle("app.focus_changed", dict(focus(), workspace_id="w1"))
+        self.panel.handle("ui.slot_state", dict(slot="popover", visible=True))
+        self.frames()
+        for section in ("context", "cache", "perf"):
+            self.panel.handle("ui.action", dict(action_id="set_page", payload=dict(value=section)))
+            root = next(f["params"]["root"] for f in self.frames() if f.get("event") == "ui.render")
+            nodes = validate_tree(root, self)
+            self.assertIn("1/2", str(root["children"][0]))
+            links = [n["payload"]["session_id"] for n in nodes if n.get("action_id") == "analysis_session"]
+            self.assertEqual(len(links), 4)
+            self.assertEqual(links[:2], ["recent0", "s1"])
+            self.panel.handle("ui.action", dict(action_id="heat_page", payload=dict(delta=1)))
+            root = self.frames()[-1]["params"]["root"]
+            self.assertIn("2/2", str(root["children"][0]))
+        self.panel.handle("app.focus_changed", focus())
+        self.assertIn("当前工作区暂无相关会话采样", str(self.frames()))
+
+    def test_panel_window_deltas_reset_and_sample_age(self):
+        now = int(usage.time.time() * 1000)
+        account = dict(runner_id="beta", state="ok", plan=dict(id="test", label="Pro"))
+        for age, used in [(3, 15), (2, 30), (0, 55)]:
+            self.panel.handle("core.account_updated", {"account": dict(
+                account, updated_at_ms=now-age*DAY,
+                limits=[dict(id="monthly", label="月额度", window_minutes=43200, used_percent=used)])})
+        self.panel.handle("app.focus_changed", focus(None, ("beta",)))
+        self.panel.handle("ui.slot_state", dict(slot="right_panel", visible=True))
+        self.assertIn("85% → 45%（-40 个百分点）", str(self.frames()))
+        self.panel.handle("ui.action", dict(action_id="panel_days", payload=dict(value="1")))
+        self.assertIn("采样不足", str(self.frames()))
+        self.panel.handle("ui.action", dict(action_id="panel_days", payload=dict(value="7")))
+        self.frames()
+        self.panel.handle("core.account_updated", {"account": dict(
+            account, updated_at_ms=now, limits=[dict(id="monthly", label="月额度", window_minutes=43200, used_percent=1)])})
+        self.assertIn("已重置 · 不可比", str(self.frames()))
+
+    def test_clear_filters_keeps_analysis_window_and_cache_counts(self):
+        self.panel.handle("ui.slot_state", dict(slot="command_tab", visible=True))
+        self.frames()
+        for key, value in [("days", "14"), ("source", "bot"), ("workspace", "missing"), ("runner", "other")]:
+            self.panel.handle("ui.action", dict(action_id="analysis_"+key, payload=dict(value=value)))
+        self.assertIn("当前条件下没有用量记录", str(self.frames()[-1]))
+        self.panel.handle("ui.action", dict(action_id="analysis_clear"))
+        root = self.frames()[-1]["params"]["root"]
+        nodes = validate_tree(root, self)
+        self.assertEqual(self.panel.analysis.days, 14)
+        self.assertIn("runner:alpha", str(nodes))
+        rows = next(n["items"] for n in nodes if n["kind"] == "key_value")
+        self.assertEqual([r["value"] for r in rows[:2]], ["8k", "2k"])
+        bar = next(n for n in nodes if n.get("key") == "analysis-daily-bar")
+        self.assertEqual(len(bar["groups"]), 7)
+        self.assertEqual(bar["groups"][-1]["series"][0]["value"], 11500)
+
+    def test_refresh_failure_and_recovery_update_active_footer(self):
+        self.panel.handle("ui.slot_state", dict(slot="popover", visible=True))
+        self.frames()
+        self.panel.handle("ui.action", dict(action_id="refresh_accounts"))
+        request = next(f for f in self.frames() if f.get("method") == "core.refresh_account")
+        self.panel.handle_reply(dict(id=request["id"], ok=False))
+        frames = self.frames()
+        self.assertIn("额度 刷新失败", str(frames))
+        self.assertIn("无法获取套餐额度，请稍后刷新", str(frames))
+        self.panel.handle("core.account_updated", dict(account=self.panel.accounts["alpha"]))
+        self.assertIn("额度 65%", str(self.frames()))

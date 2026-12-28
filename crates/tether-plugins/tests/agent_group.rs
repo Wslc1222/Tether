@@ -3861,6 +3861,47 @@ async fn bot_manages_group_topics_and_members_and_filters_live_activity() {
     assert_eq!(removed["member_id"], added["member"]["id"]);
     assert_eq!(removed["removed"], true);
 
+    let lead_prompt = group
+        .tool(
+            Bots,
+            "post_group_message",
+            json!({"group_id":gid,"content":"@成员 A 同步准备状态"}),
+        )
+        .await;
+    assert_eq!(lead_prompt["dispatches"][0]["delivery"], "started");
+    let lead_turn = group.next_turn("成员 A").await;
+    lead_turn.delta("已就绪，等待发布检查");
+    lead_turn.complete();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let unread = loop {
+        let found = group
+            .tool(Bots, "list_groups", json!({"only_unread":true}))
+            .await;
+        if found["groups"].as_array().is_some_and(|rows| !rows.is_empty()) {
+            break found;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Lead 发言后未产生未读");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(unread["groups"][0]["id"], *gid);
+    assert_eq!(unread["groups"][0]["unread_count"], 1);
+    assert_eq!(unread["groups"][0]["has_attention"], true);
+    let attention = group
+        .tool(Bots, "list_groups", json!({"only_attention":true}))
+        .await;
+    assert_eq!(attention["groups"][0]["id"], *gid);
+    assert_eq!(attention["groups"][0]["unread_count"], 1);
+    assert_eq!(
+        group
+            .tool(
+                Bots,
+                "mark_topic_read",
+                json!({"group_id":gid,"topic_id":tid}),
+            )
+            .await["unread_count"],
+        0
+    );
+
     let post = group
         .tool(
             Bots,
@@ -3869,16 +3910,19 @@ async fn bot_manages_group_topics_and_members_and_filters_live_activity() {
         )
         .await;
     let turn = group.next_turn("成员 A").await;
+    assert_eq!(
+        group
+            .tool(Bots, "list_groups", json!({"only_unread":true}))
+            .await["groups"],
+        json!([])
+    );
     let active = group
-        .tool(
-            Bots,
-            "list_groups",
-            json!({"only_unread":true,"only_active":true,"only_attention":true}),
-        )
+        .tool(Bots, "list_groups", json!({"only_active":true}))
         .await;
     let row = &active["groups"][0];
     assert_eq!(row["id"], *gid);
-    assert_eq!(row["has_attention"], true);
+    assert_eq!(row["unread_count"], 0);
+    assert_eq!(row["has_attention"], false);
     assert_eq!(row["active_topic_count"], 1);
     assert_eq!(row["running_count"], 1);
     assert_eq!(row["queued_count"], 0);
