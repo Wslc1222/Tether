@@ -10,6 +10,8 @@ const assert = require("node:assert/strict");
 class Element {
   constructor(tag) {
     this.tag=tag;
+    this.offsetWidth=25;
+    this.clientWidth=720;
     this.style={setProperty(name,value){this[name]=value;}};
     this.dataset={};
     this.childNodes=[];
@@ -550,20 +552,32 @@ vm.runInContext(`
   assert.equal(sent.at(-1).type,"close");
   assert.equal(sent.at(-1).discard,true);
 
-  const bar=$("#toolbar"), filter=el("input",null,"filter"), pager=el("div",null,"pager");
+  const originalEditor=editor;
+  readingScale.lastChild.onclick();
+  assert.equal(canvas.style["--scale"],1.1);
+  assert.equal(findAction.parentNode,menu);
+  assert.ok(document.body.classes.has("is-panel"));
+  deliver({type:"layout",scope:fresh.scope,slot:"command_tab",slot_op_id:10});
+  assert.ok(document.body.classes.has("is-tab") && !aside.hidden);
+  assert.equal(editor,originalEditor);
+  assert.equal(editor.selectionStart,7);
+  assert.equal(findAction.parentNode,actions);
+  percentage.onclick();
+  assert.equal(canvas.style["--scale"],1);
+  const bar=$("main"), filter=el("input",null,"filter"), pager=el("div",null,"pager");
   filter.value="active"; filter.offsetWidth=94; pager.offsetWidth=146;
   tools.replaceChildren(filter,pager);
-  bar.clientWidth=240;
+  bar.clientWidth=230;
   toolbar();
   assert.equal(filter.parentNode,menu);
   assert.equal(pager.parentNode,tools);
-  assert.equal(slotAction.parentNode,menu);
+  assert.equal(findAction.parentNode,menu);
   bar.clientWidth=720;
   arrange();
   assert.equal(filter.parentNode,tools);
   assert.equal(filter.value,"active");
   assert.equal(findAction.parentNode,actions);
-  delete bar.clientWidth;
+
 }
 `,context);
 
@@ -621,6 +635,7 @@ const markup=fs.readFileSync(path.resolve(__dirname,"../web/index.html"),"utf8")
 const shell=markup.indexOf('class="fp-canvas-shell"');
 assert.ok(markup.indexOf('id="warning"')<shell && shell<markup.indexOf('id="find"'));
 assert.ok(markup.indexOf('id="find"')<markup.indexOf('id="canvas"'));
+assert.doesNotMatch(fs.readFileSync(path.resolve(__dirname,"../web/index.html"),"utf8"),/id="slot"/);
 const css=fs.readFileSync(path.resolve(__dirname,"../web/style.css"),"utf8");
 for(const token of [
   "--tether-accent","--tether-accent-fg","--tether-accent-text",

@@ -133,7 +133,8 @@
     {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["scope"], "properties": {"scope": {"const": "view_local"}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_view"}}}}},
     {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "card"}}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "popover"}}}}},
     {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "panel"}}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}},
-    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "tab"}}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "command_tab"}}}}},
+    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["surfaces"], "properties": {"surfaces": {"contains": {"const": "tab"}}, "fullscreen_mode": {"const": "command_tab"}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "command_tab"}}}}},
+    {"if": {"required": ["entries"], "properties": {"entries": {"required": ["header_actions"], "properties": {"header_actions": {"contains": {"required": ["fullscreen_mode"], "properties": {"fullscreen_mode": {"const": "modal_full"}}}}}}}}, "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "modal"}}}}},
     {
       "if": {"required": ["right_panel_width"]},
       "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}
@@ -344,6 +345,8 @@
         "mode": {"enum": ["action", "popover"]},
         "placement": {"enum": ["context","system"],"default":"context"},
         "scope": {"enum": ["view_local","context","global"]},
+        "auto_dock": {"type":"boolean","default":true,"description":"仅控制业务浮卡在宽窗下自动打开，手动打开仍可停靠。"},
+        "fullscreen_mode": {"enum":["command_tab","modal_full"],"default":"command_tab"},
         "views": {"type":"array","items":{"type":"string","pattern":"\\S"},"uniqueItems":true},
         "surfaces": {"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["card","panel","tab"]}},
         "requires": {"type": "array", "items": {"enum": ["workspace", "session", "runners"]}, "uniqueItems": true}
@@ -352,6 +355,7 @@
       "if": {"required": ["placement"], "properties": {"placement": {"const": "system"}}},
       "then": {"properties": {"requires": false, "surfaces":{"items":{"const":"card"}}}},
       "allOf": [
+        {"if":{"required":["fullscreen_mode"],"properties":{"fullscreen_mode":{"const":"modal_full"}}},"then":{"required":["scope","surfaces"],"properties":{"scope":{"const":"view_local"},"surfaces":{"contains":{"const":"tab"}}}}},
         {"if":{"required":["scope"],"properties":{"scope":{"const":"global"}}},"then":{"required":["placement"],"properties":{"placement":{"const":"system"}}}},
         {"if":{"properties":{"mode":{"const":"popover"}}},"then":{"properties":{"surfaces":{"contains":{"const":"card"}}}}}
       ],

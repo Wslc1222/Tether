@@ -94,3 +94,27 @@ def save(root, path, content, expected):
             os.replace(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
+
+
+def recent_files(root, hidden):
+    # 与目录搜索共用排除规则。限制扫描量，浮卡与草稿同步共用事件循环。
+    stack = [root]
+    modified = []
+    budget = 4000
+    while stack and budget:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not budget:
+                        break
+                    budget -= 1
+                    if entry.name in IGNORE or (not hidden and entry.name.startswith(".")) or entry.is_symlink():
+                        continue
+                    if entry.is_dir():
+                        stack.append(entry.path)
+                    elif entry.is_file():
+                        modified.append((entry.stat().st_mtime_ns, Path(entry.path)))
+        except OSError:
+            continue
+    return [path for _, path in sorted(modified, reverse=True)[:12]]

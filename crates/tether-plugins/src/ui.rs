@@ -128,7 +128,12 @@ impl SurfaceMode {
     }
 
     pub fn kind(self) -> &'static str {
+        self.kind_in(self.slot())
+    }
+
+    pub fn kind_in(self, slot: PluginSlot) -> &'static str {
         match self {
+            Self::Tab if slot == PluginSlot::Modal => "modal",
             Self::Card => "popover",
             Self::Panel => "right_panel",
             Self::Tab => "command_tab",

@@ -959,7 +959,12 @@ pub(super) async fn dispatch_shared(
             let mode = request
                 .mode
                 .unwrap_or_else(|| entry.surface_modes(&ctx.manifest.slots)[0]);
-            ctx.surface_event(method, mode.kind(), json!(request)).await
+            ctx.surface_event(
+                method,
+                mode.kind_in(entry.surface_slot(mode)),
+                json!(request),
+            )
+            .await
         }
         "ui.set_command_tab" if !ctx.manifest.slots.contains(&PluginSlot::CommandTab) => {
             Err(RpcError::new("forbidden", "插件未声明 command_tab 槽位"))

@@ -111,7 +111,17 @@ enum Edge {
         plugin: String,
         entry: String,
         from: tether_plugins::SurfaceMode,
+        to: tether_plugins::SurfaceMode,
     },
+}
+
+// 仅 ui.set_surface 升格时存在，普通全尺寸弹窗没有入口或回退形态。
+struct PromotedModal {
+    entry: String,
+    view: View,
+    from: Option<tether_plugins::SurfaceMode>,
+    inspector: bool,
+    scan: u64,
 }
 
 struct ShellDrag {
@@ -119,6 +129,7 @@ struct ShellDrag {
     start: Point<Pixels>,
     initial: f32,
     delta: f32,
+    double_click: bool,
 }
 
 impl ShellDrag {
@@ -131,6 +142,14 @@ impl ShellDrag {
                 ..
             } => (position.y - self.start.y).into(),
             Edge::Morph { .. } => (self.start.y - position.y).into(),
+        }
+    }
+
+    fn update(&mut self, position: Point<Pixels>) {
+        self.delta = self.raw(position);
+        // 与 GPUI 的拖动起始距离一致。连击的第二次按下仍可开始一次正常拖动。
+        if self.double_click && (position - self.start).magnitude() > 2. {
+            self.double_click = false;
         }
     }
 
@@ -414,6 +433,7 @@ pub(crate) struct TetherWindow {
     show_sessions_in_sidebar: bool,
     sidebar_width: f32,
     shell_drag: Option<ShellDrag>,
+    promoted_modal: Option<PromotedModal>,
     surface_morph: motion::SurfaceMorph,
     web_drag_handles: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     collapsed_sidebars: HashSet<View>,
@@ -774,6 +794,7 @@ impl TetherWindow {
             show_sessions_in_sidebar: false,
             sidebar_width: SIDEBAR_WIDTH - GAP,
             shell_drag: None,
+            promoted_modal: None,
             surface_morph: Default::default(),
             web_drag_handles: Default::default(),
             collapsed_sidebars: HashSet::new(),
@@ -1288,6 +1309,7 @@ impl TetherWindow {
     fn change_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
         if view != self.view {
             self.shell_drag = None;
+            self.promoted_modal = None;
             self.close_plugin_modal(_window, cx);
         }
         #[cfg(target_os = "macos")]
@@ -1424,9 +1446,23 @@ impl TetherWindow {
                 "拖动调整右栏宽度，双击复原",
             ),
             Edge::Morph {
-                from: tether_plugins::SurfaceMode::Card,
+                plugin,
+                entry,
+                to: tether_plugins::SurfaceMode::Tab,
                 ..
-            } => ("surface-grip", 0., "向下拖动展开为右侧区块"),
+            } => (
+                "surface-grip",
+                0.,
+                if self.entry_expands_in_modal(plugin, entry) {
+                    "向下拖动或双击在当前视图全屏查看"
+                } else {
+                    "向下拖动或双击移至标签栏"
+                },
+            ),
+            Edge::Morph {
+                to: tether_plugins::SurfaceMode::Panel,
+                ..
+            } => ("surface-grip", 0., "向下拖动或双击展开为右侧区块"),
             Edge::Morph { .. } => ("surface-grip", 0., "向上拖动收折为悬浮小卡片"),
         };
         let vertical = matches!(edge, Edge::Morph { .. });
@@ -1440,6 +1476,8 @@ impl TetherWindow {
         let grip = p.text_secondary.opacity(0.32);
         let color = if stretching {
             p.accent
+        } else if vertical && p.is_dark {
+            p.text_secondary.opacity(0.38)
         } else if vertical {
             p.control_border
         } else if active.is_some() {
@@ -1495,6 +1533,7 @@ impl TetherWindow {
                     view.shell_drag = Some(ShellDrag {
                         edge: edge.clone(),
                         start: event.position,
+                        double_click: event.click_count == 2,
                         initial: width,
                         delta: 0.,
                     });
@@ -2070,7 +2109,7 @@ impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let loop_clock = motion::LoopClock::begin_frame(window, cx);
         self.clear_closing_toast_if_reduced(cx);
-        self.validate_right_surface(cx);
+        self.validate_right_surface(window, cx);
         if self
             .shell_drag
             .as_ref()
@@ -2167,9 +2206,10 @@ impl Render for TetherWindow {
         let card_docked = self.plugins.right.popover.is_some()
             && Self::popover_can_dock(window, self.left_chrome_width());
         let viewport = window.viewport_size();
+        let fused_panel = self.fused_panel();
         let mut target = motion::Geometry {
             outside: panel_share,
-            radius: 19.,
+            radius: if fused_panel { 16. } else { 19. },
             ..Default::default()
         };
         if show_panel {
@@ -2178,6 +2218,9 @@ impl Render for TetherWindow {
                 point(viewport.width - panel_width - px(GAP), top),
                 size(panel_width, viewport.height - top - px(GAP)),
             );
+        } else if self.promoted_modal.is_some() {
+            target.bounds = motion::full_modal_bounds(viewport);
+            target.radius = palette::RADIUS_DIALOG.into();
         } else if self.plugins.right.popover.is_some() {
             let width = px(plugin::BUSINESS_POPOVER_WIDTH).min(viewport.width - px(24.));
             let inset = px(2. * GAP + 1.);
@@ -2204,7 +2247,7 @@ impl Render for TetherWindow {
         }
         self.surface_morph.sample(target);
         // 同屏恢复的持久右栏及其手柄使用自己的目标尺寸，只有正文占位随升格过渡。
-        if tracking_tab {
+        if tracking_tab && show_panel {
             self.surface_morph.geometry.bounds = target.bounds;
         }
         let morphing = self.surface_morph.active();
@@ -2239,7 +2282,11 @@ impl Render for TetherWindow {
                 })
                 .overflow_hidden()
                 .h_full()
-                .bg(palette.island_bg);
+                .bg(if fused_panel {
+                    palette.tray_bg
+                } else {
+                    palette.island_bg
+                });
             let edge = show_panel.then(|| self.panel_edge(window, cx)).flatten();
             h_flex()
                 .relative()
@@ -2608,8 +2655,12 @@ impl Render for TetherWindow {
         let root = root
             .child({
                 let moved = cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
                     if let Some(drag) = view.shell_drag.as_mut() {
-                        drag.delta = drag.raw(event.position);
+                        drag.update(event.position);
+                        cx.stop_propagation();
                         cx.notify();
                     }
                 });
@@ -2701,10 +2752,28 @@ impl Render for TetherWindow {
             .as_ref()
             .filter(|drag| drag.armed())
             .map(|drag| {
-                let label = match drag.edge {
+                let label = match &drag.edge {
                     Edge::Sidebar => "松手收起侧栏",
-                    Edge::Panel { ref plugin, .. } if self.inspector_expands_in_modal(plugin) => {
-                        "← 松手在全宽窗口查看"
+                    Edge::Panel {
+                        plugin,
+                        tab: Some(entry),
+                        ..
+                    } if self.inspector_expands_in_modal(plugin)
+                        || self.entry_expands_in_modal(plugin, entry) =>
+                    {
+                        "松手在当前视图全屏查看"
+                    }
+                    Edge::Morph {
+                        plugin,
+                        entry,
+                        to: tether_plugins::SurfaceMode::Tab,
+                        ..
+                    } => {
+                        if self.entry_expands_in_modal(plugin, entry) {
+                            "松手在当前视图全屏查看"
+                        } else {
+                            "松手移至标签栏"
+                        }
                     }
                     Edge::Panel { .. } => "松手移至标签栏",
                     Edge::Morph {

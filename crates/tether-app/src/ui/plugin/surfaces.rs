@@ -125,6 +125,7 @@ impl TetherWindow {
                     .iter()
                     .filter(move |action| {
                         action.mode == HeaderActionMode::Popover
+                            && action.auto_dock != Some(false)
                             && !Self::overlay_only(action)
                             && self.context_action_allowed(card, action)
                     })
@@ -345,12 +346,32 @@ impl TetherWindow {
             || self.open_workspace_group_menu.is_some()
     }
 
+    fn active_tab_card_entry(&self) -> Option<(&str, &str)> {
+        if self.view != View::Command {
+            return None;
+        }
+        let id = self.plugins.active_command_tab.as_deref()?;
+        let entry = self.plugins.right.tab_entries.get(id)?;
+        let card = self.plugins.cards.get(id)?;
+        let action = card
+            .snapshot
+            .manifest
+            .entries
+            .header_actions
+            .iter()
+            .find(|a| &a.id == entry)?;
+        (action.surfaces.as_ref()?.contains(&SurfaceMode::Card)
+            && self.context_action_allowed(card, action))
+        .then_some((id, entry))
+    }
+
     pub(in crate::ui) fn plugin_header_actions(
         &self,
         placement: HeaderActionPlacement,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let system = placement == HeaderActionPlacement::System;
+        let tab_card = self.active_tab_card_entry();
         let buttons: Vec<_> = self
             .plugins
             .cards
@@ -411,14 +432,18 @@ impl TetherWindow {
                                 .surfaces
                                 .as_ref()
                                 .is_some_and(|modes| modes.contains(&SurfaceMode::Card));
-                        let selected = self.popover_layer(system).is_some_and(|popover| {
-                            popover.plugin_id == plugin && popover.action_id == id
-                        }) || (!system
-                            && self.right_surface().is_some_and(|s| {
-                                s.plugin_id == plugin && s.entry_id.as_ref() == Some(&id)
-                            }));
+                        let return_to_card =
+                            popover && !system && tab_card == Some((plugin.as_str(), id.as_str()));
+                        let selected = return_to_card
+                            || self.popover_layer(system).is_some_and(|popover| {
+                                popover.plugin_id == plugin && popover.action_id == id
+                            })
+                            || (!system
+                                && self.right_surface().is_some_and(|s| {
+                                    s.plugin_id == plugin && s.entry_id.as_ref() == Some(&id)
+                                }));
                         let sticky = action.surfaces.as_ref().and_then(|modes| {
-                            if system || !popover {
+                            if system || !popover || return_to_card {
                                 return None;
                             }
                             let preferred = self.right_surface().map(|s| s.mode).or_else(|| {
@@ -428,7 +453,9 @@ impl TetherWindow {
                                     .get(&self.view)
                                     .map(|s| s.preferred_mode)
                             })?;
-                            modes.contains(&preferred).then_some(preferred)
+                            modes
+                                .contains(&preferred)
+                                .then_some((preferred, action.surface_slot(preferred)))
                         });
                         let state = card.snapshot.header_badges.get(&id);
                         let header_badge = badge(state, cx).map(|badge| {
@@ -455,7 +482,7 @@ impl TetherWindow {
                             )
                             .accessibility_label(action.label.clone())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                if let Some(mode) = sticky {
+                                if let Some((mode, slot)) = sticky {
                                     let command = super::rpc::SurfaceCommand::Set(
                                         tether_plugins::SetSurfaceParams {
                                             entry_id: Some(id.clone()),
@@ -468,7 +495,7 @@ impl TetherWindow {
                                             &plugin,
                                             &id,
                                             Value::Null,
-                                            ("header_action", Some(mode.slot())),
+                                            ("header_action", Some(slot)),
                                             |_| {},
                                             cx,
                                         ),
@@ -522,17 +549,33 @@ impl TetherWindow {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let palette = Palette::current(cx);
+        // 标签占用会话区时，仅保留该入口已有的浮卡胶囊，不显示发送提示。
+        let tab = if self.plugins.active_command_tab.is_some() {
+            Some(self.active_tab_card_entry()?)
+        } else {
+            None
+        };
         let items: Vec<_> = self
             .plugins
             .cards
             .values()
-            .filter(|card| card.running() && card.snapshot.manifest.entries.composer_footer)
+            .filter(|card| {
+                card.running()
+                    && card.snapshot.manifest.entries.composer_footer
+                    && tab.is_none_or(|(id, _)| card.snapshot.manifest.id == id)
+            })
             .flat_map(|card| {
                 let manifest = &card.snapshot.manifest;
                 card.snapshot
                     .status_items
                     .iter()
                     .filter(move |item| {
+                        if let Some((_, entry)) = tab {
+                            return item
+                                .action_id
+                                .as_deref()
+                                .is_some_and(|id| id == entry || item.popover_trigger);
+                        }
                         manifest
                             .entries
                             .header_actions
@@ -644,7 +687,7 @@ impl TetherWindow {
         {
             available -= px(BUSINESS_POPOVER_WIDTH + GAP * 2.);
         }
-        let show_hint = available >= px(MIN_MAIN_WIDTH);
+        let show_hint = tab.is_none() && available >= px(MIN_MAIN_WIDTH);
         (show_hint || !items.is_empty()).then(|| {
             crate::ui::chat::composer::footer()
                 .id("composer-footer")
@@ -705,7 +748,7 @@ impl TetherWindow {
         plugin: &str,
         action: &str,
         popover: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !popover || self.toggle_plugin_popover(plugin, action, window, cx) {
@@ -724,7 +767,7 @@ impl TetherWindow {
         &mut self,
         plugin: &str,
         action_id: &str,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let system = self
@@ -750,6 +793,21 @@ impl TetherWindow {
                 self.dismiss_plugin_popover(cx);
             }
             return false;
+        }
+        // 顶栏和匹配入口的底栏胶囊都走 RPC 的迁移路径，避免浮卡叠在活动标签上。
+        if !system && self.active_tab_card_entry() == Some((plugin, action_id)) {
+            let command = super::rpc::SurfaceCommand::Set(tether_plugins::SetSurfaceParams {
+                entry_id: Some(action_id.into()),
+                mode: Some(SurfaceMode::Card),
+                open: true,
+            });
+            return match self.apply_surface(plugin, command, window, cx) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.toast(super::ToastKind::Warning, error.message, cx);
+                    false
+                }
+            };
         }
         self.open_plugin_popover(plugin, action_id, window, cx)
     }
@@ -900,11 +958,16 @@ impl TetherWindow {
         let progress = sample.progress;
         let viewport = window.viewport_size();
         let full = modal.size == ModalSize::Full;
+        let full_bounds = super::motion::full_modal_bounds(viewport);
+        let morphing = live
+            && self.promoted_modal.is_some()
+            && !self.panel_open()
+            && self.surface_morph.active();
         let width = match modal.size {
             ModalSize::Sm => px(420.),
             ModalSize::Md => px(540.),
             ModalSize::Lg => px(680.),
-            ModalSize::Full => (viewport.width * 0.9).min(px(1360.)),
+            ModalSize::Full => full_bounds.size.width,
         };
         let palette = Palette::current(cx);
         let workspace = self.plugin_markdown_workspace();
@@ -925,6 +988,11 @@ impl TetherWindow {
             window,
             cx,
         );
+        let content = content.or_else(|| {
+            self.surface_morph
+                .preview(&modal.plugin_id, PluginSlot::Modal)
+                .map(|root| super::surface_preview(root, cx))
+        });
         Some(
             deferred(
                 div()
@@ -956,13 +1024,16 @@ impl TetherWindow {
                             v_flex()
                                 .id("plugin-modal")
                                 .debug_selector(|| "plugin-modal".into())
+                                .when(live && self.promoted_modal.is_some(), |el| {
+                                    el.child(self.surface_morph.record(0.))
+                                })
                                 .role(Role::Dialog)
                                 .aria_label(modal.title.clone())
                                 .w(width)
                                 .max_w_full()
                                 .map(|el| {
                                     if full {
-                                        el.h(viewport.height * 0.88)
+                                        el.h(full_bounds.size.height)
                                     } else {
                                         el.max_h(viewport.height * 0.82)
                                     }
@@ -972,6 +1043,15 @@ impl TetherWindow {
                                 .bg(palette.surface_bg)
                                 .relative()
                                 .top(px(12. * (1. - progress)))
+                                .when(morphing, |el| {
+                                    let shell = self.surface_morph.geometry;
+                                    el.absolute()
+                                        .left(shell.bounds.left())
+                                        .top(shell.bounds.top())
+                                        .w(shell.bounds.size.width)
+                                        .h(shell.bounds.size.height)
+                                        .rounded(px(shell.radius))
+                                })
                                 .occlude()
                                 .child(
                                     h_flex()
@@ -1021,7 +1101,7 @@ impl TetherWindow {
                                         })
                                         .children(content),
                                 ),
-                            progress,
+                            if morphing { 1. } else { progress },
                         )
                         .map(|layer| {
                             if live {
@@ -1082,6 +1162,13 @@ impl TetherWindow {
     }
 
     pub(super) fn right_surface(&self) -> Option<SurfaceSelection> {
+        if let Some(source) = &self.promoted_modal {
+            return Some(SurfaceSelection {
+                plugin_id: self.plugins.modal.as_ref()?.plugin_id.clone(),
+                entry_id: Some(source.entry.clone()),
+                mode: SurfaceMode::Tab,
+            });
+        }
         let right = &self.plugins.right;
         if let Some(inspector) = &right.inspector {
             return Some(SurfaceSelection {
@@ -1188,7 +1275,11 @@ impl TetherWindow {
         }
     }
 
-    pub(in crate::ui) fn validate_right_surface(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn validate_right_surface(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let valid = |plugin: &str, entry: &str, mode| {
             self.plugins.cards.get(plugin).is_some_and(|c| {
                 let m = &c.snapshot.manifest;
@@ -1222,6 +1313,17 @@ impl TetherWindow {
             .system_popover
             .as_ref()
             .is_some_and(|p| !valid(&p.plugin_id, &p.action_id, SurfaceMode::Card));
+        if self.promoted_modal.as_ref().is_some_and(|source| {
+            self.view != source.view
+                || self
+                    .plugins
+                    .modal
+                    .as_ref()
+                    .is_none_or(|modal| !valid(&modal.plugin_id, &source.entry, SurfaceMode::Tab))
+        }) {
+            self.promoted_modal = None;
+            self.close_plugin_modal(window, cx);
+        }
         if invalid_panel {
             self.set_plugin_panel_open(false, cx);
         }
@@ -1348,7 +1450,7 @@ impl TetherWindow {
     pub(in crate::ui) fn auto_open_plugin_popover(
         &mut self,
         panel_visible: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.plugins.right.popover.as_ref().is_some_and(|p| {
@@ -1432,6 +1534,17 @@ impl TetherWindow {
             .then(|| entry.id.clone())
     }
 
+    pub(in crate::ui) fn entry_expands_in_modal(&self, plugin: &str, entry: &str) -> bool {
+        self.plugins.cards.get(plugin).is_some_and(|card| {
+            card.snapshot
+                .manifest
+                .entries
+                .header_actions
+                .iter()
+                .any(|a| a.id == entry && a.surface_slot(SurfaceMode::Tab) == PluginSlot::Modal)
+        })
+    }
+
     pub(in crate::ui) fn inspector_expands_in_modal(&self, plugin: &str) -> bool {
         self.view != View::Command
             && self
@@ -1445,6 +1558,14 @@ impl TetherWindow {
                 manifest.slots.contains(&PluginSlot::Modal)
                     && !manifest.webview_owns(PluginSlot::CommandTab)
             })
+    }
+
+    pub(in crate::ui) fn fused_panel(&self) -> bool {
+        self.plugins
+            .visible_panel_id()
+            .or(self.plugins.exiting_panel.as_deref())
+            .and_then(|id| self.plugins.cards.get(id))
+            .is_some_and(|c| !c.snapshot.manifest.panel_header)
     }
 
     pub(in crate::ui) fn panel_edge(
@@ -1476,21 +1597,26 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let active = self.right_surface().filter(|s| s.mode == mode)?;
-        let entry = self.promoted_entry(if mode == SurfaceMode::Panel {
-            SurfaceMode::Card
-        } else {
-            SurfaceMode::Panel
-        })?;
-        Some(self.edge_handle(
-            Edge::Morph {
-                plugin: active.plugin_id,
-                entry,
-                from: mode,
-            },
-            window,
-            cx,
-        ))
+        Some(self.edge_handle(self.morph_edge(mode)?, window, cx))
+    }
+
+    fn morph_edge(&self, from: SurfaceMode) -> Option<Edge> {
+        use SurfaceMode::{Card, Panel, Tab};
+        let active = self.right_surface().filter(|s| s.mode == from)?;
+        let targets: &[SurfaceMode] = match from {
+            Card => &[Panel, Tab],
+            Panel => &[Card],
+            Tab => return None,
+        };
+        let (entry, to) = targets
+            .iter()
+            .find_map(|&to| self.promoted_entry(to).map(|entry| (entry, to)))?;
+        Some(Edge::Morph {
+            plugin: active.plugin_id,
+            entry,
+            from,
+            to,
+        })
     }
 
     pub(in crate::ui) fn drag_valid(&self, edge: &Edge) -> bool {
@@ -1502,15 +1628,7 @@ impl TetherWindow {
                     && self.plugins.right_panel_available(plugin)
                     && tab == &self.promoted_entry(SurfaceMode::Tab)
             }
-            Edge::Morph {
-                plugin,
-                entry,
-                from,
-            } => {
-                self.right_surface().is_some_and(|s| {
-                    s.mode == *from && s.plugin_id == *plugin && s.entry_id.as_ref() == Some(entry)
-                }) && self.promoted_entry(*from).is_some()
-            }
+            Edge::Morph { from, .. } => self.morph_edge(*from).as_ref() == Some(edge),
         }
     }
 
@@ -1532,8 +1650,12 @@ impl TetherWindow {
         if !self.drag_valid(&drag.edge) {
             return;
         }
-        drag.delta = drag.raw(event.position);
-        let double = event.click_count == 2;
+        // 终止事件若丢了坐标，保留捕获阶段最后一次左键拖动的位移。
+        // 正常松手仍按最终落点计算，支持快速拖动及越过阈值后回撤。
+        if event.position != Point::default() {
+            drag.update(event.position);
+        }
+        let double = drag.double_click && event.click_count == 2;
         let armed = drag.armed();
         let width = drag.initial + drag.delta;
         let (plugin, entry, mode) = match drag.edge {
@@ -1559,7 +1681,9 @@ impl TetherWindow {
                     return;
                 }
                 let Some(key) = tab else { return };
-                if self.inspector_expands_in_modal(&plugin) {
+                if self.inspector_expands_in_modal(&plugin)
+                    && !self.entry_expands_in_modal(&plugin, &key)
+                {
                     match self.open_plugin_modal(plugin, None, ModalSize::Full, window, cx) {
                         Ok(()) => {
                             self.dismiss_visible_panel(cx);
@@ -1571,18 +1695,8 @@ impl TetherWindow {
                 (plugin, key, SurfaceMode::Tab)
             }
             Edge::Morph {
-                plugin,
-                entry,
-                from,
-            } if armed || double => (
-                plugin,
-                entry,
-                if from == SurfaceMode::Card {
-                    SurfaceMode::Panel
-                } else {
-                    SurfaceMode::Card
-                },
-            ),
+                plugin, entry, to, ..
+            } if armed || double => (plugin, entry, to),
             _ => return,
         };
         let command = super::rpc::SurfaceCommand::Set(tether_plugins::SetSurfaceParams {
@@ -1615,9 +1729,7 @@ impl TetherWindow {
             "plugin-popover"
         };
         let docked = !system && Self::popover_can_dock(window, self.left_chrome_width());
-        let progressive = !system
-            && (self.promoted_entry(SurfaceMode::Panel).is_some()
-                || self.promoted_entry(SurfaceMode::Tab).is_some());
+        let progressive = !system && self.morph_edge(SurfaceMode::Card).is_some();
         let sample = super::motion::presence(
             if system {
                 "plugin-system-popover-layer"
@@ -1718,7 +1830,11 @@ impl TetherWindow {
             .max_h(height)
             .overflow_hidden()
             .map(|el| crate::ui::raised(el, palette, 16., crate::ui::palette::Elevation::Raised))
-            .bg(palette.surface_bg)
+            .bg(if show_header {
+                palette.surface_bg
+            } else {
+                palette.tray_bg
+            })
             .when(!docked, |card| {
                 let viewport = Bounds::new(Point::default(), viewport);
                 super::motion::moving_surface(
@@ -2199,6 +2315,12 @@ impl TetherWindow {
             .when(!sidebar, |el| el.flex_1().min_w_0())
             .children(tab_toast)
             .child(content)
+            .when(slot == PluginSlot::CommandTab, |el| {
+                el.children(
+                    self.composer_footer(window, cx)
+                        .map(|footer| footer.px_3().mb_2()),
+                )
+            })
     }
 
     pub(in crate::ui) fn sync_plugin_visibility(&mut self, panel: bool) {

@@ -418,25 +418,30 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 可选的入口范围与形态字段保持协议版本 3。省略时沿用旧推导。
 
 - `scope = "view_local"` 需要 main_view，只有 `plugin:<本插件 ID>` 可见。`context` 允许指挥台和接受上下文工具的主视图。`global` 仅限系统入口，仍排除 Bot 网页。`views` 是精确视图名白名单，只能收窄范围，不能跳过 requires。
-- `surfaces` 是非空、无重复的形态列表。card、panel、tab 依次要求 popover、right_panel、command_tab 槽位。系统浮卡仅支持 card。popover 动作须包含 card。旧清单按入口模式和已有槽位推导。action 仍只派发动作，由插件决定是否打开。
+- `surfaces` 是非空、无重复的形态列表。默认 card、panel、tab 依次要求 popover、right_panel、command_tab 槽位。系统浮卡仅支持 card。popover 动作须包含 card。旧清单按入口模式和已有槽位推导。action 仍只派发动作，由插件决定是否打开。
+- 入口布尔字段 `auto_dock` 默认为 true，仅影响 placement 为 context 且支持 card 的浮卡。设为 false 后宽窗不自动展开，手动打开仍可停靠，系统浮卡不受影响。
+- 入口字段 `fullscreen_mode` 默认为 `"command_tab"`。设为 `"modal_full"` 时必须显式设置 `scope = "view_local"`，在 `surfaces` 中包含 `tab`，在 slots 中同时声明 `main_view` 和 `modal`。该入口的 tab 在原主视图使用全尺寸 modal，无需 command_tab。旧 `ui.set_command_tab` 仍须声明真实 command_tab。
+- 升格全屏时 `ui.surface_changed.mode` 和 `right_surface.mode` 为 `tab`，`ui.slot_state.slot`、内容渲染和动作来源槽位为 `modal`。桌面通过 Esc、遮罩、关闭按钮、`ui.set_modal` 或 `ui.set_surface` 关闭时恢复同一入口原有的 panel 或 card，直接打开则返回主视图。切换视图、入口失效、插件停用或退出时丢弃来源。普通 `ui.set_modal` 即使尺寸为 full 也不绑定入口。
 - `ui.set_surface({entry_id?, open, mode?})` 只操作调用方声明的入口，按形态筛选后仍有多个候选或无匹配时返回 `invalid_params`。缺省 mode 优先沿用当前形态，桌面其次使用本视图该入口的形态偏好，最后按声明顺序选择。重复打开同一目标幂等，关闭只影响匹配目标。旧的三个槽位控制方法继续可用。
 - `app.get_state.right_surface` 为 null 或 `{plugin_id,entry_id,mode,visible}`，没有关联入口的旧槽位 entry_id 为 null。检视器优先于持久辅栏，业务浮卡与当前标签按实际可见性投影。旧 popover 优先投影系统浮卡，关闭后显示业务浮卡。系统浮卡有独立触发区和覆盖层，Escape 在模态框之后、业务浮卡和面板之前处理。
 - `ui.surface_changed({entry_id,mode,visible})` 是单向通知，插件据此刷新内容，不应回调打开方法。桌面按入口变化通知进程和当前页面。远程按来源视口向进程和对应活跃网页通知，不向其他页面转发。共享进程应以入口和当前操作来源处理，不能据此推断其他视口已关闭。`ui.slot_state` 仍按所有视口首次挂载和最后卸载聚合。
-- 远程沿用 Desktop、Remote、Unknown 来源路由，按视口将 card、panel、tab 映射到 popover、right_panel、command_tab。迁移先关闭旧槽位再打开新槽位。`right_panel.mode` 保留 overlay / docked 布局语义。
+- 远程沿用 Desktop、Remote、Unknown 来源路由，按视口和入口映射物理槽位。`PluginRemoteSummary.entries.header_actions` 透传 auto_dock 和 fullscreen_mode。modal_full 升格向发起视口投递 `kind:"modal",params:{open:true,size:"full"}`，用 modal 回执可见性。迁移先关闭旧槽位再打开新槽位。`right_panel.mode` 保留 overlay / docked 布局语义。
 
 宽窗首次进入视图或恢复停靠条件时，宿主从满足业务焦点和宽度要求的动作中自动展开一张业务浮卡，并派发一次对应的 `ui.action`。优先恢复当前视图最近打开的动作，其次选择该插件主视图的私有浮卡，同优先级按插件 ID 和清单顺序选择。已有浮卡、右侧面板、插件弹窗或表单可见时暂停自动展开。
 
 指挥台激活任一插件 `command_tab` 时收起业务浮卡。活动插件标签页期间，跨视图返回指挥台或窗口拉宽均不自动恢复、展开或停靠业务浮卡，适用于同插件和其他插件。切回普通会话后恢复原自动停靠策略。系统浮卡仍独立控制。
 
+指挥台活动标签绑定的浮卡入口显式支持 `card` 时，再次点击同一高亮顶栏图标或调用 `ui.set_surface({open:true,mode:"card",entry_id})` 会退出活动标签并打开该入口的浮卡。由插件主视图升格时沿用原有来源返回规则。标签底部保留该插件匹配入口的状态胶囊和带 `popover_trigger: true` 的自定义胶囊，后者仍由插件响应动作并调用 `ui.set_popover` 或 `ui.set_surface`。
+
 主动关闭业务浮卡后，宿主保留该视图的动作偏好并暂停自动展开。再次显式打开业务浮卡会解除当前视图的暂停状态。从不可停靠变为可停靠时，宿主清除所有视图的关闭记录并重新选择浮卡。当前视图没有候选动作时，按导航栏、次级侧栏和 340px 浮卡计算阈值。
 
-显式声明 card 和 panel 的业务入口可通过底部把手下拉展开、上拉回缩，松手阈值为 56px，双击也可切换。每次切换都会重新检查入口资格。
+显式声明 surfaces 的业务浮卡通过底部把手下拉，优先展开 panel，缺少 panel 时直达 tab。panel 上拉回缩到 card。没有对应目标时隐藏把手。松手阈值为 56px，双击也可切换。每次切换都会重新检查入口资格。
 
-支持升格到 tab 的右侧面板左边缘拉过宽度上限 64px 后松手，默认打开指挥台标签并按原规则记录来源。非指挥台视图中的 Inspector 若声明了 `modal` 且 `command_tab` 未由 WebView 独占，松手后保留当前视图，收起 Inspector 并恢复有效的底层持久辅栏，在当前视图打开 `modal(full)`。插件通过 `ui.slot_state` 接收弹窗可见性，沿用原文档与草稿，不会收到新的 tab 升格通知。
+支持升格到 tab 的右侧面板左边缘拉过宽度上限 64px 后松手，默认打开指挥台标签并按原规则记录来源。modal_full 入口优先按上述原地全屏规则处理。其余非指挥台视图中的 Inspector 若声明了 `modal` 且 `command_tab` 未由 WebView 独占，松手后保留当前视图，收起 Inspector 并恢复有效的底层持久辅栏，在当前视图打开 `modal(full)`。插件通过 `ui.slot_state` 接收弹窗可见性，沿用原文档与草稿，不会收到新的 tab 升格通知。
 
 顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
 
-清单顶层 `popover_header` 默认为 `true`。设为 `false` 后，悬浮和停靠浮卡都隐藏宿主标题、关闭按钮及分隔线，顶栏入口仍以 `header_actions.label` 显示提示。插件应在内容区提供关闭入口，调用 `ui.set_popover({open:false})`。
+桌面隐藏宿主标题的浮卡和右栏使用 16px 圆角与柔和底色，可搭配插件内的 `$surface.elevated` 和 `$surface.island`。清单顶层 `popover_header` 默认为 `true`。设为 `false` 后，悬浮和停靠浮卡都隐藏宿主标题、关闭按钮及分隔线，顶栏入口仍以 `header_actions.label` 显示提示。插件应在内容区提供关闭入口，调用 `ui.set_popover({open:false})`。
 
 声明 `popover` 的插件可调用 `ui.set_popover({open, action_id?})`。传 `open: true` 打开或保留指定浮卡，省略 `action_id` 时使用清单中第一个 `mode = "popover"` 动作。传 `open: false` 仅关闭调用方的浮卡。`app.dismiss_popover({})` 保留相同的关闭行为。未声明槽位返回 `forbidden`，指定的动作须为调用方清单中 `mode = "popover"` 的项，否则返回 `invalid_params`。入口不符合当前视图或业务焦点、插件已停用时返回 `unavailable`。
 

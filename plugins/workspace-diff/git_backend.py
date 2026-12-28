@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import os
 import stat
 import subprocess
@@ -9,6 +10,8 @@ from hashlib import sha256
 from pathlib import Path
 
 MAX_PREVIEW_BYTES = 512 * 1024
+MAX_PEEK_LINES = 4
+MAX_PEEK_LINE_CHARS = 72
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,19 @@ class Preview:
     warning: str = ""
     read_only: bool = False
     disk_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class MicroDiff:
+    lines: tuple[tuple[str, str], ...] = ()
+    note: str = ""
+
+
+def _truncate_peek_line(line: str, max_chars: int = MAX_PEEK_LINE_CHARS) -> str:
+    cleaned = line.rstrip("\r\n").replace("\t", "  ")
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"{cleaned[:max_chars - 1]}…"
 
 
 def git(directory: Path, *args: str, optional: bool = False) -> bytes:
@@ -236,6 +252,52 @@ class Repository:
             return Preview(path, warning="非 UTF-8 文件，无法预览", read_only=True, disk_sha256=digest)
         except (ValueError, OSError) as error:
             return Preview(path, warning=str(error), read_only=True, disk_sha256=digest)
+
+    def micro_preview(self, change: Change) -> MicroDiff:
+        """按需生成最多 4 行差异片段，复用 preview() 的全部安全与大小上限。"""
+        preview = self.preview(change)
+        if preview.warning:
+            return MicroDiff(note=preview.warning)
+
+        if change.status == "D":
+            original_lines = preview.original.splitlines()
+            if not original_lines:
+                return MicroDiff(note="空文件已删除")
+            return MicroDiff(tuple(("del", _truncate_peek_line(line))
+                                   for line in original_lines[:MAX_PEEK_LINES]))
+
+        if change.status in ("A", "?") or not self.has_head:
+            modified_lines = preview.modified.splitlines()
+            if not modified_lines:
+                return MicroDiff(note="空文件")
+            return MicroDiff(tuple(("add", _truncate_peek_line(line))
+                                   for line in modified_lines[:MAX_PEEK_LINES]))
+
+        original_lines = preview.original.splitlines()
+        modified_lines = preview.modified.splitlines()
+        hunk_lines: list[tuple[str, str]] = []
+        in_hunk = False
+        for raw in difflib.unified_diff(original_lines, modified_lines, n=1, lineterm=""):
+            if raw.startswith("@@"):
+                if in_hunk:
+                    break
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if raw.startswith("-"):
+                hunk_lines.append(("del", _truncate_peek_line(raw[1:])))
+            elif raw.startswith("+"):
+                hunk_lines.append(("add", _truncate_peek_line(raw[1:])))
+            elif raw.startswith(" "):
+                hunk_lines.append(("ctx", _truncate_peek_line(raw[1:])))
+            if len(hunk_lines) >= MAX_PEEK_LINES:
+                break
+
+        if not hunk_lines:
+            note = "仅重命名，内容无差异" if change.status == "R" or change.old_path else "内容无文本差异"
+            return MicroDiff(note=note)
+        return MicroDiff(tuple(hunk_lines))
 
 
 @dataclass(frozen=True)

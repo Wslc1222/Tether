@@ -12,9 +12,18 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from git_backend import Change, MAX_PREVIEW_BYTES, Repository, discover_repositories, new_lines, save
+from git_backend import (
+    Change,
+    MAX_PEEK_LINE_CHARS,
+    MAX_PEEK_LINES,
+    MAX_PREVIEW_BYTES,
+    Repository,
+    discover_repositories,
+    new_lines,
+    save,
+)
 from main import WorkspaceDiff
-from ui import MODAL, PANEL, POPOVER, TAB
+from ui import CARD_HEIGHT, LIST_CHROME, MODAL, PANEL, PEEK_BASE_HEIGHT, PEEK_LINE_HEIGHT, PEEK_NOTE_HEIGHT, POPOVER, TAB, _node_vertical_space
 
 
 def walk(node):
@@ -179,21 +188,21 @@ class WorkspaceDiffTests(unittest.TestCase):
             "change_action_id": "diff.change",
             "payload": {"slot": PANEL, "workspace_id": "one", "repo_id": "", "doc_id": 1},
         })
-        self.assertTrue(any(item["icon"] == "maximize-2" for b in self.nodes("button")
-                            for item in b.get("menu_items", [])))
+        self.assertFalse(any(item.get("action_id") == "diff.expand" or item.get("icon") == "maximize-2"
+                             for b in self.nodes("button") for item in b.get("menu_items", [])))
+        self.assertFalse(any(b.get("action_id") == "diff.panel" for b in self.nodes("button")))
         self.event("ui.action", action_id="diff.expand")
-        tab, panel = self.frames[-2:]
-        self.assertEqual(tab, {"event": "ui.set_command_tab", "params": {
-            "open": True, "title": "Diff · 测试", "icon": "file-diff", "badge": "2",
-            "badge_tone": "accent", "focus": True,
-        }})
-        self.assertEqual(panel, {"event": "ui.set_right_panel", "params": {"open": False}})
+        self.assertEqual(self.plugin.slot, PANEL)
+        # 由宿主拖拽/槽位流转切到全宽标签页。
+        self.event("ui.slot_state", slot=PANEL, visible=False)
         self.event("ui.slot_state", slot=TAB, visible=True)
         editor, = self.nodes("diff_editor")
         self.assertEqual(editor["mode"], "split")
         self.assertEqual(editor["payload"], {"slot": TAB, "workspace_id": "one", "repo_id": "", "doc_id": 1})
         self.assertTrue(any(b.get("width") == 256 for b in self.nodes("box")))
         self.assertIn("src", [node["value"] for node in self.nodes("text")])
+        self.assertFalse(any(b.get("action_id") == "diff.panel" or b.get("icon") == "panel-right"
+                             for b in self.nodes("button")))
         self.event("ui.action", action_id="diff.search", payload={"value": "NEW"})
         rows = [b for b in self.nodes("box") if b.get("action_id") == "diff.select"]
         self.assertEqual([row["payload"]["path"] for row in rows], ["src/new"])
@@ -203,10 +212,11 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertTrue(editor["soft_wrap"])
         self.assertEqual(editor["path"], "src/new")
         self.event("ui.action", action_id="diff.panel")
-        self.assertEqual(self.frames[-2:], [
-            {"event": "ui.set_command_tab", "params": {"open": False}},
-            {"event": "ui.set_right_panel", "params": {"open": True}},
-        ])
+        self.assertEqual(self.plugin.slot, TAB)
+        # 由宿主切回右侧面板。
+        self.event("ui.slot_state", slot=TAB, visible=False)
+        self.event("ui.slot_state", slot=PANEL, visible=True)
+        self.assertEqual(self.nodes("diff_editor")[0]["path"], "src/new")
 
     def test_panel_cursor_and_dirty_actions_follow_shared_editor(self):
         self.start_plugin()
@@ -220,7 +230,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.frames[-1]["params"]["node"]["value"], "行 4，列 1")
         for slot in (PANEL, TAB):
             if slot == TAB:
-                self.event("ui.action", action_id="diff.expand")
+                self.event("ui.slot_state", slot=PANEL, visible=False)
+                self.event("ui.slot_state", slot=TAB, visible=True)
                 self.assertIn("行 4，列 1", [n["value"] for n in self.nodes("text")])
             self.assertEqual({b["diff_action"]: (b["label"], b["diff_key"]) for b in self.nodes("button")
                               if "diff_action" in b}, {"save": ("保存 ⌘S", editor["key"]),
@@ -243,8 +254,9 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id=row["action_id"], payload=row["payload"])
         self.assertFalse(self.nodes("scroll"))
         menu, = [b["menu_items"] for b in self.nodes("button") if "menu_items" in b]
-        self.assertEqual([item["action_id"] for item in menu], ["diff.reveal", "diff.open", "diff.expand"])
-        for item in menu[:2]:
+        self.assertEqual([item["action_id"] for item in menu],
+                         ["diff.wrap", "diff.refresh", "diff.reveal", "diff.open"])
+        for item in menu[2:]:
             self.event("ui.action", action_id=item["action_id"], payload=item["payload"])
             self.assertEqual(self.frames[-1]["params"]["path"], str(folder / "Cargo.toml"))
 
@@ -402,12 +414,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertTrue(self.plugin.dirty)
         (self.root / "a").write_text("external")
         self.event("ui.slot_state", slot=PANEL, visible=True)
-        for action, source, target in (("diff.expand", PANEL, TAB), ("diff.panel", TAB, PANEL)):
-            self.event("ui.action", action_id=action)
-            self.assertEqual(self.frames[-3]["event"], "ui.render")
-            self.assertEqual(self.frames[-3]["params"]["slot"], target)
-            self.assertEqual([f["event"] for f in self.frames[-2:]],
-                             ["ui.set_command_tab", "ui.set_right_panel"])
+        for source, target in ((PANEL, TAB), (TAB, PANEL)):
             self.event("ui.slot_state", slot=source, visible=False)
             self.event("ui.slot_state", slot=target, visible=True)
             current, = self.nodes("diff_editor")
@@ -564,9 +571,10 @@ class WorkspaceDiffTests(unittest.TestCase):
         ack, = self.nodes("diff_editor")
         self.assertEqual(ack["sync_mode"], "save_ack")
         self.assertEqual(ack["modified"], "live draft")
-        for action, target in (("diff.expand", TAB), ("diff.panel", PANEL)):
+        for source, target in ((PANEL, TAB), (TAB, PANEL)):
+            self.event("ui.slot_state", slot=source, visible=False)
             start = len(self.frames)
-            self.event("ui.action", action_id=action)
+            self.event("ui.slot_state", slot=target, visible=True)
             frame = self.frames[start]
             self.assertEqual(frame["event"], "ui.render")
             self.assertEqual(frame["params"]["slot"], target)
@@ -628,7 +636,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.frames[-1], {"event": "ui.set_popover", "params": {"open": False}})
         self.assertFalse(self.plugin.popover_visible)
 
-    def check_group_modal(self, expand_action):
+    def check_group_modal(self, via_overview):
         group = self.base / "group"
         group.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=group, check=True)
@@ -647,18 +655,21 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("app.focus_changed", view="plugin:owner", workspace_id="b")
         self.plugin.handle({"id": "focus", "ok": True, "result": {"view": "command", "workspace_id": "a"}})
         self.event("ui.slot_state", slot=POPOVER, visible=True)
-        if expand_action == "diff.expand":
+        if via_overview:
+            self.event("ui.action", action_id="overview.tab")
+            self.event("ui.slot_state", slot=POPOVER, visible=False)
+            self.assertIn({"event": "ui.set_modal", "params": {
+                "open": True, "title": "代码变更 · group", "size": "full",
+            }}, self.frames)
+        else:
             self.event("ui.action", action_id="overview.panel")
             self.assertEqual(self.frames[-1]["params"], {"open": True, "role": "inspector"})
+            self.event("ui.slot_state", slot=POPOVER, visible=False)
             self.event("ui.slot_state", slot=PANEL, visible=True)
-        self.event("ui.action", action_id=expand_action)
-        self.event("ui.slot_state", slot=POPOVER, visible=False)
-        self.event("ui.slot_state", slot=PANEL, visible=False)
-        self.assertEqual(self.plugin.slot, MODAL)
-        self.assertIn({"event": "ui.set_modal", "params": {
-            "open": True, "title": "代码变更 · group", "size": "full",
-        }}, self.frames)
+            # 由宿主左拉升格为全宽弹窗。
+            self.event("ui.slot_state", slot=PANEL, visible=False)
         self.event("ui.slot_state", slot=MODAL, visible=True)
+        self.assertEqual(self.plugin.slot, MODAL)
         self.assertTrue(self.nodes("scroll")[0]["grow"])
         self.assertTrue(self.nodes("diff_editor")[0]["grow"])
         for action in (None, "diff.refresh"):
@@ -672,19 +683,16 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
         self.event("ui.action", action_id="diff.save", payload=dict(original, content="saved B"))
         saved = self.editor_payload(dirty=False)
-        if expand_action == "diff.expand":
+        if not via_overview:
             self.event("ui.action", action_id="diff.change", payload=saved)
         self.assertEqual(group_file.read_text(), "saved B")
         self.assertEqual(command_file.read_text(), "command A")
         self.assertEqual(self.plugin.loaded_workspace_id, "b")
-        self.event("ui.action", action_id="diff.panel")
-        self.assertEqual(self.frames[-1]["params"], {"open": True, "role": "inspector"})
-        self.assertEqual(self.editor_payload()["workspace_id"], "b")
-        self.assertEqual(self.frames[-2], {"event": "ui.set_modal", "params": {"open": False}})
+        self.assertFalse(any(b.get("action_id") == "diff.panel" for b in self.nodes("button")))
         self.assertFalse(any(f.get("event") == "ui.set_command_tab" for f in self.frames))
         self.event("ui.slot_state", slot=MODAL, visible=False)
         self.event("ui.slot_state", slot=PANEL, visible=True)
-        if expand_action == "overview.tab":
+        if via_overview:
             self.event("ui.action", action_id="diff.change", payload=saved)
             self.assertFalse(self.plugin.draft_protected)
             self.assertEqual(self.editor_payload()["workspace_id"], "b")
@@ -694,14 +702,15 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.nodes("diff_editor")[0]["modified"], "command A")
 
     def test_group_inspector_expands_and_saves_in_source_repository(self):
-        self.check_group_modal("diff.expand")
+        self.check_group_modal(False)
 
     def test_group_overview_expands_and_saves_in_source_repository(self):
-        self.check_group_modal("overview.tab")
+        self.check_group_modal(True)
 
     def test_bound_tab_rejects_workspace_relocation_and_releases_on_close(self):
-        self.start_plugin()
-        self.event("ui.action", action_id="diff.expand")
+        self.start_plugin(slot=None)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.event("ui.action", action_id="overview.tab")
         self.event("ui.slot_state", slot=TAB, visible=True)
         self.event("app.focus_changed", view="command", workspace_id="two")
         original = self.editor_payload()
@@ -790,7 +799,9 @@ class WorkspaceDiffTests(unittest.TestCase):
 
     def test_popover_file_prerenders_panel_and_tab_closes_popover(self):
         self.start_plugin(POPOVER)
-        row = next(node for node in self.nodes("box") if node.get("payload") == {"repo_id": "", "path": "src/new"})
+        row = next(node for node in self.nodes("box")
+                   if node.get("action_id") == "overview.select"
+                   and node.get("payload") == {"repo_id": "", "path": "src/new"})
         self.event("ui.action", slot=POPOVER, action_id=row["action_id"], payload=row["payload"])
         rendered, opened = self.frames[-2:]
         self.assertEqual(rendered["params"]["slot"], PANEL)
@@ -861,7 +872,8 @@ class WorkspaceDiffTests(unittest.TestCase):
                 self.assertEqual(self.editor_payload(), dict(before, slot=PANEL))
                 self.assertTrue(self.plugin.dirty)
                 self.assertFalse(self.plugin.tab_open)
-                self.event("ui.action", action_id="diff.expand")
+                self.event("ui.slot_state", slot=PANEL, visible=False)
+                self.event("ui.slot_state", slot=TAB, visible=True)
 
     def test_popover_marks_omitted_large_file_and_keeps_real_zero_counts(self):
         self.start_plugin(POPOVER)
@@ -980,7 +992,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id=rows[0]["action_id"], payload=rows[0]["payload"])
         self.assertEqual(self.frames[-1]["event"], "ui.set_right_panel")
         self.assertEqual(self.nodes("diff_editor")[0]["modified"], "api")
-        self.assertIn("services/api · 尚无提交", [n["value"] for n in self.nodes("text")])
+        picker = next(n for n in self.nodes("box") if n.get("action_id") == "diff.picker")
+        self.assertIn("services/api · 尚无提交", picker["tooltip"])
         self.assertFalse(self.nodes("scroll"))
         self.assertFalse(self.nodes("select"))
         self.event("ui.action", action_id="diff.picker")
@@ -997,7 +1010,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(filtered, [rows[0]["payload"]])
         self.event("ui.action", action_id="diff.search", payload={"value": ""})
         self.event("ui.action", action_id="diff.filter", payload={"value": "repo"})
-        self.event("ui.action", action_id="diff.expand")
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=TAB, visible=True)
         self.assertEqual(self.nodes("select")[0]["options"][0]["label"], "全部仓库 (2/3)")
         self.assertEqual([n["payload"]["repo_id"] for n in self.nodes("box")
                           if n.get("action_id") == "diff.select"], ["repo", "repo"])
@@ -1019,7 +1033,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="diff.change", payload=dict(second, dirty=True))
         self.event("ui.action", action_id="diff.select", payload={"repo_id": "repo", "path": "a"})
         self.assertEqual(self.editor_payload(), second)
-        self.event("ui.action", action_id="diff.expand")
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=TAB, visible=True)
         for action, event in (("diff.reveal", "app.reveal_in_finder"), ("diff.open", "app.open_path")):
             button = next(n for n in self.nodes("button") if n.get("action_id") == action)
             self.event("ui.action", action_id=action, payload=button["payload"])
@@ -1059,10 +1074,9 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("app.focus_changed", view="plugin:agent-group", workspace_id="one")
         original = self.editor_payload()
         self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
-        self.event("ui.action", action_id="diff.expand")
-        self.assertEqual(self.editor_payload(), dict(original, slot=MODAL))
         self.event("ui.slot_state", slot=PANEL, visible=False)
         self.event("ui.slot_state", slot=MODAL, visible=True)
+        self.assertEqual(self.editor_payload(), dict(original, slot=MODAL))
         self.event("ui.slot_state", slot=MODAL, visible=False)
         self.assertIsNone(self.plugin.slot)
         self.assertTrue(self.plugin.draft_protected)
@@ -1120,7 +1134,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         before = self.editor_payload()
         self.event("ui.action", action_id="diff.change", payload=dict(before, dirty=True))
         self.event("app.focus_changed", view="command", workspace_id="two")
-        self.event("ui.action", action_id="diff.expand")
+        # 宿主切到标签页后，待切换工作区仍等待当前草稿保存确认。
         self.event("ui.slot_state", slot=PANEL, visible=False)
         self.event("ui.slot_state", slot=TAB, visible=True)
         self.assertEqual(self.plugin.pending_workspace_id, "two")
@@ -1249,11 +1263,11 @@ class WorkspaceDiffTests(unittest.TestCase):
             ["全部", "修改", "新增", "删改"],
         )
         rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 7)
         self.assertIn("1/2", [n["value"] for n in self.nodes("text")])
         self.event("ui.action", action_id="overview.page", payload={"delta": 1})
         rows_p2 = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
-        self.assertEqual(len(rows_p2), 5)
+        self.assertEqual(len(rows_p2), 6)
         self.assertEqual({r["payload"]["path"] for r in rows + rows_p2}, {c.path for c in self.plugin.changes})
         self.assertIn("2/2", [n["value"] for n in self.nodes("text")])
 
@@ -1265,7 +1279,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="overview.category", payload={"value": "added"})
         self.assertEqual(self.plugin.overview_page, 0)
         added_rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
-        self.assertEqual(len(added_rows), 8)
+        self.assertEqual(len(added_rows), 7)
         self.assertIn("1/2", [n["value"] for n in self.nodes("text")])
 
         self.event("ui.action", action_id="overview.category", payload={"value": "modified"})
@@ -1351,11 +1365,7 @@ class WorkspaceDiffTests(unittest.TestCase):
                 self.assertIn("未保存", [n["label"] for n in self.nodes("badge")])
                 self.assertFalse(self.plugin.popover_visible or self.plugin.tab_open)
                 if return_to_panel:
-                    self.event("ui.action", slot=MODAL, action_id="diff.panel")
-                    self.assertEqual(self.frames[-2:], [
-                        {"event": "ui.set_modal", "params": {"open": False}},
-                        {"event": "ui.set_right_panel", "params": {"open": True, "role": "inspector"}},
-                    ])
+                    self.assertFalse(any(b.get("action_id") == "diff.panel" for b in self.nodes("button")))
                     self.event("ui.slot_state", slot=MODAL, visible=False)
                     self.event("ui.slot_state", slot=PANEL, visible=True)
                     self.assertEqual(self.editor_payload(), original)
@@ -1371,15 +1381,21 @@ class WorkspaceDiffTests(unittest.TestCase):
     def test_dirty_panel_path_tooltip_keeps_branch_and_counts_are_single_line(self):
         self.start_plugin(PANEL)
         self.event("ui.action", action_id="diff.change", payload=self.editor_payload(reason="dirty", dirty=True))
-        header, context = self.frames[-1]["params"]["root"]["children"][:2]
+        header, dirty_bar = self.frames[-1]["params"]["root"]["children"][:2]
+        self.assertEqual(header["key"], "panel-header")
+        self.assertEqual(header["node_style"]["height"], 40)
+        self.assertFalse(any(n["kind"] == "divider" for n in self.frames[-1]["params"]["root"]["children"]))
         self.assertTrue(any(n["kind"] == "dot" and n["tone"] == "warning" for n in walk(header)))
-        self.assertNotIn("未保存", [n.get("label") for n in walk(context)])
+        picker = next(n for n in walk(header) if n.get("action_id") == "diff.picker")
         ref = f"repo · {self.plugin.repositories[''].repo.branch}"
-        self.assertNotIn(ref, [n.get("value") for n in walk(context)])
-        self.assertIn(ref, context["children"][0]["tooltip"])
-        self.assertIn("未保存", context["children"][0]["tooltip"])
-        self.assertEqual([n["label"] for n in walk(context) if n.get("diff_action")], ["保存 ⌘S", "放弃"])
-        counts = [n for n in walk(context) if n.get("tone") in ("success", "danger")]
+        self.assertIn(ref, picker["tooltip"])
+        self.assertEqual(dirty_bar["key"], "panel-dirty-bar")
+        self.assertEqual(dirty_bar["node_style"]["height"], 34)
+        self.assertIn("未保存", [n.get("value") for n in walk(dirty_bar)])
+        self.assertEqual([n["label"] for n in walk(dirty_bar) if n.get("diff_action")], ["保存 ⌘S", "放弃"])
+        for btn in (n for n in walk(dirty_bar) if n.get("diff_action")):
+            self.assertEqual(btn["node_style"]["flex_shrink"], 0)
+        counts = [n for n in walk(dirty_bar) if n.get("tone") in ("success", "danger")]
         self.assertEqual([n["value"] for n in counts], ["+1", "−1"])
         for node in counts:
             self.assertEqual(node["node_style"]["flex_shrink"], 0)
@@ -1423,12 +1439,18 @@ class WorkspaceDiffTests(unittest.TestCase):
                 if node.get("key") == "overview-files":
                     rows = node["children"]
                     self.assertEqual(rows[0]["action_id"], "overview.toggle")
-                    height += sum(n["height"] for n in rows)
-                    seen.extend(n["payload"]["path"] for n in rows if n["action_id"] == "overview.select")
-                    headers.extend(n["payload"]["repo_id"] for n in rows if n["action_id"] == "overview.toggle")
+                    height += LIST_CHROME
+                    for n in rows:
+                        if n.get("key") == "overview-peek":
+                            peek_lines = n["children"]
+                            height += PEEK_BASE_HEIGHT + len(peek_lines) * PEEK_LINE_HEIGHT
+                        else:
+                            height += n.get("height") or n["node_style"]["height"]
+                    seen.extend(b["payload"]["path"] for b in walk(node) if b.get("action_id") == "overview.select")
+                    headers.extend(n["payload"]["repo_id"] for n in rows if n.get("action_id") == "overview.toggle")
                 else:
-                    height += node["node_style"]["height"]
-            self.assertLessEqual(height, 418)
+                    height += _node_vertical_space(node)
+            self.assertLessEqual(height, CARD_HEIGHT)
             self.assertFalse(self.nodes("scroll"))
             pager = next(n for n in walk(root["children"][0]) if n.get("key") == "overview-pagination")
             if pager["children"][-1]["disabled"]:
@@ -1478,7 +1500,9 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertIn("old.py → new.py", [n["value"] for n in self.nodes("text")])
         self.event("ui.action", action_id="overview.select", payload={"repo_id": "", "path": "src/new.py"})
         self.event("ui.action", action_id="diff.mode", payload={"mode": "split"})
-        self.assertTrue({"old.py → src/new.py", "HEAD · 只读", "工作区 · 可编辑", "UTF-8 · CRLF · Python"}
+        picker = next(n for n in self.nodes("box") if n.get("action_id") == "diff.picker")
+        self.assertIn("old.py → src/new.py", picker["tooltip"])
+        self.assertTrue({"HEAD · 只读", "工作区 · 可编辑", "UTF-8 · CRLF · Python"}
                         <= {n["value"] for n in self.nodes("text")})
         self.event("ui.action", action_id="diff.picker")
         self.event("ui.action", action_id="diff.search", payload={"value": "old.py"})
@@ -1547,12 +1571,16 @@ class WorkspaceDiffTests(unittest.TestCase):
         assert_tree(panel_root)
         self.assertIn("node_style", panel_root["children"][0])
 
-        self.event("ui.action", action_id="diff.expand")
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=TAB, visible=True)
         tab_root = next(f["params"]["root"] for f in reversed(self.frames)
                         if f.get("event") == "ui.render" and f["params"]["slot"] == TAB)
         assert_tree(tab_root)
         sidebar = next(n for n in walk(tab_root) if n.get("kind") == "box" and n.get("width") == 256)
-        self.assertIn("node_style", sidebar)
+        self.assertEqual(sidebar["node_style"]["radius"], 14)
+        self.assertEqual(sidebar["node_style"]["elevation"], "card")
+        self.assertTrue(sidebar["node_style"]["inner_highlight"])
+        self.assertFalse(any(c.get("kind") == "divider" for c in tab_root["children"]))
         tab_rows = [n for n in walk(tab_root) if n.get("action_id") == "diff.select"]
         self.assertTrue(all("node_style" in r and "hover" in r["node_style"] for r in tab_rows))
 
@@ -1562,3 +1590,197 @@ class WorkspaceDiffTests(unittest.TestCase):
         conflict_root = next(f["params"]["root"] for f in reversed(self.frames)
                              if f.get("event") == "ui.render" and f["params"]["slot"] == TAB)
         assert_tree(conflict_root)
+
+        # 校验微 Diff 展开态也符合 Schema 与语义 Token。
+        self.event("ui.slot_state", slot=TAB, visible=False)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "a"})
+        peek_root = next(f["params"]["root"] for f in reversed(self.frames)
+                         if f.get("event") == "ui.render" and f["params"]["slot"] == POPOVER)
+        assert_tree(peek_root)
+        self.assertTrue(any(n.get("key") == "overview-peek" for n in walk(peek_root)))
+
+    def test_popover_micro_peek_is_lazy_single_cached_and_draft_safe(self):
+        self.start_plugin(PANEL)
+        # 在右栏制造受保护草稿（且外部修改 + 等待保存确认场景另测）。
+        original_editor = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original_editor, dirty=True))
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+
+        with patch.object(Repository, "micro_preview", wraps=self.plugin.repositories[""].repo.micro_preview) as spy:
+            self.event("ui.slot_state", slot=POPOVER, visible=True)
+            # P1-7: 默认零微 Diff 读取。
+            self.assertEqual(spy.call_count, 0)
+            self.assertFalse(any(n.get("key") == "overview-peek" for n in self.nodes("box")))
+
+            # 展开第一个文件 a。
+            self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "a"})
+            self.assertEqual(spy.call_count, 1)
+            peeks = [n for n in self.nodes("box") if n.get("key") == "overview-peek"]
+            self.assertEqual(len(peeks), 1)
+            self.assertEqual(peeks[0]["payload"], {"repo_id": "", "path": "a"})
+            self.assertEqual(peeks[0]["action_id"], "overview.select")
+            self.assertTrue(any("− original" == c.get("value") for c in peeks[0]["children"]))
+            self.assertTrue(any("+ modified" == c.get("value") for c in peeks[0]["children"]))
+
+            # 展开不干扰编辑器文档、草稿与保护状态。
+            self.assertEqual(self.plugin.selected_path, "a")
+            self.assertEqual(self.plugin.revision, original_editor["revision"])
+            self.assertEqual(self.plugin.loaded_doc_id, original_editor["doc_id"])
+            self.assertTrue(self.plugin.dirty)
+            self.assertTrue(self.plugin.draft_protected)
+
+            # 切换到第二个文件 src/new：单次仅展开 1 个文件，且不切换编辑器文档。
+            self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "src/new"})
+            self.assertEqual(spy.call_count, 2)
+            peeks = [n for n in self.nodes("box") if n.get("key") == "overview-peek"]
+            self.assertEqual(len(peeks), 1)
+            self.assertEqual(peeks[0]["payload"], {"repo_id": "", "path": "src/new"})
+            self.assertEqual(self.plugin.selected_path, "a")
+            self.assertTrue(self.plugin.dirty)
+
+            # 收起再重开命中缓存，不重复读 Git。
+            self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "src/new"})
+            self.assertFalse(any(n.get("key") == "overview-peek" for n in self.nodes("box")))
+            self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "a"})
+            self.assertEqual(spy.call_count, 2)
+            self.assertEqual(len([n for n in self.nodes("box") if n.get("key") == "overview-peek"]), 1)
+
+            # 手动刷新使缓存失效并收起微预览。
+            self.event("ui.action", action_id="overview.refresh")
+            self.assertEqual(self.plugin.peek_cache, {})
+            self.assertIsNone(self.plugin.peek_target)
+            self.assertEqual(spy.call_count, 2)
+            self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "a"})
+            self.assertEqual(spy.call_count, 3)
+
+            # 保存成功后使缓存失效，即使随后 refresh_changes 失败也不保留旧缓存。
+            with patch.object(Repository, "changes", side_effect=OSError("Git down")):
+                self.event("ui.action", action_id="diff.save", payload=dict(original_editor, content="saved"))
+            self.assertEqual(self.plugin.peek_cache, {})
+            self.assertIsNone(self.plugin.peek_target)
+
+            # 等待保存确认期间也可安全展开微预览，不破坏 awaiting_clean_revision。
+            self.assertIsNotNone(self.plugin.awaiting_clean_revision)
+            self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": "a"})
+            self.assertIsNotNone(self.plugin.awaiting_clean_revision)
+
+            # 切换工作区清空缓存。
+            self.event("ui.action", action_id="diff.change",
+                       payload=dict(original_editor, revision=self.plugin.revision, dirty=False, reason="save_ack"))
+            self.event("app.focus_changed", view="command", workspace_id="two")
+            self.plugin.refresh()
+            self.assertEqual(self.plugin.peek_cache, {})
+            self.assertIsNone(self.plugin.peek_target)
+
+    def test_micro_preview_limits_and_edge_cases(self):
+        (self.root / "long.txt").write_text("prefix\n")
+        (self.root / "deleted.txt").write_text("d1\nd2\nd3\nd4\nd5\n")
+        (self.root / "empty_del.txt").write_text("")
+        (self.root / "rename_same.txt").write_text("same\n")
+        (self.root / "rename_mod.txt").write_text("line1\nold\n")
+        (self.root / "old_large.bin").write_bytes(b"h" * (MAX_PREVIEW_BYTES + 1))
+        self.commit()
+
+        (self.root / "long.txt").write_text("prefix\n" + "x" * 120 + "\n")
+        (self.root / "added.txt").write_text("a1\na2\na3\na4\na5\n")
+        self.git("add", "added.txt")
+        (self.root / "untracked.txt").write_text("u1\nu2\n")
+        (self.root / "empty_new.txt").write_text("")
+        (self.root / "deleted.txt").unlink()
+        (self.root / "empty_del.txt").unlink()
+        self.git("mv", "rename_same.txt", "rename_same_new.txt")
+        self.git("mv", "rename_mod.txt", "rename_mod_new.txt")
+        (self.root / "rename_mod_new.txt").write_text("line1\nnew\n")
+        (self.root / "old_large.bin").write_text("small")
+        (self.root / "new_large.bin").write_bytes(b"w" * (MAX_PREVIEW_BYTES + 1))
+        (self.root / "binary.bin").write_bytes(b"abc\0def")
+        (self.root / "nonutf8.txt").write_bytes(b"\xff\xfe")
+        (self.root / "   ").write_text("space")
+
+        repo = Repository.discover(self.root)
+        by_path = {c.path: repo.micro_preview(c) for c in repo.changes()}
+
+        self.assertEqual(len(by_path["added.txt"].lines), MAX_PEEK_LINES)
+        self.assertEqual(by_path["added.txt"].lines[0], ("add", "a1"))
+        self.assertEqual(by_path["untracked.txt"].lines, (("add", "u1"), ("add", "u2")))
+        self.assertEqual(by_path["empty_new.txt"].note, "空文件")
+        self.assertEqual(len(by_path["deleted.txt"].lines), MAX_PEEK_LINES)
+        self.assertEqual(by_path["deleted.txt"].lines[0], ("del", "d1"))
+        self.assertEqual(by_path["empty_del.txt"].note, "空文件已删除")
+        self.assertEqual(by_path["rename_same_new.txt"].note, "仅重命名，内容无差异")
+        self.assertIn(("del", "old"), by_path["rename_mod_new.txt"].lines)
+        self.assertIn(("add", "new"), by_path["rename_mod_new.txt"].lines)
+        long_add = next(text for kind, text in by_path["long.txt"].lines if kind == "add")
+        self.assertEqual(len(long_add), MAX_PEEK_LINE_CHARS)
+        self.assertTrue(long_add.endswith("…"))
+        self.assertIn("512 KiB", by_path["old_large.bin"].note)
+        self.assertIn("512 KiB", by_path["new_large.bin"].note)
+        self.assertIn("二进制", by_path["binary.bin"].note)
+        self.assertIn("UTF-8", by_path["nonutf8.txt"].note)
+        self.assertIn("空白字符", by_path["   "].note)
+
+    def test_micro_preview_unborn_head_and_multi_repo_same_name(self):
+        self.start_multi()
+        # services/api 尚无 HEAD，且与 repo 有同名文件 a。
+        self.event("ui.action", action_id="overview.peek", payload={"repo_id": "services/api", "path": "a"})
+        peeks = [n for n in self.nodes("box") if n.get("key") == "overview-peek"]
+        self.assertEqual(peeks[0]["payload"], {"repo_id": "services/api", "path": "a"})
+        self.assertEqual([c["value"] for c in peeks[0]["children"]], ["+ api"])
+
+        self.event("ui.action", action_id="overview.peek", payload={"repo_id": "repo", "path": "a"})
+        peeks = [n for n in self.nodes("box") if n.get("key") == "overview-peek"]
+        self.assertEqual(peeks[0]["payload"], {"repo_id": "repo", "path": "a"})
+        self.assertIn("− original", [c["value"] for c in peeks[0]["children"]])
+        self.assertIn("+ modified", [c["value"] for c in peeks[0]["children"]])
+        self.assertEqual(len(self.plugin.peek_cache), 2)
+
+        # 切到右侧栏并筛选仓库会使微预览缓存失效。
+        self.event("ui.action", action_id="overview.panel")
+        self.event("ui.action", action_id="diff.filter", payload={"value": "services/api"})
+        self.assertEqual(self.plugin.peek_cache, {})
+        self.assertIsNone(self.plugin.peek_target)
+
+    def test_popover_peek_keeps_last_row_visible_within_height_budget(self):
+        self.start_plugin(POPOVER)
+        for i in range(6):
+            (self.root / f"f{i}.py").write_text("1\n2\n3\n4\n5\n")
+        self.event("ui.action", action_id="overview.refresh")
+        rows_p1 = [n["payload"]["path"] for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        last_path = rows_p1[-1]
+        self.event("ui.action", action_id="overview.peek", payload={"repo_id": "", "path": last_path})
+        root = self.frames[-1]["params"]["root"]
+        total_height = 20 + 18 + 2
+        for node in root["children"]:
+            if node.get("key") == "overview-files":
+                total_height += LIST_CHROME
+                for child in node["children"]:
+                    if child.get("key") == "overview-peek":
+                        total_height += PEEK_BASE_HEIGHT + len(child["children"]) * PEEK_LINE_HEIGHT
+                    else:
+                        total_height += child.get("height") or child["node_style"]["height"]
+            else:
+                total_height += _node_vertical_space(node)
+        self.assertLessEqual(total_height, CARD_HEIGHT)
+        visible_paths = [n["payload"]["path"] for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        self.assertIn(last_path, visible_paths)
+        self.assertTrue(any(n.get("key") == "overview-peek" for n in self.nodes("box")))
+
+    def test_panel_conflict_bar_wraps_and_header_is_single_40px_row(self):
+        self.start_plugin(PANEL)
+        root = self.frames[-1]["params"]["root"]
+        header = root["children"][0]
+        self.assertEqual(header["key"], "panel-header")
+        self.assertEqual(header["node_style"]["height"], 40)
+        self.assertEqual(root["children"][1]["key"], "diff-ceramic-frame")
+        self.assertEqual(root["children"][1]["node_style"]["radius"], 14)
+
+        file = self.root / "a"
+        file.write_text("external")
+        self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="draft"))
+        conflict_root = self.frames[-1]["params"]["root"]
+        conflict = conflict_root["children"][1]
+        self.assertTrue(conflict["wrap"])
+        self.assertEqual(conflict["surface"], "lane")
+        self.assertEqual({b["label"] for b in walk(conflict) if b.get("kind") == "button"},
+                         {"覆盖保存", "放弃草稿并重载"})

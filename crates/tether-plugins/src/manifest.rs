@@ -103,12 +103,20 @@ impl PluginManifest {
         &self,
         request: &SetSurfaceParams,
     ) -> Result<&HeaderActionSpec, crate::RpcError> {
+        self.resolve_surface_in_slot(request, None)
+    }
+
+    pub fn resolve_surface_in_slot(
+        &self,
+        request: &SetSurfaceParams,
+        slot: Option<PluginSlot>,
+    ) -> Result<&HeaderActionSpec, crate::RpcError> {
         let mut matching = self.entries.header_actions.iter().filter(|action| {
             request.entry_id.as_ref().is_none_or(|id| id == &action.id)
-                && action
-                    .surface_modes(&self.slots)
-                    .iter()
-                    .any(|mode| request.mode.is_none_or(|m| m == *mode))
+                && action.surface_modes(&self.slots).iter().any(|mode| {
+                    request.mode.is_none_or(|m| m == *mode)
+                        && slot.is_none_or(|slot| action.surface_slot(*mode) == slot)
+                })
         });
         let entry = matching
             .next()
@@ -410,6 +418,14 @@ pub enum ActionScope {
     Global,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenMode {
+    #[default]
+    CommandTab,
+    ModalFull,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HeaderActionSpec {
     pub id: String,
@@ -426,9 +442,21 @@ pub struct HeaderActionSpec {
     pub views: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surfaces: Option<Vec<SurfaceMode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_dock: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fullscreen_mode: Option<FullscreenMode>,
 }
 
 impl HeaderActionSpec {
+    pub fn surface_slot(&self, mode: SurfaceMode) -> PluginSlot {
+        if mode == SurfaceMode::Tab && self.fullscreen_mode == Some(FullscreenMode::ModalFull) {
+            PluginSlot::Modal
+        } else {
+            mode.slot()
+        }
+    }
+
     pub fn surface_modes(&self, slots: &[PluginSlot]) -> Vec<SurfaceMode> {
         if let Some(modes) = &self.surfaces {
             return modes.clone();
@@ -436,7 +464,7 @@ impl HeaderActionSpec {
         [SurfaceMode::Card, SurfaceMode::Panel, SurfaceMode::Tab]
             .into_iter()
             .filter(|mode| {
-                slots.contains(&mode.slot())
+                slots.contains(&self.surface_slot(*mode))
                     && match mode {
                         SurfaceMode::Card => self.mode == HeaderActionMode::Popover,
                         _ => self.placement != HeaderActionPlacement::System,
@@ -490,6 +518,10 @@ impl<'de> Deserialize<'de> for HeaderActionSpec {
             views: Option<Vec<String>>,
             #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
             surfaces: Option<Vec<SurfaceMode>>,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            auto_dock: Option<bool>,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            fullscreen_mode: Option<FullscreenMode>,
         }
         let action = Action::deserialize(de)?;
         if action.placement == HeaderActionPlacement::System && action.requires.is_some() {
@@ -521,6 +553,17 @@ impl<'de> Deserialize<'de> for HeaderActionSpec {
                 "surfaces 必须非空、无重复且与入口模式一致",
             ));
         }
+        if action.fullscreen_mode == Some(FullscreenMode::ModalFull)
+            && (action.scope != Some(ActionScope::ViewLocal)
+                || !action
+                    .surfaces
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&SurfaceMode::Tab)))
+        {
+            return Err(serde::de::Error::custom(
+                "modal_full 需要显式声明 view_local 和 tab",
+            ));
+        }
         let requires = action.requires.unwrap_or_default();
         if requires
             .iter()
@@ -538,6 +581,8 @@ impl<'de> Deserialize<'de> for HeaderActionSpec {
             scope: action.scope,
             views: action.views,
             surfaces: action.surfaces,
+            auto_dock: action.auto_dock,
+            fullscreen_mode: action.fullscreen_mode,
             requires,
         })
     }
@@ -857,7 +902,7 @@ pub(crate) fn read_manifest(
             .surfaces
             .iter()
             .flatten()
-            .any(|mode| !slots.contains(&mode.slot()))
+            .any(|mode| !slots.contains(&action.surface_slot(*mode)))
         {
             return Err(ManifestError::Invalid("surfaces 缺少对应槽位"));
         }

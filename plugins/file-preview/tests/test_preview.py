@@ -357,15 +357,17 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(head["children"][-1]["action_id"], "card_close")
         self.assertEqual(hero["node_style"]["elevation"], "card")
         self.assertTrue(hero["node_style"]["inner_highlight"])
-        self.assertEqual(hero["node_style"]["border_color"], "$border.highlight")
-        self.assertEqual(hero["node_style"]["gradient"]["from"], "$surface.island")
-        self.assertEqual(hero["node_style"]["gradient"]["to"], "$tint.soft")
+        self.assertIn("暂无可预览文件", json.dumps(hero, ensure_ascii=False))
+        self.assertEqual(head["children"][0]["node_style"]["width"], 30)
         paths = [self.put(f"f{i}.py", "x" * (i + 10)) for i in range(5)]
         for p in paths:
             plugin.bucket.select(p, "ws")
         plugin.bucket.tabs[paths[3]]["draft"] = "dirty"
         card = plugin.build_popover_card()
         head, hero, recent_col = card["children"]
+        for section in (hero, recent_col):
+            self.assertEqual(section["node_style"]["radius"], 14)
+            self.assertTrue(section["node_style"]["inner_highlight"])
         self.assertIn("f4.py", json.dumps(hero))
         self.assertEqual([b["label"] for b in hero["children"][1]["children"]], ["PY", "14 B", "1 行"])
         self.assertEqual([b.get("icon") for b in head["children"][-4:]], ["arrow-left", None, "arrow-right", "close"])
@@ -386,7 +388,8 @@ class PreviewTests(unittest.TestCase):
         plugin = Plugin()
         self.assertIn("card_close", json.dumps(plugin.build_popover_card()))
         path = self.put("big.pdf", "%PDF")
-        plugin.bucket.select(path, None)
+        plugin.roots["ws"] = self.root
+        plugin.bucket.select(path, "ws")
         with patch("main.preview", side_effect=AssertionError), patch.object(Path, "open") as opened:
             opened.return_value.__enter__.return_value.read.return_value = b"%PDF"
             plugin.build_popover_card()
@@ -401,6 +404,32 @@ class PreviewTests(unittest.TestCase):
         del plugin.bucket.tabs[path]["draft"]
         path.unlink()
         self.assertIn("card_close", json.dumps(plugin.build_popover_card()))
+
+    def test_candidate_rechecks_path_before_preview(self):
+        plugin = Plugin()
+        plugin.roots["ws"] = self.root
+        plugin.bucket.tree_workspace_id = "ws"
+        plugin.popover_visible = True
+        outside = self.root.parent / "private.txt"
+        outside.write_text("secret")
+        target = self.put("link.txt", "original")
+        frames = []
+        with patch("main.emit", frames.append):
+            plugin.render_popover()
+            payload = frames[-1]["params"]["root"]["children"][1]["children"][1]["payload"]
+            target.unlink()
+            for expected in ("文件已移除", "文件路径已变化"):
+                plugin.handle(dict(event="ui.action", params=dict(action_id="card_select_file", payload=payload)))
+                self.assertIsNone(plugin.bucket.current)
+                self.assertIn(expected, json.dumps(frames[-1], ensure_ascii=False))
+                if not target.is_symlink():
+                    target.symlink_to(outside)
+            target.unlink()
+            target.write_bytes(b"abc\0def")
+            plugin.handle(dict(event="ui.action", params=dict(action_id="card_select_file", payload=payload)))
+            self.assertIn("非文本文件", json.dumps(frames[-1], ensure_ascii=False))
+            target.write_bytes(b"x" * (TEXT_LIMIT + 1))
+            self.assertIn("512 KiB", json.dumps(plugin.build_popover_card(), ensure_ascii=False))
 
     def test_web_interactions(self):
         import subprocess

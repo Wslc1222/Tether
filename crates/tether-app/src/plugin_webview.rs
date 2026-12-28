@@ -1411,7 +1411,16 @@ entry = "index.html"
             'ok'"#,
         );
         wait("document.querySelector('article img')?.naturalWidth===12");
-        evaluate_editor_script(&view,"window.originalImage=document.querySelector('article img');document.querySelector('#slot').click();'ok'");
+        use tether_plugins::PluginSlot::{CommandTab, RightPanel};
+        plugins_host.set_slot_visible(id, RightPanel, true).unwrap();
+        evaluate_editor_script(
+            &view,
+            "window.originalImage=document.querySelector('article img');'ok'",
+        );
+        plugins_host
+            .set_slot_visible(id, RightPanel, false)
+            .unwrap();
+        plugins_host.set_slot_visible(id, CommandTab, true).unwrap();
         wait("document.body.classList.contains('is-tab') && window.originalImage===document.querySelector('article img')");
         evaluate_editor_script(
             &view,
@@ -1419,7 +1428,6 @@ entry = "index.html"
         );
         assert!(executor.block_on(plugins_host.open_file(&html, None)));
         wait("window.childBridge==='undefined' && document.querySelector('iframe')?.sandbox.value==='allow-scripts'");
-        use tether_plugins::PluginSlot::{CommandTab, RightPanel};
         evaluate_editor_script(
             &view,
             r#"
@@ -1429,10 +1437,13 @@ entry = "index.html"
                 if(String(url).includes('?page=')) window.pageRequests.push(String(url));
                 return originalFetch(url,...args);
             };
-            document.querySelector('#slot').click(); 'ok'"#,
+            'ok'"#,
         );
-        wait("document.body.classList.contains('is-panel')");
+        plugins_host
+            .set_slot_visible(id, CommandTab, false)
+            .unwrap();
         plugins_host.set_slot_visible(id, RightPanel, true).unwrap();
+        wait("document.body.classList.contains('is-panel')");
         assert!(executor.block_on(plugins_host.open_file(&pdf, None)));
         wait("document.querySelector('img.pdf-page')?.naturalWidth>0");
         check_pdf(&view);
@@ -1440,7 +1451,7 @@ entry = "index.html"
             &view,
             r#"Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.getAttribute('aria-label')==='下一页').click(); 'ok'"#,
         );
-        wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
+        wait("Array.from(document.querySelectorAll('#tools small, #menu small')).some(s=>s.textContent==='2 / 3') && document.querySelector('img.pdf-page')?.naturalWidth>0");
         let url = evaluate_editor_script(
             &view,
             r#"
@@ -1461,7 +1472,7 @@ entry = "index.html"
                 &view,
                 r#"String(window.second===document.querySelector('img.pdf-page')
             && window.second.src===window.secondSrc && window.pageRequests.length===2
-            && document.querySelector('#tools small').textContent==='2 / 3')"#
+            && Array.from(document.querySelectorAll('#tools small, #menu small')).some(s=>s.textContent==='2 / 3'))"#
             ),
             "true"
         );
@@ -1481,7 +1492,7 @@ entry = "index.html"
             &view,
             r#"Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.getAttribute('aria-label')==='跳过' && !b.hidden).click(); 'ok'"#,
         );
-        wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
+        wait("Array.from(document.querySelectorAll('#tools small, #menu small')).some(s=>s.textContent==='2 / 3') && document.querySelector('img.pdf-page')?.naturalWidth>0");
 
         // 等 PDF 绘制失败提示消失，后续断言只检查图片重挂载产生的提示。
         wait("document.querySelector('#notice').hidden");

@@ -31,6 +31,7 @@ struct Presented {
     snapshot: Arc<PluginSnapshot>,
     entry: String,
     mode: SurfaceMode,
+    slot: PluginSlot,
     viewport: Size<Pixels>,
     over_limit: bool,
 }
@@ -43,6 +44,18 @@ pub(super) struct Geometry {
     pub inside: Pixels,
     pub outside: Pixels,
     pub header_inset: Pixels,
+}
+
+pub(super) fn full_modal_bounds(viewport: Size<Pixels>) -> Bounds<Pixels> {
+    let width = (viewport.width * 0.9).min(px(1360.));
+    let height = viewport.height * 0.88;
+    Bounds::new(
+        point(
+            (viewport.width - width) * 0.5,
+            (viewport.height - height) * 0.5,
+        ),
+        size(width, height),
+    )
 }
 
 struct TransitionFrame {
@@ -70,11 +83,9 @@ impl SurfaceMorph {
     }
 
     pub fn tracks_tab(&self, plugin: &str, entry: &str) -> bool {
-        self.last.as_ref().is_some_and(|last| {
-            matches!(last.mode, SurfaceMode::Panel | SurfaceMode::Tab)
-                && last.snapshot.manifest.id == plugin
-                && last.entry == entry
-        })
+        self.last
+            .as_ref()
+            .is_some_and(|last| last.snapshot.manifest.id == plugin && last.entry == entry)
     }
 
     pub fn record(&self, border: f32) -> impl IntoElement {
@@ -90,7 +101,7 @@ impl SurfaceMorph {
     pub fn preview(&self, id: &str, slot: PluginSlot) -> Option<&tether_plugins::UiNode> {
         let last = self.last.as_ref()?;
         let (snapshot, source, _) = self.frame.as_ref()?.preview.as_ref()?;
-        (last.mode.slot() == slot && snapshot.manifest.id == id)
+        (last.slot == slot && snapshot.manifest.id == id)
             .then(|| snapshot.views.get(source))
             .flatten()
     }
@@ -111,6 +122,13 @@ impl SurfaceMorph {
             .is_some_and(|d| matches!(d.edge, super::Edge::Panel{limit,..} if d.visual() > limit));
         let previous = self.last.take();
         self.last = current.map(|(snapshot, entry, mode)| Presented {
+            slot: snapshot
+                .manifest
+                .entries
+                .header_actions
+                .iter()
+                .find(|a| a.id == entry)
+                .map_or(mode.slot(), |a| a.surface_slot(mode)),
             snapshot,
             entry,
             mode,
@@ -129,10 +147,7 @@ impl SurfaceMorph {
             self.frame = None;
             return;
         }
-        let changed = matches!(
-            (old.mode, new.mode),
-            (Card | Tab, Panel) | (Panel, Card | Tab)
-        );
+        let changed = old.mode != new.mode;
         self.reset |= changed;
         let bounds = self.measured.get();
         if cx.reduce_motion()
@@ -155,9 +170,9 @@ impl SurfaceMorph {
             self.card_height.set(px(0.));
             let preview = if changed
                 && worker
-                && !new.snapshot.manifest.webview_owns(new.mode.slot())
-                && !new.snapshot.views.contains_key(&new.mode.slot())
-                && old.snapshot.views.contains_key(&old.mode.slot())
+                && !new.snapshot.manifest.webview_owns(new.slot)
+                && !new.snapshot.views.contains_key(&new.slot)
+                && old.snapshot.views.contains_key(&old.slot)
             {
                 let timer = cx.background_executor().timer(CONTENT_WAIT);
                 let view = cx.weak_entity();
@@ -165,7 +180,7 @@ impl SurfaceMorph {
                     timer.await;
                     let _ = view.update(cx, |_, cx| cx.notify());
                 });
-                Some((old.snapshot.clone(), old.mode.slot(), task))
+                Some((old.snapshot.clone(), old.slot, task))
             } else {
                 None
             };
@@ -177,11 +192,9 @@ impl SurfaceMorph {
                 remaining: 1.,
                 preview,
             });
-        } else if old.mode != new.mode {
-            self.frame = None;
         }
         if let Some(frame) = &mut self.frame {
-            let slot = new.mode.slot();
+            let slot = new.slot;
             if now >= frame.preview_until
                 || !worker
                 || new.snapshot.views.contains_key(&slot)

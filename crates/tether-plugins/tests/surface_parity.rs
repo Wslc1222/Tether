@@ -1057,6 +1057,17 @@ fn progressive_surface_requests_and_notifications_are_strict_v3_frames() {
     use serde_json::{json, Value};
     let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let manifest: Value = serde_json::from_str(MANIFEST_SCHEMA_SRC).unwrap();
+    let remote = &schema["$defs"]["PluginRemoteSummary"]["properties"]["entries"]["properties"]
+        ["header_actions"]["items"]["properties"];
+    for field in ["auto_dock", "fullscreen_mode"] {
+        let local = &manifest["$defs"]["HeaderAction"]["properties"][field];
+        assert!(PLUGIN_CONTRACT_DOC.contains(field));
+        assert!(remote[field].is_object() && local.is_object());
+        for key in ["default", "type", "enum"] {
+            assert_eq!(remote[field][key], local[key], "{field}.{key}");
+        }
+    }
     for mode in ["card", "panel", "tab", "overlay", "docked"] {
         let valid = matches!(mode, "card" | "panel" | "tab");
         let request = json!({"id":1,"method":"ui.set_surface","params":{"open":true,"mode":mode,"entry_id":"files"}});

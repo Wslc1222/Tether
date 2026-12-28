@@ -71,6 +71,85 @@ class ProtocolTests(unittest.TestCase):
         self.send(id="open",method="ui.open_file",params=dict(path=str(path),anchor="L2-L4",**params))
         self.assertEqual(self.read(),dict(id="open",ok=True,result=dict(handled=handled)))
 
+    def test_candidates_merge_events_with_recent_and_open_through_host(self):
+        outside = self.other / "secret.md"
+        outside.write_text("private")
+        (self.root / "escape.md").symlink_to(outside)
+        photo = self.root / "a photo.png"
+        photo.write_bytes(b"png")
+        self.event("ui.slot_state", slot="popover", visible=True)
+        request = self.read("core.list_session_events")
+        self.assertEqual(request["params"]["session_id"], "a")
+        self.read("ui.render")
+        self.send(id=request["id"], ok=True, result=dict(has_older=True, events=[
+            dict(id="latest", session_id="a", kind=dict(type="assistant_delta",
+                 text="photo.png) 和 `./a.py#L3`，`escape.md`")),
+            dict(id="tool", session_id="a", kind=dict(type="tool_call", locations=[
+                dict(path=str(outside)), dict(path="missing.txt")]))]))
+        older = self.read("core.list_session_events")
+        self.assertEqual(older["params"]["before_id"], "latest")
+        self.send(id=older["id"], ok=True, result=dict(has_older=False, events=[
+            dict(id="earlier", session_id="a", kind=dict(type="completed", changed_files=["a.py"])),
+            dict(id="first", session_id="a", kind=dict(type="assistant_delta", text="查看 [图](a%20"))]))
+        _, mentions, modified = self.read("ui.render")["params"]["root"]["children"]
+        rows = [r["payload"] for r in mentions["children"][1:]]
+        self.assertEqual([r["path"] for r in rows], [str(photo), str(self.a)])
+        self.assertEqual([r["payload"]["path"] for r in modified["children"][1:]], [str(self.b)])
+        self.event("ui.action", action_id="card_select_file", payload=dict(rows[0], path=str(outside)))
+        self.assertIn("授权范围", json.dumps(self.read("ui.render"), ensure_ascii=False))
+        self.event("ui.action", action_id="card_select_file", payload=rows[0])
+        hero = self.read("ui.render")["params"]["root"]["children"][1]
+        self.assertEqual(hero["key"], "fp-card-hero")
+        self.event("ui.slot_state", slot="popover", visible=False)
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.web("ready")
+        grant = self.read("webview.grant_file_url")
+        self.assertEqual(grant["params"]["path"], str(photo))
+        self.send(id=grant["id"], ok=False, error=dict(code="forbidden"))
+        doc = self.payload()["document"]
+        self.assertIsNone(doc["file_url"])
+        self.assertIn("快速查看", doc["warning"])
+
+    def test_recent_delivery_allows_only_the_exact_external_file(self):
+        external = self.root.parent / "shared.txt"
+        external.write_text("shared")
+        sibling = external.with_name("private.txt")
+        sibling.write_text("private")
+        self.start_panel(external)
+        self.assertTrue(self.payload()["document"]["read_only"])
+        self.web("close", path=str(external))
+        self.assertEqual(self.payload()["tabs"], [])
+        self.event("ui.slot_state", slot="popover", visible=True)
+        request = self.read("core.list_session_events")
+        self.read("ui.render")
+        self.send(id=request["id"], ok=True, result=dict(has_older=False, events=[
+            dict(id="1", session_id="a", kind=dict(type="prompt", text=f"`{external}` `{sibling}`"))]))
+        mentions = self.read("ui.render")["params"]["root"]["children"][1]
+        self.assertEqual(len(mentions["children"]), 2)
+        row = mentions["children"][1]["payload"]
+        self.assertEqual(row["path"], str(external))
+        self.event("ui.action", action_id="card_select_file", payload=row)
+        self.read("ui.render")
+        doc = self.payload()["document"]
+        self.assertEqual(doc["source"], "shared")
+        self.assertTrue(doc["read_only"])
+
+    def test_switch_session_ignores_old_candidates_and_outstanding_page(self):
+        (self.other / "other.py").write_text("new")
+        self.event("ui.slot_state", slot="popover", visible=True)
+        old = self.read("core.list_session_events")
+        row = self.read("ui.render")["params"]["root"]["children"][1]["children"][1]
+        self.event("app.focus_changed", view="command", session_id="b", workspace_id="two")
+        new = self.read("core.list_session_events")
+        self.assertEqual(new["params"]["session_id"], "b")
+        self.assertIn("other.py", json.dumps(self.read("ui.render")))
+        self.send(id=old["id"], ok=True, result=dict(has_older=False, events=[
+            dict(id="old", session_id="a", kind=dict(type="prompt", text="a.py"))]))
+        self.event("ui.action", action_id="card_select_file", payload=row["payload"])
+        reply = json.dumps(self.read("ui.render"), ensure_ascii=False)
+        self.assertNotIn("a.py", reply)
+        self.assertIn("授权范围", reply)
+
     def test_surface_changed_card_renders_and_switches_recent_file(self):
         self.opening(self.a, presentation="panel")
         self.read("ui.set_right_panel")
@@ -91,7 +170,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("card_open_panel", json.dumps(root))
         self.send(id=render["id"], ok=True, result={})
 
-        self.event("ui.action", action_id="card_select_file", payload={"path": str(self.a)})
+        self.event("ui.action", action_id="card_select_file", payload=recent["payload"])
         # 切换近期文件后刷新 popover 卡片并同步当前文档
         switched_render = self.read("ui.render")
         self.assertEqual(switched_render["params"]["slot"], "popover")
@@ -286,8 +365,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_non_command_toggle_and_shrink_use_inspector(self):
         self.event("app.focus_changed", view="plugin:agent-group", workspace_id="two")
-        self.event("ui.action", action_id="card_open_panel")
-        self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
+        self.event("ui.slot_state", slot="right_panel", visible=True)
         self.web("ready")
         self.assertEqual(self.payload()["root"], str(self.other))
         self.web("slot", slot="command_tab")
@@ -797,8 +875,7 @@ class ProtocolTests(unittest.TestCase):
         self.web("sync_draft.ack", scope=sync["scope"], id=sync["id"], entries=entries)
 
     def reopen(self):
-        self.event("ui.action", action_id="card_open_panel")
-        self.assertTrue(self.read("ui.set_right_panel")["params"]["open"])
+        self.event("ui.slot_state", slot="right_panel", visible=True)
         return self.payload()
 
     def test_session_switch_collapses_both_slots_and_restores_only_on_demand(self):

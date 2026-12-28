@@ -311,10 +311,10 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         .unwrap();
     host.dispatch_action_from(
         "usage-panel",
-        "set_page",
-        serde_json::json!({"value":"context"}),
-        "slot",
-        Some(tether_plugins::PluginSlot::Popover),
+        "open_panel",
+        serde_json::json!({"panel":"context"}),
+        "status_item",
+        None,
     )
     .await
     .unwrap();
@@ -329,72 +329,38 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                     .any(|item| item.label == "上下文 25%" && item.active)
                 {
                     let mut ring = false;
-                    let mut stat = false;
+                    let mut runner_heading = false;
+                    let mut remaining_bar = false;
                     tree.visit(&mut |node| match node {
                         UiNode::Chart(chart) if chart.key.as_deref() == Some("ctx-ring") => {
                             ring = matches!(&chart.data, ChartData::Ring { value, value_label: Some(label), .. }
                                 if value.0 == 0.25 && label == "25%");
                         }
-                        UiNode::Stat { label, value, .. } if label == "已用 / 窗口总量" => {
-                            stat = value == "25 / 100";
+                        UiNode::Text { value, .. } if value == "测试执行器" => {
+                            runner_heading = true;
+                        }
+                        UiNode::Chart(chart) => {
+                            if let ChartData::Meter { items } = &chart.data {
+                                remaining_bar |= items.iter().any(|item| {
+                                    item.value_label.as_deref() == Some("20%")
+                                        && item.value.0 == 0.2
+                                });
+                            }
                         }
                         _ => {}
                     });
-                    assert!(ring && stat);
-                    break;
+                    if ring && runner_heading && remaining_bar {
+                        assert!(snap.status_items.iter().any(|item| item.label == "额度 20%"
+                            && item.active
+                            && item
+                                .tooltip
+                                .as_deref()
+                                .is_some_and(|text| text.contains("每日"))
+                            && item.tone.as_deref() == Some("warning")));
+                        break;
+                    }
                 }
             }
-        }
-    })
-    .await
-    .unwrap();
-    host.dispatch_action_from(
-        "usage-panel",
-        "open_panel",
-        serde_json::json!({"panel": "quota"}),
-        "status_item",
-        None,
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = host.snapshot("usage-panel").unwrap();
-            if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::Popover) {
-                let mut quota_page = false;
-                let mut runner_heading = false;
-                let mut remaining_bar = false;
-                tree.visit(&mut |node| match node {
-                    UiNode::Segmented {
-                        selected: Some(page),
-                        action_id,
-                        ..
-                    } if page == "quota" && action_id == "set_page" => quota_page = true,
-                    UiNode::Text { value, .. } if value == "测试执行器" => {
-                        runner_heading = true
-                    }
-                    UiNode::Chart(chart) => {
-                        if let ChartData::Meter { items } = &chart.data {
-                            remaining_bar |= items.iter().any(|item| {
-                                item.value_label.as_deref() == Some("20%") && item.value.0 == 0.2
-                            });
-                        }
-                    }
-                    _ => {}
-                });
-                if quota_page {
-                    assert!(runner_heading && remaining_bar);
-                    assert!(snap.status_items.iter().any(|item| item.label == "额度 20%"
-                        && item.active
-                        && item
-                            .tooltip
-                            .as_deref()
-                            .is_some_and(|text| text.contains("每日"))
-                        && item.tone.as_deref() == Some("warning")));
-                    break;
-                }
-            }
-            changes.recv().await.unwrap();
         }
     })
     .await

@@ -10,11 +10,40 @@ pub(in crate::host) enum ActionOrigin {
     Remote(Surface),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Selection {
+    plugin_id: String,
+    entry_id: Option<String>,
+    mode: SurfaceMode,
+    slot: PluginSlot,
+}
+
+impl Selection {
+    fn notify(
+        &self,
+        process: Option<&RpcClient>,
+        page: Option<&RpcClient>,
+        surface: &str,
+        visible: bool,
+    ) {
+        let Some(entry_id) = &self.entry_id else {
+            return;
+        };
+        let change = json!({"entry_id":entry_id,"mode":self.mode,"visible":visible});
+        if let Some(process) = process {
+            process.try_notify("ui.surface_changed", change.clone());
+        }
+        if let Some(page) = page {
+            page.try_notify("plugins.webview_event", json!({"plugin_id":self.plugin_id,"surface_id":surface,"event":"ui.surface_changed","params":change}));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SurfaceState {
     right_panel: Value,
     active_main: Option<(String, bool)>,
-    right_surface: Option<(String, Option<String>, SurfaceMode)>,
+    right_surface: Option<Selection>,
     command_tabs: Vec<Value>,
     popover: Value,
     modal: Value,
@@ -23,6 +52,26 @@ pub(super) struct SurfaceState {
 }
 
 impl SurfaceState {
+    pub(super) fn acknowledge(
+        &mut self,
+        data: &PluginData,
+        slot: PluginSlot,
+        visible: bool,
+        surface: &str,
+        page: Option<&RpcClient>,
+    ) {
+        let m = &data.snapshot.manifest;
+        let before = self.right_surface.clone();
+        self.update(m, slot, visible, &Value::Null);
+        if let Some(old) = before.filter(|s| {
+            s.slot == PluginSlot::Modal
+                && s.plugin_id == m.id
+                && self.right_surface.as_ref() != Some(s)
+        }) {
+            old.notify(data.rpc.as_deref(), page, surface, false);
+        }
+    }
+
     pub(super) fn update(
         &mut self,
         m: &PluginManifest,
@@ -47,13 +96,24 @@ impl SurfaceState {
             {
                 self.active_main = None;
             }
+            if self.right_surface.as_ref().is_some_and(|s| {
+                s.slot == PluginSlot::Modal
+                    && self
+                        .active_main
+                        .as_ref()
+                        .and_then(|(view, _)| view.strip_prefix("plugin:"))
+                        != Some(&s.plugin_id)
+            }) {
+                self.right_surface = None;
+                self.modal = Value::Null;
+            }
             return;
         }
-        if !open
+        if (!open || (slot == PluginSlot::Modal && !params.is_null()))
             && self
                 .right_surface
                 .as_ref()
-                .is_some_and(|(owner, _, mode)| owner == id && mode.slot() == slot)
+                .is_some_and(|s| s.slot == slot && (s.plugin_id == *id || open))
         {
             self.right_surface = None;
         }
@@ -65,19 +125,21 @@ impl SurfaceState {
                 _ => None,
             };
             if let Some(mode) = mode {
-                let mut entries = m
-                    .entries
-                    .header_actions
-                    .iter()
-                    .filter(|a| a.surface_modes(&m.slots).contains(&mode));
+                let mut entries = m.entries.header_actions.iter().filter(|a| {
+                    a.surface_slot(mode) == slot && a.surface_modes(&m.slots).contains(&mode)
+                });
                 let entry = entries.next().filter(|_| entries.next().is_none());
                 if !entry.is_some_and(|a| a.placement == HeaderActionPlacement::System)
-                    && self
-                        .right_surface
-                        .as_ref()
-                        .is_none_or(|(owner, _, old)| owner != id || mode != *old)
+                    && self.right_surface.as_ref().is_none_or(|s| {
+                        s.slot != PluginSlot::Modal && (s.plugin_id != *id || mode != s.mode)
+                    })
                 {
-                    self.right_surface = Some((id.clone(), entry.map(|a| a.id.clone()), mode));
+                    self.right_surface = Some(Selection {
+                        plugin_id: id.clone(),
+                        entry_id: entry.map(|a| a.id.clone()),
+                        mode,
+                        slot,
+                    });
                 }
             }
         }
@@ -224,8 +286,8 @@ impl RpcDispatcher {
             };
             Some(json!({
                 "right_panel": panel,
-                "right_surface": state.right_surface.as_ref().map(|(plugin_id,entry_id,mode)| json!({
-                    "plugin_id":plugin_id,"entry_id":entry_id,"mode":mode,"visible":true
+                "right_surface": state.right_surface.as_ref().map(|s| json!({
+                    "plugin_id":s.plugin_id,"entry_id":s.entry_id,"mode":s.mode,"visible":true
                 })),
                 "command_tabs": state.command_tabs,
                 "popover": state.popover,
@@ -414,13 +476,16 @@ impl RpcDispatcher {
             "popover" => Some(SurfaceMode::Card),
             "right_panel" => Some(SurfaceMode::Panel),
             "command_tab" => Some(SurfaceMode::Tab),
+            "modal" if progressive => Some(SurfaceMode::Tab),
             "toast" | "modal" => None,
             _ => return Err(RpcError::invalid_params("未知表面类型")),
         };
         let mut candidates = self.manifest.entries.header_actions.iter().filter(|entry| {
             entry_id.is_none_or(|id| entry.id == id)
-                && requested
-                    .is_some_and(|mode| entry.surface_modes(&self.manifest.slots).contains(&mode))
+                && requested.is_some_and(|mode| {
+                    (progressive || entry.surface_slot(mode) == mode.slot())
+                        && entry.surface_modes(&self.manifest.slots).contains(&mode)
+                })
         });
         let entry = candidates.next().filter(|_| candidates.next().is_none());
         let system = entry.is_some_and(|e| e.placement == HeaderActionPlacement::System);
@@ -433,95 +498,154 @@ impl RpcDispatcher {
             .upgrade()
             .map(|h| h.focus.lock().unwrap().clone())
             .unwrap_or_default();
-        let mut wire = params.clone();
-        if progressive {
-            wire = json!({"open":open});
-            if requested == Some(SurfaceMode::Card) {
-                wire["action_id"] = json!(entry_id);
-            }
-        }
         let (has_remote, remote_only) = self.route(|remote, targets, remote_only, origin| {
             let has_remote = !targets.is_empty();
-            if (kind != "toast" && matches!(origin, ActionOrigin::Desktop)) || (!has_remote && progressive) {
+            if (kind != "toast" && matches!(origin, ActionOrigin::Desktop))
+                || (!has_remote && progressive)
+            {
                 return Ok((false, false));
             }
             if !has_remote || (kind == "toast" && !matches!(origin, ActionOrigin::Remote(_))) {
                 for rpc in remote.subscribers.values() {
-                    rpc.try_notify("plugins.surface_event",
-                        json!({"plugin_id":id,"surface_id":null,"kind":kind,"params":wire}));
+                    rpc.try_notify(
+                        "plugins.surface_event",
+                        json!({"plugin_id":id,"surface_id":null,"kind":kind,"params":params}),
+                    );
                 }
                 return Ok((has_remote, remote_only));
             }
             for key in targets {
                 let Some(rpc) = remote.subscribers.get(&key.0) else {
-                    if remote_only { return Err(RpcError::unavailable("远程宿主未订阅 plugins")); }
+                    if remote_only {
+                        return Err(RpcError::unavailable("远程宿主未订阅 plugins"));
+                    }
                     continue;
                 };
-                let page_active = remote.active.get(&key).is_some_and(|page| page.plugin_id == *id);
-                let notify = |entry: Option<&str>, mode:SurfaceMode, visible:bool| {
-                    let Some(entry_id) = entry else {return};
-                    let change = json!({"entry_id":entry_id,"mode":mode,"visible":visible});
-                    if let Some(process) = &process { process.try_notify("ui.surface_changed", change.clone()); }
-                    if page_active {
-                        rpc.try_notify("plugins.webview_event", json!({"plugin_id":id,"surface_id":key.1,"event":"ui.surface_changed","params":change}));
-                    }
+                let page_active = remote
+                    .active
+                    .get(&key)
+                    .is_some_and(|page| page.plugin_id == *id);
+                let notify = |selection: &Selection, visible| {
+                    selection.notify(
+                        process.as_deref(),
+                        page_active.then_some(rpc.as_ref()),
+                        &key.1,
+                        visible,
+                    );
                 };
                 let state = remote.states.entry(key.clone()).or_default();
-                if open && requested.is_some() && (progressive || self.manifest.entries.header_actions.iter().any(|e| e.explicit())) {
-                    let Some(action) = entry else { return Err(RpcError::invalid_params("无法确定入口")); };
-                    let (view, accepts) = state.active_main.as_ref().map_or(("command",false), |(v,a)| (v.as_str(),*a));
-                    if !action.accepts_view(&self.manifest, view, accepts) || !action.requires.iter().all(|r| {
-                        use crate::ContextRequirement::*;
-                        focus_context.view == view && match r {
-                            Workspace => focus_context.workspace_id.is_some(),
-                            Session => focus_context.session_id.is_some(),
-                            Runners => !focus_context.runner_ids.is_empty(),
+                if open
+                    && requested.is_some()
+                    && (progressive
+                        || self
+                            .manifest
+                            .entries
+                            .header_actions
+                            .iter()
+                            .any(|e| e.explicit()))
+                {
+                    let Some(action) = entry else {
+                        return Err(RpcError::invalid_params("无法确定入口"));
+                    };
+                    let (view, accepts) = state
+                        .active_main
+                        .as_ref()
+                        .map_or(("command", false), |(v, a)| (v.as_str(), *a));
+                    if !action.accepts_view(&self.manifest, view, accepts)
+                        || !action.requires.iter().all(|r| {
+                            use crate::ContextRequirement::*;
+                            focus_context.view == view
+                                && match r {
+                                    Workspace => focus_context.workspace_id.is_some(),
+                                    Session => focus_context.session_id.is_some(),
+                                    Runners => !focus_context.runner_ids.is_empty(),
+                                }
+                        })
+                    {
+                        if remote_only {
+                            return Err(RpcError::unavailable("当前视图不接纳该入口"));
                         }
-                    }) {
-                        if remote_only { return Err(RpcError::unavailable("当前视图不接纳该入口")); }
                         continue;
                     }
                 }
                 let send = |kind: &str, params: &Value| {
-                    if rpc.try_notify("plugins.surface_event", json!({
-                        "plugin_id":id,"surface_id":key.1,"kind":kind,"params":params
-                    })) { Ok(()) } else { Err(RpcError::unavailable("无法投递远程形态")) }
+                    if rpc.try_notify(
+                        "plugins.surface_event",
+                        json!({
+                            "plugin_id":id,"surface_id":key.1,"kind":kind,"params":params
+                        }),
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(RpcError::unavailable("无法投递远程形态"))
+                    }
                 };
-                let mut mode = requested;
-                if progressive && params.get("mode").is_none() {
-                    if let Some((owner, old_entry, old)) = &state.right_surface {
-                        if owner == id && old_entry.as_deref() == entry_id { mode = Some(*old); }
-                    }
+                if kind == "toast" {
+                    send(kind, &params)?;
+                    continue;
                 }
-                let target = mode.map(|mode| (id.clone(), entry.map(|e| e.id.clone()), mode));
                 let before = state.right_surface.clone();
+                let previous = before.as_ref().filter(|s| s.plugin_id == *id);
+                let mode = if progressive && params.get("mode").is_none() {
+                    previous
+                        .filter(|s| s.entry_id.as_deref() == entry_id)
+                        .map(|s| s.mode)
+                        .or(requested)
+                } else {
+                    requested
+                };
+                let target = mode.map(|mode| Selection {
+                    plugin_id: id.clone(),
+                    entry_id: entry.map(|e| e.id.clone()),
+                    mode,
+                    slot: entry.map_or(mode.slot(), |e| e.surface_slot(mode)),
+                });
+                let slot = target.as_ref().map_or(PluginSlot::Modal, |s| s.slot);
                 if tracked {
-                    if progressive && (open == (before == target)) { continue; }
-                    if let Some((owner, old_entry, old)) = &before {
-                        if open && owner == id && Some(*old) != mode {
-                            send(old.kind(), &json!({"open":false}))?;
-                            state.update(&self.manifest, old.slot(), false, &Value::Null);
-                            notify(old_entry.as_deref(),*old,false);
+                    if progressive && (open == (before == target)) {
+                        continue;
+                    }
+                    if let Some(old) = previous.filter(|s| open && s.slot != slot) {
+                        send(old.mode.kind_in(old.slot), &json!({"open":false}))?;
+                        state.update(&self.manifest, old.slot, false, &Value::Null);
+                        notify(old, false);
+                    }
+                }
+                if system
+                    && progressive
+                    && (open
+                        == (state.popover["plugin_id"] == *id
+                            && state.popover["action_id"].as_str() == entry_id))
+                {
+                    continue;
+                }
+                let payload = if !progressive {
+                    params.clone()
+                } else {
+                    match slot {
+                        PluginSlot::Popover => json!({"open":open,"action_id":entry_id}),
+                        PluginSlot::Modal if open => json!({"open":true,"size":"full"}),
+                        _ => json!({"open":open}),
+                    }
+                };
+                send(mode.map_or(kind, |m| m.kind_in(slot)), &payload)?;
+                state.update(&self.manifest, slot, open, &payload);
+                if tracked && open {
+                    state.right_surface = target.clone();
+                }
+                if before != state.right_surface {
+                    if let Some(old) = previous.filter(|s| s.slot == slot) {
+                        notify(old, false);
+                    }
+                    if tracked && open {
+                        if let Some(next) = &target {
+                            notify(next, true);
                         }
                     }
                 }
-                let mut payload = wire.clone();
-                if progressive && mode != Some(SurfaceMode::Card) { payload = json!({"open":open}); }
-                if system && progressive && (open == (state.popover["plugin_id"] == *id && state.popover["action_id"].as_str() == entry_id)) {continue;}
-                send(mode.map(SurfaceMode::kind).unwrap_or(kind), &payload)?;
-                if kind != "toast" {
-                    let slot = mode.map_or(PluginSlot::Modal, SurfaceMode::slot);
-                    state.update(&self.manifest, slot, open, &payload);
-                    if tracked && open { state.right_surface = target; }
-                    if let Some(mode) = mode {
-                        if tracked && before != state.right_surface {
-                            if let Some((owner, old_entry, old)) = &before {
-                                if owner == id && *old == mode {notify(old_entry.as_deref(),*old,false);}
-                            }
-                            if open { notify(entry.map(|a|a.id.as_str()), mode, true); }
-                        } else if system {
-                            notify(entry_id,mode,open);
-                        }
+                if system {
+                    if let Some(next) = &target {
+                        notify(next, open);
                     }
                 }
             }

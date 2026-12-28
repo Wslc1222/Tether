@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 
 pub(super) enum SurfaceCommand {
     Set(tether_plugins::SetSurfaceParams),
+    RestoreInspector(String),
     Card(SetPopoverParams),
     Panel(SetRightPanelParams),
     Tab(tether_plugins::SetCommandTabParams),
@@ -565,7 +566,18 @@ impl TetherWindow {
         let mut tab = None;
         let mut request = match command {
             SurfaceCommand::Set(request) => request,
+            SurfaceCommand::RestoreInspector(entry) => {
+                role = Some(RightPanelRole::Inspector);
+                SetSurfaceParams {
+                    open: true,
+                    mode: Some(Panel),
+                    entry_id: Some(entry),
+                }
+            }
             SurfaceCommand::Tab(p) => {
+                if !manifest.slots.contains(&PluginSlot::CommandTab) {
+                    return Err(RpcError::new("forbidden", "插件未声明 command_tab 槽位"));
+                }
                 let open = p.open;
                 tab = Some(p);
                 SetSurfaceParams {
@@ -597,20 +609,24 @@ impl TetherWindow {
         {
             request.entry_id = self.plugins.right.tab_entries.get(plugin).cloned();
         }
-        let entry = if progressive
-            || request.entry_id.is_some()
-            || (request.open && manifest.entries.header_actions.iter().any(|a| a.explicit()))
-        {
-            Some(manifest.resolve_surface(&request)?)
-        } else if request.open && request.mode == Some(Card) {
-            manifest
-                .entries
-                .header_actions
-                .iter()
-                .find(|a| a.mode == tether_plugins::HeaderActionMode::Popover)
-        } else {
-            None
-        };
+        let entry =
+            if progressive
+                || request.entry_id.is_some()
+                || (request.open && manifest.entries.header_actions.iter().any(|a| a.explicit()))
+            {
+                Some(manifest.resolve_surface_in_slot(
+                    &request,
+                    tab.as_ref().map(|_| PluginSlot::CommandTab),
+                )?)
+            } else if request.open && request.mode == Some(Card) {
+                manifest
+                    .entries
+                    .header_actions
+                    .iter()
+                    .find(|a| a.mode == tether_plugins::HeaderActionMode::Popover)
+            } else {
+                None
+            };
         let system =
             entry.is_some_and(|a| a.placement == tether_plugins::HeaderActionPlacement::System);
         let selected = if system {
@@ -653,7 +669,8 @@ impl TetherWindow {
         let mode = request
             .mode
             .ok_or_else(|| RpcError::invalid_params("缺少形态"))?;
-        if !manifest.slots.contains(&mode.slot()) {
+        let slot = entry.map_or(mode.slot(), |a| a.surface_slot(mode));
+        if !manifest.slots.contains(&slot) {
             return Err(if mode == Panel {
                 RpcError::unavailable("插件未声明 right_panel 槽位")
             } else {
@@ -682,6 +699,30 @@ impl TetherWindow {
                 return Err(RpcError::unavailable("插件右栏在当前视图不可用"));
             }
         }
+        if slot == PluginSlot::Modal {
+            if !request.open {
+                self.close_plugin_modal(window, cx);
+                return Ok(());
+            }
+            let entry = request.entry_id.expect("升格弹窗已解析入口");
+            let from = previous
+                .filter(|s| s.entry_id.as_ref() == Some(&entry) && matches!(s.mode, Card | Panel))
+                .map(|s| s.mode);
+            let source = crate::ui::PromotedModal {
+                entry,
+                from,
+                inspector: self.plugins.right.inspector.is_some(),
+                view: self.view.clone(),
+                scan: self.plugins.scan,
+            };
+            self.open_plugin_modal(plugin.into(), None, ModalSize::Full, window, cx)?;
+            if from == Some(Panel) {
+                self.dismiss_visible_panel(cx);
+                self.plugins.exiting_panel = None;
+            }
+            self.promoted_modal = Some(source);
+            return Ok(());
+        }
         let title = manifest.name.clone();
         let icon = manifest.icon.clone();
         let entry_id = request.entry_id;
@@ -694,6 +735,10 @@ impl TetherWindow {
                     && matches!(mode, Card | Tab)
             });
         let migrate = !system && (progressive || entry.is_some_and(|e| e.explicit()));
+        if request.open && migrate && self.promoted_modal.is_some() {
+            self.promoted_modal = None;
+            self.close_plugin_modal(window, cx);
+        }
         if request.open && mode != Tab && !system && (mode == Panel || migrate) {
             if let Some(destination) = self.take_tab_return_view(plugin) {
                 self.plugins.active_command_tab = None;
@@ -706,7 +751,11 @@ impl TetherWindow {
                 self.change_view(destination, window, cx);
             }
             if migrate && self.plugins.active_command_tab.as_deref() == Some(plugin) {
-                self.plugins.active_command_tab = None;
+                if mode == Card && active_tab {
+                    self.activate_command_tab(None, window, cx);
+                } else {
+                    self.plugins.active_command_tab = None;
+                }
             }
         }
         match mode {
@@ -879,6 +928,7 @@ impl TetherWindow {
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| manifest.name.clone());
         let restart_count = card.snapshot.restart_count;
+        self.promoted_modal = None;
         self.dismiss_plugin_popover(cx);
         self.close_system_popover(cx);
         if let Some(modal) = self
@@ -922,6 +972,21 @@ impl TetherWindow {
         let Some(mut modal) = self.plugins.modal.take() else {
             return false;
         };
+        let source = self.promoted_modal.take().filter(|source| {
+            self.view == source.view
+                && self.plugins.scan == source.scan
+                && self
+                    .plugins
+                    .cards
+                    .get(&modal.plugin_id)
+                    .is_some_and(|card| {
+                        card.running()
+                            && card.snapshot.enabled
+                            && card.snapshot.restart_count == modal.restart_count
+                    })
+        });
+        // 回缩由原卡片或面板接续动画，避免同一内容在退场弹窗中重复挂载。
+        let immediate = cx.reduce_motion() || source.as_ref().is_some_and(|s| s.from.is_some());
         self.close_model_picker(window, cx, false);
         if let Some(dialog) = self.plugins.dialog.as_mut() {
             dialog.return_focus = modal.return_focus.take();
@@ -932,12 +997,34 @@ impl TetherWindow {
             .filter(|dialog| dialog.focus.is_focused(window))
         {
             dialog.return_focus = modal.return_focus.take();
-        } else if cx.reduce_motion() {
+        } else if immediate {
             restore_focus(modal.return_focus.take(), window, cx);
         } else {
             modal.focus.focus(window, cx);
         }
-        if cx.reduce_motion() {
+        if let Some(source) = source {
+            if let Some(mode) = source.from {
+                let command = if source.inspector && mode == tether_plugins::SurfaceMode::Panel {
+                    SurfaceCommand::RestoreInspector(source.entry)
+                } else {
+                    SurfaceCommand::Set(tether_plugins::SetSurfaceParams {
+                        entry_id: Some(source.entry),
+                        mode: Some(mode),
+                        open: true,
+                    })
+                };
+                // 重新校验入口，业务焦点已失效时只关闭弹窗。
+                let _ = self.apply_surface(&modal.plugin_id, command, window, cx);
+            } else {
+                self.plugins
+                    .right
+                    .views
+                    .entry(self.view.clone())
+                    .or_default()
+                    .auto_open_suppressed = true;
+            }
+        }
+        if immediate {
             self.set_overlay_open("plugin-modal", false, cx);
         } else {
             self.plugins.exiting_modal = Some(modal);

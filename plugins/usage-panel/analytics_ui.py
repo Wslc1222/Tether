@@ -213,12 +213,31 @@ def quota_meter_items(limits):
     return items
 
 
-PANEL_WINDOWS = {"1": "24h", "3": "3天", "7": "7天", "14": "14天"}
-WINDOWS = {**PANEL_WINDOWS, "30": "30天", "0": "全部"}
+WINDOWS = {"1": "24h", "3": "3天", "7": "7天", "14": "14天", "30": "30天", "0": "全部"}
 MODES = {"delta": "近 N 天增量", "cumulative": "全部存量累计"}
 SOURCES = {"*": "全部来源", "local": "本地创建", "bot": "Bot 创建", "participated": "含 Bot 参与"}
 DIMENSIONS = {"model": "模型", "workspace_id": "工作区", "runner_id": "执行器", "origin_type": "来源"}
 SORTS = {"total_tokens": "总消耗", "uncached": "未命中输入", "output_tokens": "输出", "activity": "最近活跃"}
+
+
+def icon_well(name, *, size=15, box_size=30, radius=10):
+    return dict(
+        kind="box",
+        width=box_size,
+        height=box_size,
+        align="center",
+        justify="center",
+        node_style=dict(
+            bg="$surface.elevated",
+            border_width=1,
+            border_color="$border.hairline",
+            radius=radius,
+            elevation="card",
+            inner_highlight=True,
+            flex_shrink=0,
+        ),
+        children=[dict(kind="icon", name=name, size=size, tone="accent")],
+    )
 
 
 def row(*children, gap="sm", wrap=True, node_style=None):
@@ -230,7 +249,7 @@ def row(*children, gap="sm", wrap=True, node_style=None):
 
 def card(*children, node_style=None, **attrs):
     node = dict(kind="box", direction="column", gap="sm", children=list(children), **attrs)
-    node["node_style"] = dict(padding=12, radius=13, border_width=1, border_color="$border.hairline",
+    node["node_style"] = dict(padding=12, radius=14, border_width=1, border_color="$border.hairline",
                               bg="$surface.elevated", inner_highlight=True, elevation="card", flex_shrink=0)
     if node_style:
         node["node_style"].update(node_style)
@@ -258,7 +277,7 @@ def stamp(ms):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
 
 
-def kpi(label, value, unit=None, hint=None, highlight=False):
+def kpi(label, value, unit=None, hint=None, highlight=False, *, soft=False):
     stat = dict(kind="stat", label=label, value=value)
     if unit:
         stat["unit"] = unit
@@ -266,9 +285,14 @@ def kpi(label, value, unit=None, hint=None, highlight=False):
         stat["hint"] = hint
     if highlight:
         stat["node_style"] = dict(text_color="$accent.text")
-    return card(stat, node_style=dict(padding=[8, 10], radius=10, elevation="none",
-                                      bg="$tint.soft" if highlight else "$surface.soft",
-                                      border_color="$accent" if highlight else "$border.hairline"))
+    if soft:
+        return card(stat, node_style=dict(padding=[6, 8], radius=10, elevation="none",
+                                          inner_highlight=False,
+                                          bg="$tint.soft" if highlight else "$surface.soft",
+                                          border_color="$border.hairline"))
+    return card(stat, node_style=dict(padding=[10, 12], radius=12,
+                                      bg="$surface.elevated",
+                                      border_color="$border.hairline"))
 
 
 def cache_rows(hit, miss, write):
@@ -293,32 +317,24 @@ def runner_status(account):
     return low, "告急" if low <= 5 else "偏低" if low <= 20 else "正常"
 
 
-def quota_card(runner, name, account, slot, samples=None, folded=False, page=0):
+def quota_card(runner, name, account, slot, samples=None, folded=False):
     low, status = runner_status(account)
     tone = quota_tone(low)
-    compact_card = slot == "quota"
     heading = [brand(runner), text(name, "label")]
     plan = (account.get("plan") or {}).get("label")
     if plan:
         heading.append(dict(kind="badge", label=plan, tone="muted"))
     heading.extend([dict(kind="spacer", size="flex"), dict(kind="badge", label=status, tone=tone)])
     head = row(*heading, wrap=False, gap="xs")
-    if slot == "panel":
-        head.update(action_id="fold_runner", payload=dict(runner=runner),
-                    node_style=dict(radius=6, hover=dict(bg="$surface.soft")))
-        heading_icon = "chevron-right" if folded else "chevron-down"
-        head["children"].append(dict(kind="icon", name=heading_icon, size=13))
     children = [head]
     limits = account.get("limits") if account.get("state") == "ok" else None
     if not folded and not limits:
         message = {"未登录": "请在执行器中登录后刷新额度", "刷新失败": "无法获取套餐额度，请稍后刷新",
                    "不支持": "该执行器暂不支持额度查询"}.get(status, "暂无额度数据")
         children.append(caption(message))
-    elif not folded and compact_card:
-        children.append(meter_chart(f"quota-meter-{runner}", quota_meter_items(limits[page*3:page*3+3]), compact=True))
     elif not folded:
         for i, (limit, item) in enumerate(zip(limits, quota_meter_items(limits))):
-            sample = samples.get((runner, limit.get("id") or limit.get("label") or "", limit.get("window_minutes")))
+            sample = (samples or {}).get((runner, limit.get("id") or limit.get("label") or "", limit.get("window_minutes")))
             label = sample["label"] if sample else "持续追踪中"
             change = {"持续追踪中": "采样不足", "已重置周期": "已重置 · 不可比",
                       "套餐变更": "套餐变更 · 不可比"}.get(label, label)
@@ -331,8 +347,7 @@ def quota_card(runner, name, account, slot, samples=None, folded=False, page=0):
             children.append(dict(kind="column", gap="xs", children=[
                 meter_chart(f"{slot}-meter-{runner}-{i}", [item]), row(*history, gap="xs", wrap=False),
             ]))
-    return card(*children, key=f"{slot}-card-{runner}",
-                node_style=dict(bg="$surface.island", padding=[8,10], gap=7) if compact_card else None)
+    return card(*children, key=f"{slot}-card-{runner}")
 
 
 def daily_bars(key, points):
@@ -412,10 +427,16 @@ class Analysis:
         spacer = dict(kind="spacer", size="flex")
         tracked = stamp(ledger.tracking_started_at_ms)[:10].replace("-", "/")
         header = [row(
-            text("用量与额度分析", "title"), caption(f"自 {tracked} 追踪 · {panel.updated_label()}"), spacer,
+            icon_well("gauge", size=15, box_size=30, radius=10),
+            dict(kind="column", gap="none", children=[
+                text("用量与额度分析", "title"),
+                caption(f"自 {tracked} 追踪 · {panel.updated_label()}"),
+            ]),
+            spacer,
             choice("analysis_mode", MODES, self.mode),
             button("refresh_accounts", "刷新额度", icon="refresh-cw", disabled=bool(panel.refresh_requests),
-                   node_style=dict(radius=14)),
+                   node_style=dict(radius=999)),
+            gap="sm",
         )]
         filters = {
             "analysis_runner": ({"*": "全部执行器", **runners}, self.runner),
@@ -427,14 +448,14 @@ class Analysis:
         else:
             controls = [choice("analysis_days", WINDOWS, None if self.custom else str(days)),
                         button("analysis_custom", f"自定义 · {days}天" if self.custom else "自定义",
-                               tone="primary" if self.custom else "ghost")]
+                               tone="primary" if self.custom else "ghost", node_style=dict(radius=999))]
         controls.append(spacer)
         for action, (options, selected) in filters.items():
             label = options.get(selected, selected)
             controls.append(button("analysis_filter", short_label(label, 14), key=action, tooltip=label,
                                    payload=dict(value=action), icon="chevron-down",
                                    tone="secondary" if selected != "*" or action == self.open_filter else "outline",
-                                   node_style=dict(radius=14)))
+                                   node_style=dict(radius=999)))
         controls.append(button("analysis_clear", "清空", tone="ghost"))
         header.append(row(*controls, gap="xs"))
         if self.open_filter:
@@ -442,7 +463,7 @@ class Analysis:
             items, pages = self.page("filters", list(options.items()), 6)
             header.append(row(*[
                 button(self.open_filter, short_label(label, 12), tooltip=label, payload=dict(value=value),
-                       tone="secondary" if value == selected else "ghost", node_style=dict(radius=12))
+                       tone="secondary" if value == selected else "ghost", node_style=dict(radius=999))
                 for value, label in items
             ], *pages, gap="xs", wrap=False))
 
@@ -471,8 +492,8 @@ class Analysis:
                      grid(min(4, len(quotas)), 265, quotas) if quotas else caption("暂无额度快照")])
         if report["samples"]:
             cache = card(text("缓存复用效率", "label"),
-                         row(ring_chart("analysis-cache-ring", report["hit_rate"], "$accent",
-                                        size=104, subtitle="命中率"),
+                         row(ring_chart("analysis-cache-ring", report["hit_rate"], "$status.ok",
+                                        size=104, ring_width=8, subtitle="命中率"),
                              dict(kind="box", grow=True, children=[
                                  cache_rows(report["cached_input_tokens"], report["uncached"], report["cache_write_tokens"])
                              ]), wrap=False), key="analysis-hero-cache")
@@ -509,7 +530,8 @@ class Analysis:
             body.append(grid(2, 340, [cache, trend, bars, breakdown]))
 
             sessions, pages = self.page("ranking", report["sessions"], 20)
-            ranking = [row(text("高消耗会话排行", "label"), spacer, choice("analysis_sort", SORTS, self.sort))]
+            ranking = [row(text("高消耗会话排行", "label"), spacer, choice("analysis_sort", SORTS, self.sort),
+                           node_style=dict(padding=[5, 7, 4, 7]))]
             for item in sessions:
                 deleted = item["deleted"]
                 title = dict(kind="badge", label="已删除会话", tone="muted") if deleted else text(item["title"] or "未命名会话", "label")
@@ -521,18 +543,18 @@ class Analysis:
                 link = row(brand(item["runner_id"] or "", 20),
                            dict(kind="column", grow=True, gap="none", children=[title, caption(" · ".join(filter(None, labels)))]),
                            dict(kind="column", align="end", gap="none", children=[text(metric, "label"), caption(note)]),
-                           wrap=False, node_style=dict(padding=8, radius=8))
+                           wrap=False, node_style=dict(padding=[6, 8], radius=9))
                 if not deleted:
                     link.update(action_id="analysis_session", payload=dict(session_id=item["session_id"]))
-                    link["node_style"]["hover"] = dict(bg="$surface.soft")
+                    link["node_style"]["hover"] = dict(bg="$tint.soft")
                     link["children"].append(dict(kind="icon", name="chevron-right", size=14))
                 ranking.append(link)
-            body.append(card(*ranking, *pages, key="analysis-ranking"))
+            body.append(card(*ranking, *pages, key="analysis-ranking", node_style=dict(padding=6, gap=2)))
 
-        content = dict(kind="column", gap="md", node_style=dict(padding=[16, 20, 28, 20], max_width=1440),
+        content = dict(kind="column", gap="md", node_style=dict(padding=[10, 20, 28, 20], max_width=1440),
                        children=body)
-        return dict(kind="column", grow=True, gap="none", children=[
-            dict(kind="column", gap="sm", node_style=dict(bg="$surface.island", padding=[12, 20], flex_shrink=0),
-                 children=header), dict(kind="divider"),
+        return dict(kind="column", grow=True, gap="none", node_style=dict(bg="$canvas"), children=[
+            dict(kind="column", gap="sm", node_style=dict(padding=[14, 20, 8, 20], flex_shrink=0),
+                 children=header),
             dict(kind="scroll", grow=True, key="analysis-scroll", children=[content]),
         ])

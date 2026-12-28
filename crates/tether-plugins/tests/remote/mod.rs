@@ -1324,3 +1324,157 @@ async fn message_block_context_is_atomic_for_renders_and_patches() {
     assert_eq!(patches[0]["node"]["action_id"], "go");
     assert!(host.stop_all().await.is_empty());
 }
+
+#[tokio::test]
+async fn remote_modal_full_keeps_logical_tab_and_physical_visibility_per_viewport() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(
+        root,
+        "room",
+        r#"
+slots=["main_view","popover","right_panel","modal"]
+[entries.rail]
+target="main_view"
+label="房间"
+icon="users"
+[[entries.header_actions]]
+id="local"
+mode="popover"
+icon="users"
+label="成员"
+scope="view_local"
+auto_dock=false
+fullscreen_mode="modal_full"
+surfaces=["card","panel","tab"]
+"#,
+    );
+    let host = discover(runtime(), root, [root]);
+    host.start_enabled_plugins().await;
+    let list = call(&host, "bridge", "plugins.list", json!({})).await;
+    let summary = list["result"]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "room")
+        .unwrap();
+    let entry = &summary["entries"]["header_actions"][0];
+    assert_eq!(entry["auto_dock"], false);
+    assert_eq!(entry["fullscreen_mode"], "modal_full");
+    let visible = async |surface: &str, slot: &str, visible: bool| {
+        let reply = call(
+            &host,
+            "bridge",
+            "plugins.set_slot_visible",
+            json!({"plugin_id":"room","slot":slot,"visible":visible,"surface_id":surface}),
+        )
+        .await;
+        assert_eq!(reply["result"]["visible"], visible, "{reply}");
+        reply["result"]["merged_visible"].clone()
+    };
+    let invoke = async |surface: &str, method: &str, params: Value| {
+        let mut changes = host.subscribe();
+        let reply=call(&host,"bridge","plugins.dispatch_action",json!({
+            "plugin_id":"room","surface_id":surface,"action_id":method,"source":"probe","payload":params
+        })).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        wait_change(&mut changes, "room", |c| *c == PluginChange::Logs).await;
+        let response: Value =
+            serde_json::from_slice(&fs::read(root.join("room/result.json")).unwrap()).unwrap();
+        let rest = call(&host, "bridge", "plugins.list", json!({})).await;
+        let sent = events(&reply, "plugins.surface_event")
+            .chain(events(&rest, "plugins.surface_event"))
+            .map(|e| {
+                assert_eq!(e["surface_id"], surface);
+                json!([e["kind"], e["params"]])
+            })
+            .collect::<Vec<_>>();
+        (response, Value::Array(sent))
+    };
+    let state = async |surface: &str| {
+        let (response, sent) = invoke(surface, "app.get_state", json!({})).await;
+        assert_eq!(sent, json!([]));
+        assert_eq!(response["ok"], true, "{response}");
+        response
+    };
+    let open = json!({"open":true,"mode":"tab"});
+    assert_eq!(
+        invoke("a", "ui.set_surface", open.clone()).await.0["error"]["code"],
+        "unavailable"
+    );
+    for surface in ["a", "b"] {
+        visible(surface, "main_view", true).await;
+    }
+    assert_eq!(
+        invoke("a", "ui.set_command_tab", json!({"open":true}))
+            .await
+            .0["error"]["code"],
+        "forbidden"
+    );
+    invoke("a", "ui.set_surface", json!({"open":true,"mode":"panel"})).await;
+    visible("a", "right_panel", true).await;
+    invoke("b", "ui.set_surface", json!({"open":true,"mode":"card"})).await;
+    let (reply, sent) = invoke("a", "ui.set_surface", open.clone()).await;
+    assert_eq!(
+        sent,
+        json!([["right_panel",{"open":false}],["modal",{"open":true,"size":"full"}]])
+    );
+    assert_eq!(
+        events(&reply, "ui.surface_changed")
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            json!({"entry_id":"local","mode":"panel","visible":false}),
+            json!({"entry_id":"local","mode":"tab","visible":true}),
+        ]
+    );
+    assert_eq!(visible("a", "modal", true).await, true);
+    visible("a", "right_panel", false).await;
+    let reply = state("a").await;
+    assert!(events(&reply, "ui.slot_state").any(|e| e == &json!({"slot":"modal","visible":true})));
+    assert_eq!(reply["result"]["modal"]["size"], "full");
+    assert_eq!(reply["result"]["right_surface"]["mode"], "tab");
+    assert_eq!(reply["result"]["command_tabs"], json!([]));
+    assert_eq!(reply["result"]["right_panel"]["open"], false);
+    assert_eq!(state("b").await["result"]["right_surface"]["mode"], "card");
+    for request in [
+        open.clone(),
+        json!({"open":true}),
+        json!({"open":false,"mode":"card"}),
+    ] {
+        assert_eq!(invoke("a", "ui.set_surface", request).await.1, json!([]));
+    }
+    assert_eq!(visible("a", "modal", false).await, false);
+    let closed = state("a").await;
+    assert!(closed["result"]["right_surface"].is_null() && closed["result"]["modal"].is_null());
+    assert!(
+        events(&closed, "ui.surface_changed").any(|e| e["mode"] == "tab" && e["visible"] == false)
+    );
+    invoke("a", "ui.set_modal", json!({"open":true,"size":"full"})).await;
+    visible("a", "modal", true).await;
+    assert!(state("a").await["result"]["right_surface"].is_null());
+    invoke("a", "ui.set_modal", json!({"open":false})).await;
+    visible("a", "modal", false).await;
+    invoke("a", "ui.set_surface", open.clone()).await;
+    for expected in [json!([["modal",{"open":false}]]), json!([])] {
+        assert_eq!(
+            invoke("a", "ui.set_surface", json!({"open":false})).await.1,
+            expected
+        );
+    }
+    invoke("a", "ui.set_surface", open).await;
+    visible("a", "modal", true).await;
+    call(
+        &host,
+        "bridge",
+        "plugins.release_surface",
+        json!({"surface_id":"a"}),
+    )
+    .await;
+    let after = state("a").await;
+    assert!(after["result"]["modal"].is_null() && after["result"]["right_surface"].is_null());
+    assert!(events(&after, "ui.slot_state").any(|e| e == &json!({"slot":"modal","visible":false})));
+    assert_eq!(state("b").await["result"]["right_surface"]["mode"], "card");
+    assert!(host.stop_all().await.is_empty());
+}

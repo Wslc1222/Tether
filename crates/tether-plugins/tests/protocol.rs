@@ -801,6 +801,33 @@ fn main_header_manifest_requires_main_view_rail_and_allows_hybrid_webview() {
         "id":"members","mode":"popover","label":"成员","icon":"list",
         "scope":"view_local","views":["plugin:header"],"surfaces":["card","panel","tab"]
     }]);
+    let mut modal = tools.clone();
+    modal["slots"] = json!(["main_view", "popover", "right_panel", "modal"]);
+    modal["entries"]["header_actions"][0]["fullscreen_mode"] = json!("modal_full");
+    modal["entries"]["header_actions"][0]["auto_dock"] = json!(false);
+    let mut no_scope = modal.clone();
+    no_scope["entries"]["header_actions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("scope");
+    let mut no_tab = modal.clone();
+    no_tab["entries"]["header_actions"][0]["surfaces"] = json!(["card"]);
+    let mut no_modal = modal.clone();
+    no_modal["slots"] = tools["slots"].clone();
+    let mut bad_dock = modal.clone();
+    bad_dock["entries"]["header_actions"][0]["auto_dock"] = json!("false");
+    let mut mixed = modal.clone();
+    mixed["entries"]["header_actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"aux","mode":"action","label":"辅助","icon":"list","surfaces":["tab"]
+        }));
+    let mut both = mixed.clone();
+    both["slots"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("command_tab"));
     let mut missing_header_owner = tools.clone();
     missing_header_owner["slots"] = json!(["header_tools"]);
     missing_header_owner
@@ -834,6 +861,13 @@ fn main_header_manifest_requires_main_view_rail_and_allows_hybrid_webview() {
     for (manifest, valid) in [
         (base, true),
         (tools, true),
+        (modal, true),
+        (both, true),
+        (mixed, false),
+        (no_scope, false),
+        (no_tab, false),
+        (no_modal, false),
+        (bad_dock, false),
         (no_main, false),
         (missing_header_owner, false),
         (missing_slot, false),

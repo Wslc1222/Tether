@@ -6,10 +6,11 @@ entry = "python3 main.py"
 icon = "messages-square"
 activation = "startup"
 subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces"]
-slots = ["left_sidebar", "main_view", "main_header", "header_tools", "right_panel", "command_tab", "modal", "popover"]
+slots = ["left_sidebar", "main_view", "main_header", "header_tools", "right_panel", "modal", "popover"]
 popover_size = "lg"
 right_panel_width = 400
 panel_header = false
+popover_header = false
 
 [entries]
 session_tags = true
@@ -31,14 +32,7 @@ label = "协作画布"
 mode = "popover"
 scope = "view_local"
 surfaces = ["card", "panel", "tab"]
-
-[[entries.header_actions]]
-id = "members"
-icon = "bot"
-label = "群聊成员与设置"
-mode = "action"
-scope = "view_local"
-surfaces = ["panel"]
+fullscreen_mode = "modal_full"
 
 [mcp]
 targets = ["bots", "runners"]

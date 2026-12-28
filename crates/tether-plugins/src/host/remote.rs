@@ -82,7 +82,10 @@ impl WebViewEvents {
     }
 
     pub(super) fn changed(&self, s: &PluginSnapshot, change: &str) {
-        if change == "removed" || (change == "enabled" && !s.enabled) {
+        if change == "removed"
+            || (change == "enabled" && !s.enabled)
+            || (change == "state" && !matches!(s.state, PluginState::Running))
+        {
             for state in self.remote.lock().unwrap().states.values_mut() {
                 for slot in [
                     PluginSlot::MainView,
@@ -249,13 +252,19 @@ impl PluginHost {
                 }
                 {
                     let mut remote = self.webviews.remote.lock().unwrap();
+                    let page = remote
+                        .active
+                        .get(&key)
+                        .filter(|page| page.plugin_id == p.plugin_id)
+                        .and_then(|_| remote.subscribers.get(caller))
+                        .cloned();
                     let state = if p.visible {
-                        Some(remote.states.entry(key).or_default())
+                        Some(remote.states.entry(key.clone()).or_default())
                     } else {
                         remote.states.get_mut(&key)
                     };
                     if let Some(state) = state {
-                        state.update(&data.snapshot.manifest, p.slot, p.visible, &Value::Null);
+                        state.acknowledge(&data, p.slot, p.visible, &key.1, page.as_deref());
                     }
                 }
                 let merged = self.update_visibility(&mut data, p.slot, |owners| {

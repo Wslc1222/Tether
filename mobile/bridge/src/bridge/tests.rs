@@ -673,3 +673,72 @@ fn concurrent_sas_patches_expire_independently_and_restore_invite() {
         .to_string()
         .contains("sas-expiry:"));
 }
+
+#[test]
+fn sas_preempts_open_pairing_view_and_patches_match_visible_slots() {
+    let mut b = fixture();
+    b.relay_config = Some(relay::Config {
+        url: Url::parse("wss://relay.example").unwrap(),
+        host_id: "mac-test".into(),
+        host_key: "key".into(),
+        access: "test-access".into(),
+    });
+    b.outgoing = Some(mpsc::channel(1).0);
+    b.ui_action(ui::OPEN_ACTION);
+    assert!(b.pairing_open);
+    let schema = serde_json::from_str(include_str!(
+        "../../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+
+    // 配对子页打开期间收到局域网配对请求：立即抢占回状态页并置顶 SAS 卡片。
+    let mut rx = phone(&mut b, 1);
+    b.outbox.clear();
+    request(&mut b, 1, "pixel");
+    assert_eq!(
+        rx.try_recv().unwrap()["payload"]["type"],
+        "auth.lan_pending"
+    );
+    assert!(!b.pairing_open);
+    let mut saw_popover = false;
+    let mut saw_settings = false;
+    for frame in &b.outbox {
+        let value = json!(frame);
+        validator.validate(&value).unwrap();
+        if value["event"] == "ui.render" {
+            let root = &value["params"]["root"];
+            serde_json::from_value::<tether_plugins::UiNode>(root.clone()).unwrap();
+            match value["params"]["slot"].as_str() {
+                Some("popover") => {
+                    saw_popover = true;
+                    assert_eq!(root["key"], "mobile-status");
+                    assert_eq!(root["children"][1]["key"], "lan-req-1");
+                    assert_eq!(root["children"][2]["kind"], "grid");
+                    assert!(root.to_string().contains("sas-expiry:lan-req-1"));
+                    assert!(!root.to_string().contains("pair-expiry"));
+                    assert!(!root.to_string().contains("\"shield\""));
+                }
+                Some("settings_section") => {
+                    saw_settings = true;
+                    assert!(root.to_string().contains("sas-expiry:lan-req-1"));
+                    assert!(root.to_string().contains("pair-expiry"));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_popover && saw_settings);
+
+    // 抢占后 tick() 下发的增量补丁应与各自槽位可见节点精确匹配。
+    b.outbox.clear();
+    b.tick();
+    assert!(b.outbox.iter().any(|f| matches!(f, Frame::Event { event, params }
+        if event == "ui.render_patch" && params["slot"] == "popover" && params["key"] == "sas-expiry:lan-req-1")));
+    assert!(b.outbox.iter().any(|f| matches!(f, Frame::Event { event, params }
+        if event == "ui.render_patch" && params["slot"] == "settings_section" && params["key"] == "sas-expiry:lan-req-1")));
+    assert!(b.outbox.iter().any(|f| matches!(f, Frame::Event { event, params }
+        if event == "ui.render_patch" && params["slot"] == "settings_section" && params["key"] == "pair-expiry")));
+    assert!(!b.outbox.iter().any(|f| matches!(f, Frame::Event { event, params }
+        if event == "ui.render_patch" && params["slot"] == "popover" && params["key"] == "pair-expiry")));
+}

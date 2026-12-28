@@ -55,6 +55,8 @@ class WorkspaceDiff:
         self.popover_visible = False
         self.overview_category = "all"
         self.overview_page = 0
+        self.peek_target: tuple[str, str] | None = None
+        self.peek_cache: dict[tuple, object] = {}
         self.modes = {PANEL: "unified", TAB: "split", MODAL: "split"}
         self.soft_wrap = False
         self.query = ""
@@ -106,6 +108,30 @@ class WorkspaceDiff:
         self.pending_conflict_content = None
         self.dirty = False
 
+    def peek_cache_key(self, repo_id: str, change: Change) -> tuple:
+        return (
+            self.loaded_workspace_id,
+            repo_id,
+            change.path,
+            (change.status, change.old_path, change.additions, change.deletions, change.lines_omitted),
+        )
+
+    def invalidate_peek(self, *, clear_target: bool = False) -> None:
+        self.peek_cache.clear()
+        if clear_target:
+            self.peek_target = None
+
+    def current_peek(self) -> tuple[tuple[str, str] | None, object | None]:
+        if not self.peek_target:
+            return None, None
+        repo_id, path = self.peek_target
+        group = self.repositories.get(repo_id)
+        change = next((item for item in group.changes if item.path == path), None) if group else None
+        if not change:
+            self.peek_target = None
+            return None, None
+        return self.peek_target, self.peek_cache.get(self.peek_cache_key(repo_id, change))
+
     def select_file(self, repo_id: str, path: str) -> bool:
         if (repo_id, path) == (self.repo_id, self.selected_path):
             return True
@@ -118,6 +144,8 @@ class WorkspaceDiff:
         change = next((item for item in group.changes if item.path == path), None)
         if not change:
             return False
+        if repo_id != self.repo_id:
+            self.invalidate_peek(clear_target=True)
         self.repo_id = repo_id
         self.reset_document(group.repo.preview(change))
         return True
@@ -132,11 +160,13 @@ class WorkspaceDiff:
             if self.overview_category != "all" and not ui.filter_by_category(self.changes, self.overview_category):
                 self.overview_category = "all"
                 self.overview_page = 0
+            peek_target, peek_diff = self.current_peek()
             root, self.overview_page = ui.overview(
                 self.name, self.repositories, self.changes, self.repo_id, self.expanded,
                 self.selected_path, self.dirty, self.empty, self.focus_workspace_id != self.loaded_workspace_id,
                 draft_protected=self.draft_protected, hint=self.hint,
                 category=self.overview_category, page=self.overview_page,
+                peek_target=peek_target, peek_diff=peek_diff,
             )
             notify("ui.render", slot=POPOVER, root=root)
         if self.slot:
@@ -238,6 +268,7 @@ class WorkspaceDiff:
         self.changes = [change for group in repositories.values() for change in group.changes]
         if not ui.filter_by_category(self.changes, self.category):
             self.category = "all"
+        self.invalidate_peek(clear_target=True)
         self.hint = ""
         if not workspace:
             self.empty = "请选择工作区"
@@ -327,6 +358,7 @@ class WorkspaceDiff:
         self.dirty = False
         self.hint = ""
         self.refresh_at = None
+        self.invalidate_peek(clear_target=True)
         notify("app.toast", tone="success", message=f"已保存 {preview.path}")
         self.revision += 1
         self.sync_mode = "save_ack"
@@ -388,7 +420,7 @@ class WorkspaceDiff:
                     self.tab_open = True
                     self.prepare_slot(TAB)
                     if self.tab_workspace is None:
-                        self.tab_workspace = self.workspace
+                        self.tab_workspace = self.workspaces.get(self.focus_workspace_id) or self.workspace
             elif self.surface_mode == mode:
                 self.surface_mode = None
         elif event == "ui.slot_state" and params["slot"] == POPOVER:
@@ -405,7 +437,7 @@ class WorkspaceDiff:
                 if self.slot != params["slot"]:
                     self.prepare_slot(params["slot"])
                     if self.slot == TAB and self.tab_workspace is None:
-                        self.tab_workspace = self.workspace
+                        self.tab_workspace = self.workspaces.get(self.focus_workspace_id) or self.workspace
             elif self.slot == params["slot"]:
                 was_tab = self.slot == TAB
                 self.slot = None
@@ -448,6 +480,7 @@ class WorkspaceDiff:
             if category in ui.CARD_CATEGORIES:
                 self.overview_category = category
                 self.overview_page = 0
+                self.peek_target = None
                 self.render()
             return
         if action == "overview.page":
@@ -457,6 +490,26 @@ class WorkspaceDiff:
                 self.overview_page = max(0, target)
             elif isinstance(delta, int) and not isinstance(delta, bool):
                 self.overview_page = max(0, self.overview_page + delta)
+            self.peek_target = None
+            self.render()
+            return
+        if action == "overview.peek":
+            repo_id = payload.get("repo_id")
+            path = payload.get("path")
+            if not isinstance(repo_id, str) or not isinstance(path, str):
+                return
+            target = (repo_id, path)
+            if self.peek_target == target:
+                self.peek_target = None
+            else:
+                group = self.repositories.get(repo_id)
+                change = next((item for item in group.changes if item.path == path), None) if group else None
+                if not change:
+                    return
+                key = self.peek_cache_key(repo_id, change)
+                if key not in self.peek_cache:
+                    self.peek_cache[key] = group.repo.micro_preview(change)
+                self.peek_target = target
             self.render()
             return
         if action in ("overview.toggle", "diff.toggle"):
@@ -464,6 +517,9 @@ class WorkspaceDiff:
             group = self.repositories.get(payload["repo_id"])
             if group:
                 expanded[group.repo_id] = not expanded.get(group.repo_id, bool(group.changes))
+                if action == "overview.toggle" and self.peek_target and self.peek_target[0] == group.repo_id:
+                    if not expanded[group.repo_id]:
+                        self.peek_target = None
                 self.render()
             return
         if action in ("overview.select", "overview.panel", "overview.tab"):
@@ -543,10 +599,6 @@ class WorkspaceDiff:
         elif action == "diff.category" and payload.get("value") in ui.CARD_CATEGORIES:
             self.category = payload["value"]
             self.render()
-        elif action == "diff.expand":
-            self.open_full()
-        elif action == "diff.panel":
-            self.open_panel()
         elif action == "diff.refresh":
             self.refresh(manual=True)
         elif action == "diff.picker":
@@ -557,6 +609,7 @@ class WorkspaceDiff:
             self.render()
         elif action == "diff.filter":
             self.repo_filter = payload["value"]
+            self.invalidate_peek(clear_target=True)
             self.file_groups.pop(self.repo_filter, None)
             if not self.draft_protected:
                 visible = ui.visible_changes(self.repositories, self.repo_filter, self.query, self.slot, self.category)

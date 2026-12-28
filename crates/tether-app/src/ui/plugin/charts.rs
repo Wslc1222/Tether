@@ -556,14 +556,25 @@ import main
 p=main.UsagePanel()
 p.popover_visible=True
 ids=["alpha","beta","gamma"]
-p.focus=dict(view="command",session_id="current",runner_ids=ids)
 p.runners={r:dict(display_name="Example Runner" if r=="alpha" else r) for r in ids}
 p.accounts={r:dict(state="ok",plan=dict(label="Plus"),limits=[
     dict(label="窗口 "+str(i),used_percent=1+i*10) for i in range(4)]) for r in ids}
-p.sessions={"current":dict(runner_id="alpha",usage=dict(context=dict(used_tokens=50000,window_tokens=200000),
-    last_turn=dict(input_tokens=5000,cached_input_tokens=2000,output_tokens=1800),
-    last_turn_metrics=dict(startup_ms=300,generation_ms=1800,tool_and_wait_ms=130,output_tps=100.5,ttft_ms=300)))}
-for p.page in main.PANELS:
+p.sessions={
+    "current":dict(id="current",title="当前会话",workspace_id="ws",runner_id="alpha",updated_at_ms=3,
+        usage=dict(context=dict(used_tokens=50000,window_tokens=200000),
+            last_turn=dict(input_tokens=5000,cached_input_tokens=2000,output_tokens=1800),
+            last_turn_metrics=dict(startup_ms=300,generation_ms=1800,tool_and_wait_ms=130,output_tps=100.5,ttft_ms=300),
+            session_total=dict(total_tokens=24500))),
+    "s2":dict(id="s2",title="热度会话二",workspace_id="ws",runner_id="beta",status="running",updated_at_ms=2,
+        usage=dict(context=dict(used_tokens=80000,window_tokens=100000))),
+    "s3":dict(id="s3",title="热度会话三",workspace_id="ws",runner_id="gamma",updated_at_ms=1,
+        usage=dict(context=dict(used_tokens=20000,window_tokens=100000))),
+}
+for focus in (
+    dict(view="command",workspace_id="ws",session_id="current",runner_ids=ids),
+    dict(view="command",workspace_id="ws",session_id=None,runner_ids=ids),
+):
+    p.focus=focus
     p.render_popover()
 "#]).output().unwrap();
         assert!(
@@ -573,8 +584,8 @@ for p.page in main.PANELS:
         );
         cx.update(gpui_kit::init);
         let frames = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(frames.lines().count(), 4);
-        for frame in frames.lines() {
+        assert_eq!(frames.lines().count(), 2);
+        for (state, frame) in ["active_session", "workspace_heat"].into_iter().zip(frames.lines()) {
             let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
             let node = serde_json::from_value(frame["params"]["root"].clone()).unwrap();
             let handle = cx.open_window(size(px(318.), px(600.)), |window, cx| {
@@ -593,8 +604,7 @@ for p.page in main.PANELS:
                     .expect("更新时间");
                 assert!(
                     end.bounds().bottom() <= px(378.),
-                    "{} 超高 {:?}",
-                    frame["params"]["root"]["children"][2]["selected"],
+                    "{state} 超高 {:?}",
                     end.bounds()
                 );
             });

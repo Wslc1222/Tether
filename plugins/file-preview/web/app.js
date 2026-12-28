@@ -25,7 +25,7 @@ function send(type,params={}) {
 }
 
 const split=$("#split"), switcher=$("#switcher"), menu=$("#menu"), actions=$("#actions");
-const backdrop=$(".fp-tree-backdrop"), slotAction=$("#slot");
+const backdrop=$(".fp-tree-backdrop");
 let treeWidth, treeOpen, wrapLines=true;
 labelIcon($("#tree"),"panel-left","工作区文件");
 labelIcon($("#collapse"),"panel-left","收起目录");
@@ -133,7 +133,6 @@ $("#tree").onclick=()=>toggleTree(aside.hidden);
 $("#collapse").onclick=()=>toggleTree(false);
 $("#hidden").onclick=()=>send("hidden");
 search.oninput=()=>{clearTimeout(treeTimer); treeTimer=setTimeout(()=>browse(),160);};
-slotAction.onclick=()=>{menu.hidden=true;flush();send("slot",{slot:panel?"command_tab":"right_panel"});};
 
 function popup(node) {
   const open=node.hidden;
@@ -155,34 +154,45 @@ window.addEventListener("pointerdown",e=>{
 $("#more").onclick=()=>popup(menu);
 
 // 按正文实际宽度放置原控件，筛选框比翻页控件先移入更多菜单。
-let controls=[];
+let controls=[], readingZoom=100;
+const readingScale=el("div",null,"reading-scale");
+const percentage=button("100%",()=>zoomText(100));
+percentage.title="恢复默认字号";
+function zoomText(value) {
+  readingZoom=Math.max(80,Math.min(180,value));
+  canvas.style.setProperty("--scale",readingZoom/100);
+  percentage.textContent=readingZoom+"%";
+}
+readingScale.append(button("A−",()=>zoomText(readingZoom-10)), percentage,
+  button("A+",()=>zoomText(readingZoom+10)));
 const findAction=action("search","页内查找 ⌘F",openFind);
 function arrange() {
   if(!doc) return;
-  let budget=$("#toolbar").clientWidth-52;
+  const width=$("main").clientWidth;
+  let budget=panel?Math.min(330,width-80):width-60;
   const overflow=new Set();
   for(const item of [...controls].sort((a,b)=>a.priority-b.priority)) {
     if(item.node.hidden) continue;
-    if(item.width>budget) overflow.add(item.node);
+    const secondary=item.parent===actions || item.node.className==="badge fp-fmt-badge" ||
+      item.node.className==="filter" || item.node.className==="binary-meta";
+    if((panel && secondary) || item.width>budget) overflow.add(item.node);
     else budget-=item.width;
   }
+  $("#more").hidden=!overflow.size;
+  if(!overflow.size) menu.hidden=true;
   for(const parent of [tools,actions,menu]) {
     const nodes=controls.filter(c=>(overflow.has(c.node)?menu:c.parent)===parent).map(c=>c.node);
-    if(parent===menu) nodes.push(slotAction);
     if(nodes.length!==parent.children.length || nodes.some((n,i)=>n!==parent.children[i]))
       parent.replaceChildren(...nodes);
   }
 }
-new ResizeObserver(arrange).observe($("#toolbar"));
+new ResizeObserver(arrange).observe($("main"));
 function toolbar() {
   actions.replaceChildren();
-  menu.replaceChildren(slotAction);
+  menu.replaceChildren();
   menu.hidden=true;
-  $("#toolbar").hidden=false;
-  if(!doc) {
-    tools.append(el("small",state.root?"工作区文件":"未选择工作区"));
-    return;
-  }
+  $("#toolbar").hidden=!doc;
+  if(!doc) return;
   for(const [key,name,label] of [["clipboard_write","copy","复制路径"],["reveal_in_finder","folder-open","在 Finder 中定位"],
     ["open_path","external-link","系统打开"],["quick_look","eye","快速查看"]]) {
     actions.append(action(name,label,()=>{menu.hidden=true;send(key);}));
@@ -378,7 +388,7 @@ function edit(text,readOnly) {
   let previous=[], current;
   function sync(anchor) {
     const lines=editor.value.split("\n");
-    canvas.style.setProperty("--gutter",Math.max(44,String(lines.length).length*8+16)+"px");
+    canvas.style.setProperty("--base-gutter",Math.max(44,String(lines.length).length*8+16)+"px");
     const first=Math.min(lines.length,anchor?.line??0);
     let offset=0;
     for(let i=0;i<lines.length;i++) {
@@ -506,6 +516,7 @@ function paint(view) {
   } else {
     tools.append(el("span",(file.language||file.extension||file.kind).toUpperCase(),"badge fp-fmt-badge"));
     renderView(file,view);
+    if(editor || (file.kind==="markdown" && view==="preview")) tools.append(readingScale);
   }
   toolbar();
 }
@@ -549,8 +560,8 @@ function layout(slot) {
   document.body.classList.toggle("is-tab",!panel);
   backdrop.hidden=true;
   switcher.hidden=menu.hidden=true;
-  labelIcon($("#slot"),panel?"maximize-2":"panel-right",panel?"放大到全宽标签":"回到右侧栏");
   aside.hidden=panel || treeOpen===false;
+  arrange();
   resizeTree();
 }
 

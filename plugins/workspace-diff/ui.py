@@ -14,6 +14,10 @@ TONES = {"M": "warning", "A": "success", "D": "danger", "R": "info", "?": "muted
 CARD_CATEGORIES = {"all": "全部", "modified": "修改", "added": "新增", "other": "删改"}
 FILE_HEIGHT = 31
 REPO_HEIGHT = 30
+LIST_CHROME = 10  # 陶瓷列表卡上下内边距 4+4 与描边 1+1
+PEEK_BASE_HEIGHT = 18  # 微预览上下外边距 6 + 内边距 10 + 描边 2
+PEEK_LINE_HEIGHT = 16  # mono 行高
+PEEK_NOTE_HEIGHT = PEEK_BASE_HEIGHT + PEEK_LINE_HEIGHT
 # 桌面最小高度 540，浮卡上沿 103、下沿 19。两种形态共用最小可用高度。
 CARD_HEIGHT = min(480, 560, 540 - 103 - 19)
 CARD_CHROME = 20 + 18 + 2  # 宿主内边距、物理拉手、描边
@@ -101,7 +105,83 @@ def categories(changes, active, card=False):
                 options=[dict(value=k, label=label) for k, label in CARD_CATEGORIES.items() if counts[k]])
 
 
-def summary(changes):
+def ceramic_style(*, radius=14, padding=None, margin=None, gap=None, **extra):
+    style = dict(
+        bg="$surface.elevated",
+        border_width=1,
+        border_color="$border.hairline",
+        radius=radius,
+        elevation="card",
+        inner_highlight=True,
+    )
+    if padding is not None:
+        style["padding"] = padding
+    if margin is not None:
+        style["margin"] = margin
+    if gap is not None:
+        style["gap"] = gap
+    style.update(extra)
+    return style
+
+
+def icon_well(name: str, *, size: int = 15, box_size: int = 30, radius: int = 10) -> dict:
+    return dict(
+        kind="box",
+        width=box_size,
+        height=box_size,
+        align="center",
+        justify="center",
+        node_style=ceramic_style(radius=radius, flex_shrink=0),
+        children=[dict(kind="icon", name=name, size=size, tone="accent")],
+    )
+
+
+def peek_height(peek_diff) -> int:
+    if not peek_diff:
+        return 0
+    if peek_diff.note:
+        return PEEK_NOTE_HEIGHT
+    return PEEK_BASE_HEIGHT + len(peek_diff.lines) * PEEK_LINE_HEIGHT
+
+
+def micro_peek_node(repo_id: str, item: Change, peek_diff) -> dict:
+    if peek_diff.note:
+        children = [dict(kind="text", value=peek_diff.note, style="caption", tone="muted",
+                         max_lines=1, truncate=True)]
+    else:
+        children = []
+        for kind, code in peek_diff.lines:
+            if kind == "add":
+                prefix, tone = "+", "success"
+            elif kind == "del":
+                prefix, tone = "−", "danger"
+            else:
+                prefix, tone = " ", "muted"
+            children.append(dict(kind="text", value=f"{prefix} {code}", style="mono", tone=tone,
+                                 max_lines=1, truncate=True))
+    return dict(
+        kind="box",
+        key="overview-peek",
+        action_id="overview.select",
+        payload=dict(repo_id=repo_id, path=item.path),
+        tooltip="点击打开完整 Diff 编辑器",
+        accent_bar=True,
+        border=True,
+        node_style=dict(
+            bg="$surface.soft",
+            border_width=1,
+            border_color="$border.hairline",
+            radius=9,
+            padding=[5, 8, 5, 8],
+            margin=[2, 4, 4, 22],
+            gap=0,
+            hover=dict(bg="$tint.soft"),
+        ),
+        children=children,
+    )
+
+
+def summary(changes, *, card: bool = False):
     added = sum(c.additions for c in changes)
     deleted = sum(c.deletions for c in changes)
     total = added + deleted
@@ -110,12 +190,25 @@ def summary(changes):
              node_style=dict(bg=color, flex_grow=100 * n / total, width=0))
         for n, color in ((added, "$status.ok"), (deleted, "$status.error")) if n
     ]
+    meter = row(segments, key="wd-meter", height=3, gap=2,
+                node_style=dict(bg="$surface.inset", radius=999, overflow="hidden"))
+    if card:
+        return dict(
+            kind="column",
+            gap="none",
+            node_style=ceramic_style(radius=12, height=50, flex_shrink=0,
+                                     margin=[6, 0, 4, 0], padding=[9, 11], gap=7),
+            children=[
+                row([flexible(f"{len(changes)} 个文件", tooltip="相对 HEAD，大文件不计入行数"),
+                     *totals(added, deleted)], height=20, gap=7),
+                meter,
+            ],
+        )
     return dict(kind="column", gap="none", node_style=dict(height=48, flex_shrink=0, padding=[8, 2], gap=6),
                 children=[
                     row([flexible(f"{len(changes)} 个文件", tooltip="相对 HEAD，大文件不计入行数"),
                          *totals(added, deleted)], height=20, gap=7),
-                    row(segments, key="wd-meter", height=3, gap=2,
-                        node_style=dict(bg="$surface.soft", radius=3, overflow="hidden")),
+                    meter,
                 ])
 
 
@@ -132,7 +225,7 @@ def status(item):
                 node_style=dict(radius=5, padding=[1, 4]))
 
 
-def file_row(repo_id, item, selected, dirty, slot, suffixes=None):
+def file_row(repo_id, item, selected, dirty, slot, suffixes=None, *, is_peek=False):
     path = Path(item.path)
     active = item.path == selected
     label = path.name
@@ -157,11 +250,29 @@ def file_row(repo_id, item, selected, dirty, slot, suffixes=None):
     style = dict(radius=8, padding=[0, 6], gap=6, hover=dict(bg="$tint.soft"))
     if active:
         style["bg"] = "$tint.selected"
-    return dict(kind="box", direction="row", align="center", height=FILE_HEIGHT, border=False,
-                action_id="overview.select" if slot == POPOVER else "diff.select",
-                payload=dict(repo_id=repo_id, path=item.path),
-                tooltip=f"{item.old_path} → {item.path}" if item.old_path else item.path,
-                node_style=style, children=children)
+    select_box = dict(kind="box", direction="row", align="center", height=FILE_HEIGHT, border=False,
+                      grow=(slot == POPOVER),
+                      action_id="overview.select" if slot == POPOVER else "diff.select",
+                      payload=dict(repo_id=repo_id, path=item.path),
+                      tooltip=f"{item.old_path} → {item.path}" if item.old_path else item.path,
+                      node_style=style, children=children)
+    if slot != POPOVER:
+        return select_box
+    trigger = dict(
+        kind="box",
+        width=20,
+        height=FILE_HEIGHT,
+        align="center",
+        justify="center",
+        border=False,
+        action_id="overview.peek",
+        payload=dict(repo_id=repo_id, path=item.path),
+        tooltip="收起预览" if is_peek else "预览 4 行差异",
+        node_style=dict(radius=6, flex_shrink=0, hover=dict(bg="$tint.soft")),
+        children=[dict(kind="icon", name="chevron-down" if is_peek else "chevron-right",
+                       size=12, tone="accent" if is_peek else "muted")],
+    )
+    return row([trigger, select_box], height=FILE_HEIGHT, gap=1)
 
 
 def repo_header(group, items, opened, card=False):
@@ -194,41 +305,60 @@ def visible_changes(repositories, repo_filter, query, slot, category="all"):
     return result
 
 
+def _node_vertical_space(node: dict) -> int:
+    style = node.get("node_style") or {}
+    height = style.get("height", 0)
+    margin = style.get("margin", 0)
+    if isinstance(margin, list):
+        if len(margin) == 2:
+            height += margin[0] * 2
+        elif len(margin) == 4:
+            height += margin[0] + margin[2]
+    elif isinstance(margin, (int, float)):
+        height += int(margin) * 2
+    return int(height)
+
+
 def overview(name, repositories, changes, repo_id, expanded, selected, dirty, empty, pending,
-             *, draft_protected, hint="", category="all", page=0):
+             *, draft_protected, hint="", category="all", page=0, peek_target=None, peek_diff=None):
     multi = len(repositories) > 1
-    title = [dict(kind="text", value="代码变更", style="body")]
+    title = [icon_well("file-diff", size=15, box_size=30, radius=10),
+             dict(kind="text", value="代码变更", style="label")]
     if dirty:
         title.append(dict(kind="dot", size=6, tone="warning"))
     if repositories:
         group = next(iter(repositories.values()))
         ref = f"{repository_ratio(repositories)} 仓" if multi else f"{group.label} · {group.repo.branch}"
         title.append(dict(kind="box", grow=True, tooltip=ref,
-                          node_style=dict(bg="$surface.soft", radius=9, padding=[1, 5]),
+                          node_style=dict(bg="$surface.soft", border_width=1, border_color="$border.hairline",
+                                          radius=999, padding=[1, 7]),
                           children=[text(ref, "muted")]))
     else:
         title.append(dict(kind="spacer", size="flex"))
 
-    body = [summary(changes)]
+    body = [summary(changes, card=True)]
     if hint:
-        body.append(row([flexible(hint, "warning")], height=22))
+        body.append(row([flexible(hint, "warning")], height=22, padding=[0, 2]))
     if draft_protected:
         label = ("原工作区有未保存草稿" if pending else "有未保存草稿") if dirty else "等待保存确认"
         body.append(row([dict(kind="badge", label=label, tone="warning", tooltip=selected,
-                              action_id="overview.panel")], height=24))
+                              action_id="overview.panel")], height=24, padding=[0, 2]))
     if any(c.lines_omitted for c in changes):
-        body.append(row([text("行数不含超过 512 KiB 的文件", "muted")], height=22))
+        body.append(row([text("行数不含超过 512 KiB 的文件", "muted")], height=22, padding=[0, 2]))
     if changes:
         body.append(row([dict(kind="box", grow=True, children=[categories(changes, category, True)])],
                         height=36))
     else:
-        body.append(row([flexible(empty, "muted")], height=36))
+        body.append(row([flexible(empty, "muted")], height=38, padding=[0, 12],
+                        node_style=ceramic_style(radius=12, margin=[4, 0, 0, 0])))
 
-    # 顶栏与文件列表之间所有行均有明确的像素高度。跨页重复仓头，不让展开仓头独占页尾。
-    header_height = 28
-    budget = CARD_HEIGHT - CARD_CHROME - header_height - sum(n["node_style"]["height"] for n in body)
+    # 顶栏与单张陶瓷文件列表卡之间所有行均有明确像素高度。跨页重复仓头，展开微 Diff 时预留精确高度。
+    header_height = 34
+    budget = (CARD_HEIGHT - CARD_CHROME - header_height
+              - sum(_node_vertical_space(n) for n in body) - LIST_CHROME)
     pages = [[]]
     remaining = budget
+    peek_page = None
     for rid, group in repositories.items():
         items = filter_by_category(group.changes, category)
         if not items:
@@ -236,7 +366,8 @@ def overview(name, repositories, changes, repo_id, expanded, selected, dirty, em
         opened = not multi or expanded.get(rid, True)
         header = repo_header(group, items, opened, True) if multi else None
         if multi:
-            if remaining < REPO_HEIGHT + (FILE_HEIGHT if opened else 0):
+            first_cost = FILE_HEIGHT + (peek_height(peek_diff) if peek_target == (rid, items[0].path) else 0)
+            if remaining < REPO_HEIGHT + (first_cost if opened else 0) and pages[-1]:
                 pages.append([])
                 remaining = budget
             pages[-1].append(header)
@@ -244,16 +375,23 @@ def overview(name, repositories, changes, repo_id, expanded, selected, dirty, em
         if not opened:
             continue
         for item in items:
-            if remaining < FILE_HEIGHT:
+            is_peek = peek_target == (rid, item.path) and peek_diff is not None
+            cost = FILE_HEIGHT + (peek_height(peek_diff) if is_peek else 0)
+            if remaining < cost and pages[-1] and (not header or len(pages[-1]) > 1):
                 pages.append([])
                 remaining = budget
                 if header:
                     pages[-1].append(header)
                     remaining -= REPO_HEIGHT
-            pages[-1].append((rid, item))
-            remaining -= FILE_HEIGHT
+            pages[-1].append((rid, item, is_peek))
+            if is_peek:
+                peek_page = len(pages) - 1
+            remaining -= cost
 
-    page = min(max(0, page), len(pages) - 1)
+    if peek_page is not None:
+        page = peek_page
+    else:
+        page = min(max(0, page), len(pages) - 1)
     if len(pages) > 1:
         title.append(row([
             button("overview.page", "chevron-left", "上一页", payload=dict(delta=-1), disabled=page == 0),
@@ -268,13 +406,18 @@ def overview(name, repositories, changes, repo_id, expanded, selected, dirty, em
         if isinstance(entry, dict):
             rows.append(entry)
             continue
-        rid, item = entry
+        rid, item, is_peek = entry
         if rid not in suffixes:
             suffixes[rid] = path_suffixes(repositories[rid].changes)
-        rows.append(file_row(rid, item, selected if rid == repo_id else None, dirty, POPOVER, suffixes[rid]))
+        rows.append(file_row(rid, item, selected if rid == repo_id else None, dirty, POPOVER,
+                             suffixes[rid], is_peek=is_peek))
+        if is_peek:
+            rows.append(micro_peek_node(rid, item, peek_diff))
     if rows:
-        body.append(dict(kind="column", key="overview-files", gap="none", children=rows))
-    return dict(kind="column", gap="none", children=[row(title, height=header_height, gap=3), *body]), page
+        body.append(dict(kind="column", key="overview-files", gap="none",
+                         node_style=ceramic_style(radius=14, padding=4, gap=0),
+                         children=rows))
+    return dict(kind="column", gap="none", children=[row(title, height=header_height, gap=5), *body]), page
 
 
 def render(slot: str, *, name: str, repositories: dict[str, RepoGroup], repo_id: str, repo_filter: str,
@@ -299,78 +442,99 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup], repo_id:
     ]
     modes = row([
         button("diff.mode", icon, label, payload=dict(mode=key),
-               node_style=dict(radius=6, bg="$surface.island", elevation="card") if mode == key else dict(radius=6))
+               node_style=dict(radius=6, bg="$surface.elevated", elevation="card") if mode == key else dict(radius=6))
         for key, icon, label in (("unified", "rows-2", "单栏"), ("split", "columns-2", "分栏"))
-    ], gap=1, padding=2, node_style=dict(radius=9, bg="$surface.soft"))
-    tools = [modes, button("diff.wrap", "wrap-text", "软换行", tone="primary" if soft_wrap else "ghost",
-                           tooltip="关闭软换行" if soft_wrap else "开启软换行"),
-             button("diff.refresh", "refresh-cw", "刷新变更")]
-    editing_panel = not wide and dirty and not conflict
+    ], gap=1, padding=2, node_style=dict(radius=8, bg="$surface.soft", border_width=1,
+                                         border_color="$border.hairline", flex_shrink=0))
     ref = f"{group.label} · {group.repo.branch}" if group else ""
-    context = [flexible(path, tooltip=f"{path} · {ref} · 未保存" if editing_panel else path)]
-    if group and not wide and not editing_panel:
-        context.append(dict(kind="box", fit_content=True, max_width=80 if dirty else 120,
-                            tooltip=ref, children=[text(ref, "muted")]))
-    if current and not current.lines_omitted:
-        context.extend(totals(current.additions, current.deletions))
-    if dirty:
-        if not editing_panel:
-            context.append(dict(kind="badge", label="未保存", tone="warning"))
-        if not conflict:
-            context.extend([
-                dict(kind="button", label="保存 ⌘S", tone="primary", size="xs",
-                     diff_action="save", diff_key=EDITOR_KEY),
-                dict(kind="button", label="放弃", icon="undo-2", tone="ghost", size="xs",
-                     diff_action="discard", diff_key=EDITOR_KEY, tooltip="恢复到上次保存的内容"),
-            ])
+    save_buttons = [
+        dict(kind="button", label="保存 ⌘S", tone="primary", size="xs",
+             diff_action="save", diff_key=EDITOR_KEY, node_style=dict(flex_shrink=0)),
+        dict(kind="button", label="放弃", icon="undo-2", tone="ghost", size="xs",
+             diff_action="discard", diff_key=EDITOR_KEY, tooltip="恢复到上次保存的内容",
+             node_style=dict(flex_shrink=0)),
+    ]
     if wide:
+        context = [icon_well("file-diff", size=15, box_size=30, radius=10)]
         if current:
-            context.insert(0, status(current))
+            context.append(status(current))
+        context.append(dict(kind="box", grow=True, tooltip=f"{path} · {ref}" if ref else path,
+                            children=[dict(kind="text", value=path, style="mono", tone="neutral", truncate=True)]))
+        if current and not current.lines_omitted:
+            context.extend(totals(current.additions, current.deletions))
+        if dirty:
+            context.append(dict(kind="badge", label="未保存", tone="warning"))
+        tools = []
+        if dirty and not conflict:
+            tools.extend(save_buttons)
+        tools.extend([
+            modes,
+            button("diff.wrap", "wrap-text", "软换行", tone="primary" if soft_wrap else "ghost",
+                   tooltip="关闭软换行" if soft_wrap else "开启软换行"),
+            button("diff.refresh", "refresh-cw", "刷新变更"),
+        ])
         tools.extend(button(item["action_id"], item["icon"], item["label"],
                             disabled=disabled, payload=target) for item in file_actions)
-        tools.append(button("diff.panel", "panel-right", "回到右侧栏", right_panel_trigger=True))
         if slot == MODAL:
             tools.append(button("diff.close_modal", "close", "关闭代码变更"))
-        body = [row([*context, *tools], height=46, padding=[0, 10])]
+        body = [row([*context, *tools], height=42, gap=6, padding=[0, 2])]
     else:
-        index = next((i for i, item in enumerate(changes, 1) if item is current), "–")
-        picker = [text(f"{index}/{len(changes)}", "muted")]
+        picker = []
         if current:
             picker.append(status(current))
         picker.append(flexible(Path(preview.path).name if preview else "代码变更"))
         if dirty:
             picker.append(dict(kind="dot", size=6, tone="warning"))
-        picker.append(dict(kind="icon", name="chevron-up" if picker_open else "chevron-down", size=13))
-        top = [dict(kind="box", direction="row", grow=True, height=29, gap="xs", align="center",
-                    action_id="diff.picker", tooltip=f"切换文件 · {path}", children=picker,
-                    node_style=dict(radius=10, padding=[0, 8], hover=dict(bg="$tint.selected"),
-                                    bg="$tint.selected" if picker_open else "$surface.soft"))]
-        if inspector:
-            top.append(dict(kind="badge", label="检视", tone="accent"))
-        top.extend(tools)
-        top.append(button("diff.close_panel", "close", "关闭代码变更"))
-        context.append(dict(kind="button", icon_only=True, icon="ellipsis", label="更多操作",
-                            tooltip="更多操作", tone="ghost", size="xs", menu_items=[
-                                *file_actions, dict(action_id="diff.expand", label="放大到全宽工作台", icon="maximize-2"),
-                            ]))
-        body = [row(top, height=46, padding=[0, 10]), row(context, height=32, padding=[0, 10, 6, 14])]
-    body.append(dict(kind="divider"))
+        picker.append(dict(kind="icon", name="chevron-up" if picker_open else "chevron-down", size=11, tone="muted"))
+        picker_tip = f"切换文件 · {path} · {ref}" if ref else f"切换文件 · {path}"
+        top = [
+            icon_well("file-diff", size=13, box_size=26, radius=8),
+            dict(kind="box", direction="row", grow=True, height=26, gap="xs", align="center",
+                 action_id="diff.picker", tooltip=picker_tip, children=picker,
+                 node_style=dict(radius=8, padding=[0, 7], hover=dict(bg="$tint.selected"),
+                                 border_width=1, border_color="$border.hairline",
+                                 bg="$tint.selected" if picker_open else "$surface.soft")),
+            modes,
+            dict(kind="button", icon_only=True, icon="ellipsis", label="更多操作",
+                 tooltip="更多操作", tone="ghost", size="xs", menu_items=[
+                     dict(action_id="diff.wrap", icon="wrap-text",
+                          label="关闭软换行" if soft_wrap else "开启软换行"),
+                     dict(action_id="diff.refresh", icon="refresh-cw", label="刷新变更"),
+                     *file_actions,
+                 ]),
+            button("diff.close_panel", "close", "关闭代码变更"),
+        ]
+        body = [row(top, key="panel-header", height=40, gap=4, padding=[0, 8, 0, 10])]
+        if dirty and not conflict:
+            dirty_lead = [dict(kind="dot", size=6, tone="warning")]
+            if current and not current.lines_omitted:
+                dirty_lead.extend(totals(current.additions, current.deletions))
+            elif current and current.lines_omitted:
+                dirty_lead.append(dict(kind="badge", label="大文件", tone="muted"))
+            dirty_lead.append(flexible("未保存", "warning",
+                                       tooltip=f"{path} · {ref} · 有未保存的本地草稿" if ref else f"{path} · 有未保存的本地草稿"))
+            body.append(dict(kind="box", key="panel-dirty-bar", direction="row", align="center",
+                             wrap=False, surface="lane", tone="warning", border=False,
+                             node_style=dict(radius=10, margin=[0, 10, 4, 10], padding=[0, 8], height=34, gap=6),
+                             children=[*dirty_lead, *save_buttons]))
 
     visible = visible_changes(repositories, repo_filter, query, slot, category)
     if wide or picker_open:
-        title = [dict(kind="text", value="代码变更", style="body")]
+        title = [dict(kind="text", value="代码变更", style="label")]
         if multi:
             title.append(dict(kind="box", grow=True, children=[dict(
                 kind="select", key="diff-repository", action_id="diff.filter", selected=repo_filter,
                 options=[dict(value="", label=f"全部仓库 ({repository_ratio(repositories)})")] +
                         [dict(value=g.repo_id, label=g.label) for g in repositories.values()],
             )]))
-        filters = [row(title, gap=8),
-                   row([dict(kind="icon", name="search", size=14),
-                        dict(kind="box", grow=True, children=[dict(
-                            kind="textarea", key="diff-search", rows=1, max_rows=1, emit_on_change=True,
-                            submit_on_enter=True, value=query, action_id="diff.search", placeholder="搜索文件或路径",
-                        )])], gap=6)]
+        search_box = row([dict(kind="icon", name="search", size=13, tone="muted"),
+                          dict(kind="box", grow=True, children=[dict(
+                              kind="textarea", key="diff-search", rows=1, max_rows=1, emit_on_change=True,
+                              submit_on_enter=True, value=query, action_id="diff.search", placeholder="筛选文件路径…",
+                          )])], gap=6, padding=[3, 8],
+                         node_style=dict(bg="$surface.soft", border_width=1,
+                                         border_color="$border.hairline", radius=9))
+        filters = [row(title, gap=8), search_box]
         if changes:
             filters.append(categories(changes, category))
         rows = []
@@ -410,17 +574,20 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup], repo_id:
         if wide:
             files.extend([dict(kind="divider"), dict(kind="box", padding_x="md", children=[summary(changes)])])
             sidebar = dict(kind="box", width=256, min_width=256, gap="none",
-                           node_style=dict(bg="$surface.island", min_height=0), children=files)
+                           node_style=ceramic_style(radius=14, overflow="hidden", min_height=0), children=files)
         else:
             drawer = dict(kind="box", key="diff-drawer", gap="none", children=files,
                           node_style=dict(position="absolute", left=10, right=10, top=42, bottom=44,
                                           max_height=460, max_width=360, overflow="hidden", radius=12,
                                           bg="$surface.elevated", border_width=1,
-                                          border_color="$border.highlight", elevation="floating"))
+                                          border_color="$border.highlight", elevation="floating",
+                                          inner_highlight=True))
 
     if conflict:
         body.append(dict(kind="box", direction="row", align="center", wrap=True, gap="xs",
-                         surface="lane", tone="warning", border=False, node_style=dict(padding=[7, 10]), children=[
+                         surface="lane", tone="warning", border=False,
+                         node_style=dict(radius=10, margin=[0, 0 if wide else 10, 4, 0 if wide else 10],
+                                         padding=[7, 10], gap=6), children=[
                              dict(kind="icon", name="triangle-alert", size=15, tone="warning"),
                              flexible("文件已被外部修改，已阻止覆盖", "warning"),
                              dict(kind="button", label="覆盖保存", action_id="diff.overwrite", tone="danger",
@@ -429,12 +596,16 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup], repo_id:
                                   size="xs", payload=target),
                          ]))
     elif hint:
-        body.append(row([flexible(hint, "warning")], padding=[4, 10]))
+        body.append(row([flexible(hint, "warning")], padding=[2, 2 if wide else 12]))
     if preview and (repo_filter or query or category != "all") and current not in visible.get(repo_id, []):
         message = "已保留未保存草稿" if dirty else "已保留原文件预览"
-        body.append(row([flexible(f"当前文件不在筛选结果中，{message}", "warning")], padding=[4, 10]))
+        body.append(row([flexible(f"当前文件不在筛选结果中，{message}", "warning")], padding=[2, 2 if wide else 12]))
+
+    frame_children = []
     if not preview or preview.warning:
         guide = [dict(kind="icon", name="file-code", size=36, tone="muted")]
+        if not wide and inspector:
+            guide.append(dict(kind="badge", label="检视", tone="accent"))
         if not preview:
             guide.append(text(empty, "muted"))
         else:
@@ -445,28 +616,46 @@ def render(slot: str, *, name: str, repositories: dict[str, RepoGroup], repo_id:
             if not disabled:
                 guide.append(button("diff.open", "external-link", "用系统编辑器打开",
                                     icon_only=False, tone="secondary", payload=target))
-        body.append(dict(kind="box", grow=True, align="center", justify="center", gap="sm", children=guide))
+        frame_children.append(dict(kind="box", grow=True, align="center", justify="center",
+                                   gap="sm", children=guide))
     else:
         if mode == "split":
-            body.append(row([flexible("HEAD · 只读", "muted"), dict(kind="divider", orientation="vertical"),
-                             flexible("工作区 · 已删除" if preview.read_only else "工作区 · 可编辑", "muted")],
-                            height=26, padding=[0, 10], gap=10, node_style=dict(bg="$surface.soft")))
-        body.append(dict(kind="diff_editor", key=EDITOR_KEY, path=preview.path, sync_mode=sync_mode,
-                         original=preview.original, modified=preview.modified, revision=revision, mode=mode,
-                         read_only=preview.read_only, soft_wrap=soft_wrap, grow=True, save_action_id="diff.save",
-                         change_action_id="diff.change", payload=dict(slot=slot, **document)))
+            frame_children.append(row([flexible("HEAD · 只读", "muted"),
+                                       dict(kind="divider", orientation="vertical"),
+                                       flexible("工作区 · 已删除" if preview.read_only else "工作区 · 可编辑", "muted")],
+                                      height=26, padding=[0, 10], gap=10, node_style=dict(bg="$surface.soft")))
+        frame_children.append(dict(kind="diff_editor", key=EDITOR_KEY, path=preview.path, sync_mode=sync_mode,
+                                   original=preview.original, modified=preview.modified, revision=revision, mode=mode,
+                                   read_only=preview.read_only, soft_wrap=soft_wrap, grow=True,
+                                   save_action_id="diff.save", change_action_id="diff.change",
+                                   payload=dict(slot=slot, **document)))
         extension = Path(preview.path).suffix[1:].lower()
         language = LANGUAGES.get(extension, extension.upper() or "纯文本")
         newline = "CRLF" if "\r\n" in (preview.modified or preview.original) else "LF"
-        body.extend([dict(kind="divider"), row([
-            flexible(f"UTF-8 · {newline} · {language}", "muted"), hunk_button(*hunks), cursor_position(cursor),
-            text("只读" if preview.read_only else "⌘S 保存", "muted"),
-        ], height=30, gap=7, padding=[0, 10], node_style=dict(bg="$surface.inset"))])
+        footer_items = []
+        if not wide and inspector:
+            footer_items.append(dict(kind="badge", label="检视", tone="accent"))
+        footer_items.append(flexible(f"UTF-8 · {newline} · {language}", "muted"))
+        if not wide and not dirty and current and not current.lines_omitted:
+            footer_items.extend(totals(current.additions, current.deletions))
+        footer_items.extend([hunk_button(*hunks), cursor_position(cursor),
+                             text("只读" if preview.read_only else "⌘S 保存", "muted")])
+        frame_children.extend([
+            dict(kind="divider"),
+            row(footer_items, height=30, gap=6, padding=[0, 10], node_style=dict(bg="$surface.soft")),
+        ])
+    body.append(dict(kind="box", key="diff-ceramic-frame", grow=True, gap="none",
+                     node_style=ceramic_style(radius=14, overflow="hidden",
+                                              margin=0 if wide else [2, 10, 8, 10],
+                                              min_height=0),
+                     children=frame_children))
     if not wide and picker_open:
         body.append(drawer)
-    main = dict(kind="box", grow=True, gap="none", node_style=dict(position="relative", min_height=0),
+    main = dict(kind="box", grow=True, gap="none",
+                node_style=dict(position="relative", min_height=0, gap=6 if wide else 0),
                 children=body)
     if wide:
         return dict(kind="box", direction="row", grow=True, align="stretch", gap="none",
-                    children=[sidebar, dict(kind="divider", orientation="vertical"), main])
+                    node_style=dict(padding=10, gap=10),
+                    children=[sidebar, main])
     return main

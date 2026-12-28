@@ -2352,7 +2352,15 @@
         "error_message": {"type": ["string", "null"]},
         "has_entry": {"type": "boolean"},
         "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}},
-        "entries": {"type": "object", "properties": {"session_notifications": {"type": "boolean", "description": "仅公开清单声明，不包含路由明细。"}}},
+        "entries": {"type": "object", "properties": {
+          "session_notifications": {"type": "boolean", "description": "仅公开清单声明，不包含路由明细。"},
+          "header_actions": {"type":"array","items":{"type":"object","properties":{
+            "auto_dock":{"type":"boolean","default":true},
+            "fullscreen_mode":{"enum":["command_tab","modal_full"],"default":"command_tab"},
+            "surfaces":{"type":"array","minItems":1,"uniqueItems":true,"items":{"$ref":"#/$defs/SurfaceMode"}}
+          },"if":{"required":["fullscreen_mode"],"properties":{"fullscreen_mode":{"const":"modal_full"}}},
+          "then":{"required":["scope","surfaces"],"properties":{"scope":{"const":"view_local"},"surfaces":{"contains":{"const":"tab"}}}}}}
+        }},
         "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}, "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
         "view_context": {"anyOf": [{"$ref": "#/$defs/FocusContext"}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
@@ -3847,7 +3855,7 @@
       "properties": {"payload": {}},
       "required": ["payload"]
     },
-    "SurfaceMode": {"enum":["card","panel","tab"]},
+    "SurfaceMode": {"enum":["card","panel","tab"],"description":"入口逻辑形态。modal_full 的 tab 使用 modal 槽位和 size=full，不创建 command_tab。"},
     "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "header_tools", "command_tab", "popover", "right_panel", "settings_section", "modal"]},
     "ListItem": {
       "type": "object",

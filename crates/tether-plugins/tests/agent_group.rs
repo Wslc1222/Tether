@@ -92,11 +92,10 @@ impl HostBridge for AppBridge {
                 let request: SetSurfaceParams = serde_json::from_value(params).unwrap();
                 let entry = request.entry_id.as_deref().unwrap();
                 let mode = request.mode.unwrap();
-                assert!(matches!(entry, "members" | "view_options"));
-                if entry == "members" {
-                    assert_eq!(mode, SurfaceMode::Panel);
-                }
+                assert_eq!(entry, "view_options");
                 let host = self.host.get().unwrap().upgrade().unwrap();
+                let manifest = host.snapshot(plugin_id).unwrap().manifest;
+                let action = manifest.resolve_surface(&request).unwrap();
                 let mut calls = self.surface_calls.lock().unwrap();
                 if let Some(previous) = calls.last().filter(|p| p.open) {
                     let old = previous.mode.unwrap();
@@ -104,12 +103,13 @@ impl HostBridge for AppBridge {
                     if old != mode || old_entry != entry {
                         assert!(request.open);
                         if old != mode {
-                            host.set_slot_visible(plugin_id, old.slot(), false).unwrap();
+                            host.set_slot_visible(plugin_id, action.surface_slot(old), false)
+                                .unwrap();
                         }
                         host.surface_changed(plugin_id, old_entry, old, false);
                     }
                 }
-                host.set_slot_visible(plugin_id, mode.slot(), request.open)
+                host.set_slot_visible(plugin_id, action.surface_slot(mode), request.open)
                     .unwrap();
                 host.surface_changed(plugin_id, entry, mode, request.open);
                 calls.push(request);
@@ -369,23 +369,16 @@ impl AgentGroup {
         assert_eq!(rail.hide_host_header, Some(true));
         assert!(rail.context_actions);
         let actions = &original.manifest.entries.header_actions;
-        assert_eq!(actions.len(), 2);
-        assert_eq!(actions[1].id, "members");
-        assert_eq!(actions[1].mode, HeaderActionMode::Action);
-        assert!(!original.manifest.panel_header);
-        for action in actions {
-            assert_eq!(action.scope, Some(ActionScope::ViewLocal));
-            assert_eq!(
-                action.surfaces.as_deref(),
-                Some(if action.id == "view_options" {
-                    [SurfaceMode::Card, SurfaceMode::Panel, SurfaceMode::Tab].as_slice()
-                } else {
-                    [SurfaceMode::Panel].as_slice()
-                }),
-                "{}",
-                action.id
-            );
-        }
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].mode, HeaderActionMode::Popover);
+        assert!(!original.manifest.panel_header && !original.manifest.popover_header);
+        assert_eq!(actions[0].scope, Some(ActionScope::ViewLocal));
+        assert_eq!(
+            actions[0].surfaces.as_deref(),
+            Some([SurfaceMode::Card, SurfaceMode::Panel, SurfaceMode::Tab].as_slice())
+        );
+        assert_eq!(actions[0].surface_slot(SurfaceMode::Tab), Modal);
+        assert!(!original.manifest.slots.contains(&PluginSlot::CommandTab));
         assert!(original.manifest.slots.contains(&HeaderTools));
         assert_eq!(actions[0].id, "view_options");
         assert_eq!(actions[0].icon, "layers");
@@ -626,9 +619,16 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
     }
 
     async fn open_filters(&self) -> Value {
-        self.click_from("view_options", HeaderTools, None).await;
-        self.wait_view(RightPanel, |view| has_text(view, "协作画布"))
-            .await
+        self.select_panel("switch_panel_tab", "canvas").await
+    }
+
+    async fn open_settings(&self) -> Value {
+        self.click_from("open_group_settings", RightPanel, None)
+            .await;
+        self.wait_view(RightPanel, |view| {
+            keyed(view, "panel-group-settings").is_some()
+        })
+        .await
     }
 
     async fn select_panel(&self, action_id: &str, value: &str) -> Value {
@@ -708,7 +708,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                     if calls.len() >= expected.len() {
                         assert!(calls
                             .iter()
-                            .all(|call| call.entry_id.as_deref() == Some("members")));
+                            .all(|call| call.entry_id.as_deref() == Some("view_options")));
                         let opened: Vec<_> = calls
                             .iter()
                             .map(|call| (call.mode.unwrap(), call.open))
@@ -756,7 +756,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .iter()
             .map(|option| option["value"].as_str().unwrap())
             .collect();
-        assert_eq!(tab_values, ["members", "settings"]);
+        assert_eq!(tab_values, ["canvas", "members"]);
         let group_id = action(&panel, "add_member").unwrap()["payload"]["group_id"]
             .as_str()
             .unwrap()
@@ -1010,9 +1010,12 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                     let children = node["children"].as_array().unwrap();
                     let close = action(&children[0], "close_right_panel").unwrap();
                     assert_eq!(close["icon_only"], true);
-                    assert_eq!(children[1]["kind"], "divider");
-                    assert_eq!(children[2]["kind"], "scroll");
-                    assert_eq!(children[2]["grow"], true);
+                    assert_eq!(children[1]["kind"], "scroll");
+                    assert_eq!(children[1]["grow"], true);
+                    assert!(
+                        keyed(node, "view-mode").is_none()
+                            && action(node, "expand_surface").is_none()
+                    );
                 }
                 assert!(
                     find_node(node, &|button| {
@@ -1231,7 +1234,7 @@ async fn empty_main_header_can_toggle_view_options() {
         .await;
     assert_eq!(filters["kind"], "column");
     assert!(has_text(&filters, "先在左侧选择一个群聊"));
-    assert!(find_node(&filters, &|node| node["kind"] == "button").is_none());
+    assert!(action(&filters, "close_roster").is_some());
     assert_eq!(
         json!(group.host.snapshot(PLUGIN).unwrap().view_context),
         json!({"view":"plugin:agent-group","workspace_id":null,"session_id":null,"runner_ids":[]})
@@ -1253,11 +1256,115 @@ async fn empty_main_header_can_toggle_view_options() {
         .unwrap();
     group
         .host
-        .surface_changed(PLUGIN, "members", SurfaceMode::Panel, true);
+        .surface_changed(PLUGIN, "view_options", SurfaceMode::Panel, true);
     group
         .wait_view(RightPanel, |view| has_text(view, "先在左侧选择一个群聊"))
         .await;
     group.finish_with_dialogs(0).await;
+}
+
+#[tokio::test]
+async fn roster_and_canvas_share_filter_but_keep_composers_and_modal_pages_separate() {
+    let mut group = AgentGroup::start().await;
+    let gid = group.create_group().await;
+    let state = group.group_state(&gid).await;
+    let mid = state["members"][0]["id"].as_str().unwrap();
+    let key = format!("filter-member-{mid}");
+    let switch = async |mode: SurfaceMode| {
+        group
+            .bridge
+            .call_app(
+                PLUGIN,
+                "ui.set_surface",
+                json!({"entry_id":"view_options","mode":mode,"open":true}),
+            )
+            .await
+            .unwrap();
+    };
+    group.click_from("mention_member", RightPanel, None).await;
+    let main = group
+        .wait_main(|v| keyed(v, "composer_input").is_some_and(|c| c["value"] == "@成员 A "))
+        .await;
+    let original = keyed(&main, "composer_input").unwrap();
+    switch(SurfaceMode::Card).await;
+    let roster = group.wait_view(Popover, |v| keyed(v, &key).is_some()).await;
+    assert!(keyed(&roster, "member-roster").is_some());
+    assert!(keyed(&roster, "collaboration-canvas").is_none());
+    group
+        .click_node(keyed(&roster, &key).unwrap(), Popover, None)
+        .await;
+    group
+        .wait_main(|v| keyed(v, "filter-banner").is_some())
+        .await;
+    switch(SurfaceMode::Tab).await;
+    let full = group
+        .wait_view(Modal, |v| keyed(v, "canvas-detail").is_some())
+        .await;
+    assert!(keyed(&full, "collaboration-canvas").is_some());
+    assert_eq!(
+        keyed(&full, "canvas_input").unwrap()["input_key"],
+        "canvas_input"
+    );
+    assert_eq!(
+        keyed(&full, "canvas-send").unwrap()["include_input_keys"],
+        json!(["canvas_input"])
+    );
+    group.click_from("mention_member", Modal, None).await;
+    let full = group
+        .wait_view(Modal, |v| {
+            keyed(v, "canvas_input").is_some_and(|c| c["value"] == "@成员 A ")
+        })
+        .await;
+    group
+        .click_node(
+            keyed(&full, "canvas-send").unwrap(),
+            Modal,
+            Some(json!({"canvas_input":"@成员 A 快捷发送"})),
+        )
+        .await;
+    let turn = group.next_turn("成员 A").await;
+    assert!(turn.request.prompt.contains("快捷发送"));
+    turn.delta("画布回复");
+    turn.complete();
+    let rendered = group.wait_main(|v| has_text(v, "画布回复")).await;
+    let draft = keyed(&rendered, "composer_input").unwrap();
+    assert_eq!(draft["revision"], original["revision"]);
+    assert_eq!(draft["value"], original["value"]);
+    let full = group
+        .wait_view(Modal, |v| {
+            keyed(v, "canvas_input").is_some_and(|c| c["value"] == "")
+                && action(v, "open_history").is_some()
+        })
+        .await;
+    group
+        .click_node(action(&full, "open_history").unwrap(), Modal, None)
+        .await;
+    group
+        .wait_view(Modal, |v| {
+            action(v, "return_canvas").is_some() && keyed(v, "canvas_input").is_none()
+        })
+        .await;
+    group.click_from("return_canvas", Modal, None).await;
+    group
+        .wait_view(Modal, |v| keyed(v, "canvas_input").is_some())
+        .await;
+    group
+        .click_from("open_member_templates", LeftSidebar, None)
+        .await;
+    group
+        .wait_view(Modal, |v| {
+            action(v, "return_canvas").is_some() && action(v, "add_member_template").is_some()
+        })
+        .await;
+    group.click_from("return_canvas", Modal, None).await;
+    group
+        .wait_view(Modal, |v| keyed(v, "canvas_input").is_some())
+        .await;
+    assert!(!group
+        .wire_frames()
+        .iter()
+        .any(|f| f["method"] == "ui.set_modal"));
+    group.finish().await;
 }
 
 #[tokio::test]
@@ -1273,7 +1380,9 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         .wait_view(MainHeader, |header| keyed(header, "topic-tabs").is_some())
         .await;
     let tools = group
-        .wait_view(HeaderTools, |header| action(header, "members").is_some())
+        .wait_view(HeaderTools, |header| {
+            keyed(header, "member-overview").is_some()
+        })
         .await;
     assert_eq!(header["key"], "group-header");
     assert!(keyed(&header, "group-title").is_none());
@@ -1301,8 +1410,9 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(header["padding_x"], "md");
     assert_eq!(header["padding_y"], "none");
     assert_eq!(header["wrap"], false);
-    let overview = action(&tools, "members").unwrap();
-    assert_eq!(overview["right_panel_trigger"], true);
+    assert!(action(&tools, "members").is_none());
+    let overview = keyed(&tools, "member-overview").unwrap();
+    assert_ne!(overview["right_panel_trigger"], true);
     assert_ne!(overview["popover_trigger"], true);
     assert_eq!(overview["padding_x"], "sm");
     assert_eq!(overview["padding_y"], "xs");
@@ -1325,18 +1435,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         .to_owned();
     assert_eq!(timeline["anchor_key"], format!("group:{group_id}:{topic}"));
     assert!(timeline.get("max_width").is_none());
-    group.click_from("members", HeaderTools, None).await;
-    use SurfaceMode::Panel;
-    group
-        .expect_member_surfaces(&[(Panel, true), (Panel, false)])
-        .await;
-    group.click_from("members", HeaderTools, None).await;
-    group
-        .expect_member_surfaces(&[(Panel, true), (Panel, false), (Panel, true)])
-        .await;
-
-    let panel = group.select_panel("switch_panel_tab", "settings").await;
-    assert!(keyed(&panel, "panel-member-form").is_none());
+    let panel = group.open_settings().await;
     let settings = keyed(&panel, "panel-group-settings").unwrap();
     assert!(keyed(settings, "gs_desc").is_none());
     let editor = keyed(settings, "avatar-editor").unwrap();
@@ -1626,9 +1725,23 @@ async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_c
         .await;
     assert!(!has_text(&all, "群聊看门狗"));
     let filters = group.open_filters().await;
-    assert_eq!(keyed(&filters, "view-mode").unwrap()["selected"], "all");
-    let filters = group.select_panel("set_view_mode", "main").await;
-    assert_eq!(keyed(&filters, "view-mode").unwrap()["selected"], "main");
+    assert!(keyed(&filters, "view-mode").is_none());
+    let lead = group.group_state(&group_id).await["group"]["lead_member_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    group
+        .click_node(
+            keyed(&filters, &format!("filter-member-{lead}")).unwrap(),
+            RightPanel,
+            None,
+        )
+        .await;
+    let filters = group
+        .wait_view(RightPanel, |view| {
+            keyed(view, &format!("canvas-ring-{lead}")).is_some()
+        })
+        .await;
     let reset = keyed(&filters, "canvas-background").unwrap();
     assert_eq!(reset["action_id"], "set_view_mode");
     assert_eq!(reset["payload"]["value"], "all");
@@ -2267,7 +2380,25 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     );
     group.click("toggle_message").await;
     group.wait_main(|view| has_text(view, REPORT)).await;
-    group.select_panel("set_view_mode", "main").await;
+    let lead = &state["members"][1]["id"];
+    group
+        .tool(
+            ToolTarget::Bots,
+            "update_group",
+            json!({"group_id":group_id,"lead_member_id":lead}),
+        )
+        .await;
+    group
+        .click_node(
+            keyed(
+                &filters,
+                &format!("filter-member-{}", lead.as_str().unwrap()),
+            )
+            .unwrap(),
+            RightPanel,
+            None,
+        )
+        .await;
     let mainline = group
         .wait_main(|view| keyed(view, "show-collaborative-replies").is_some())
         .await;
@@ -2288,6 +2419,13 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     group.click("toggle_message").await;
     group.wait_main(|view| !has_text(view, REPORT)).await;
 
+    group
+        .tool(
+            ToolTarget::Bots,
+            "update_group",
+            json!({"group_id":group_id,"lead_member_id":null}),
+        )
+        .await;
     group.send("@成员 B 复核发布").await;
     let verifier = group.next_turn("成员 B").await;
     verifier.delta(REPORT);
@@ -2986,7 +3124,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             })
         })
         .await;
-    group.click_from("members", HeaderTools, None).await;
+    group.select_panel("switch_panel_tab", "members").await;
     let panel = group
         .wait_view(RightPanel, |panel| {
             keyed(panel, &format!("panel-instance-{member_id}#1"))
@@ -3197,8 +3335,8 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
         group.group_state(&group_id).await["group"]["topic_id"],
         current_topic
     );
-    group.click_from("members", HeaderTools, None).await;
-    let settings = group.select_panel("switch_panel_tab", "settings").await;
+    group.select_panel("switch_panel_tab", "members").await;
+    let settings = group.open_settings().await;
     assert!(has_text(&settings, "共 1 个归档"));
     group.click_from("open_history", RightPanel, None).await;
     let archived_key = format!("history-topic-{}", old_topic.as_str().unwrap());
@@ -3593,7 +3731,10 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
     bot_event_names.sort_unstable();
     assert_eq!(
         bot_event_names,
-        ["agent-group.control_required", "agent-group.decision_required"]
+        [
+            "agent-group.control_required",
+            "agent-group.decision_required"
+        ]
     );
     for event in bot_events {
         assert_eq!(event.targets, vec![Bots], "{}", event.name);
@@ -3889,10 +4030,16 @@ async fn bot_manages_group_topics_and_members_and_filters_live_activity() {
         let found = group
             .tool(Bots, "list_groups", json!({"only_unread":true}))
             .await;
-        if found["groups"].as_array().is_some_and(|rows| !rows.is_empty()) {
+        if found["groups"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
             break found;
         }
-        assert!(tokio::time::Instant::now() < deadline, "Lead 发言后未产生未读");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Lead 发言后未产生未读"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     assert_eq!(unread["groups"][0]["id"], *gid);
