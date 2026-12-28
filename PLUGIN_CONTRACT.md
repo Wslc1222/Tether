@@ -269,9 +269,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, mode, pinned}`，其中 `mode` 为 `docked` 或 `overlay`。`pinned` 是 v3 过渡兼容布尔字段，等价于 `mode == "docked"`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
 
-## 系统提醒与会话点击路由
+## 系统提醒、会话点击路由与静默规则
 
-桌面宿主接受 `app.notify({title,subtitle?,body?,action_id?,payload?})`。标题必填，前四个字段均为字符串，正文默认空字符串，payload 可为任意 JSON。系统提醒开关关闭时返回 `unavailable`。成功返回 `{}` 仅表示已请求发送，系统授权和实际送达没有回执。省略 action_id 或仅含空白时点击无动作。否则点击向原插件派发 `ui.action`，携带 `{action_id,payload,source:"notification",slot:null}`，缺省 payload 为 null。插件不可用或派发失败时显示警告。这类通知无需声明会话路由。
+桌面宿主接受 `app.notify({title,subtitle?,body?,action_id?,payload?,suppress_when_view_active?})`。标题必填，前四个字段均为字符串，正文默认空字符串，payload 可为任意 JSON。系统提醒开关关闭时返回 `unavailable`。可选的 `suppress_when_view_active` 默认为 `false`，非布尔值（包括 `null`）返回 `invalid_params`。设为 `true` 时，若桌面窗口已激活且当前主视图属于调用插件，宿主静默返回 `{}`。窗口在后台或正在查看其他主视图时照常请求发送。成功返回 `{}` 不保证系统授权或实际送达。省略 action_id 或仅含空白时点击无动作。否则点击向原插件派发 `ui.action`，携带 `{action_id,payload,source:"notification",slot:null}`，缺省 payload 为 null。插件不可用或派发失败时显示警告。这类通知无需声明会话路由。
 
 具有顶层 `entry` 且使用 `activation = "startup"`（默认）的插件可设置 `entries.session_notifications = true`（默认 false）。只有该插件的子进程可以发送以下请求，未声明能力或从桌面、远程 WebView 直接调用均返回 `forbidden`。
 
@@ -279,9 +279,12 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 {"id":1,"method":"ui.set_session_notifications","params":{"items":[{"session_id":"s1","action_id":"open_topic","payload":{"topic_id":"t1"},"subtitle":"项目群"}]}}
 ```
 
-- 请求按接收顺序全量替换本插件路由，返回 `{"ok":true}`。传入 `{"items":[]}` 清空。session_id、action_id 必填，subtitle 可省略，三者均为去除首尾空白后非空的字符串。payload 可为任意 JSON。参数或条目含未知字段、字段无效或同批 session_id 重复时返回 `invalid_params`，保留原表。
+- 请求按接收顺序全量替换本插件路由，返回 `{"ok":true}`。传入 `{"items":[]}` 清空。`session_id` 必填且同批唯一。`session_id`、`request_id`、`action_id`、`subtitle` 均按去除首尾空白后的字符串处理，不能传空白、空串或 `null`。`subtitle` 可省略，`payload` 可为任意 JSON。参数或条目含未知字段、字段无效或同批会话重复时返回 `invalid_params`，保留原表。
+- 省略 `request_id` 时匹配该会话的所有请求，包括没有请求 ID 的事件。提供时只匹配请求 ID 完全相同的事件。等待回答和等待确认分别使用问题和审批记录的请求 ID。
+- `suppress_events` 默认为空数组，可列出 `completed`（完成）、`failed`（失败）、`question`（等待回答）、`approval`（等待确认），不得重复。列出的事件不发送提醒。只有列全四种事件时才可省略 `action_id`。
+- `suppress_when_view_active` 是可选布尔值，默认为 `false`。设为 `true` 时，窗口已激活且当前主视图属于命中插件就静默，与 `app.notify` 的视图判断一致。
 - 路由只在进程内存中有效，停止、崩溃或重启时清空，启动后需重新上报。桌面停用时立即停止匹配，重启进程后需要重新上报。远程摘要 entries 仅公开能力声明，更新路由不会触发 `plugins.changed`，也不会广播明细。
-- 会话完成、失败、等待回答、等待确认仍遵循原有提醒开关与可见性规则。发送时按插件 ID 字典序选择第一个已启用、运行中且声明能力并匹配该会话的插件。提供 subtitle 时替换副标题，其余文案不变。未命中时点击打开原会话。
+- 会话完成、失败、等待回答、等待确认仍遵循原有提醒开关与可见性规则。宿主按插件 ID 字典序遍历已启用、运行中且声明能力的插件。会话或请求不匹配时继续查找。首个匹配项决定是否发送及点击动作，静默时也立即结束匹配。发送时若提供 `subtitle` 则替换副标题，其余文案不变。未命中时点击打开原会话。
 - 点击使用发送时保存的插件、动作和 payload，冷启动等待首次目录同步。目标仍启用、运行且声明能力时按上述 notification 来源派发，无需等待路由重新上报。插件缺失、停用、退出、撤销声明、后台不可用或派发失败时打开原会话，原会话已删除时显示提示。派发成功仅表示动作已入队。
 
 ## 业务焦点

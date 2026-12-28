@@ -388,11 +388,27 @@ impl TetherWindow {
                     self.toast(kind, string("message")?.to_owned(), cx);
                 }
                 "app.notify" => {
+                    let title = string("title")?;
+                    let suppress = match params.get("suppress_when_view_active") {
+                        None => false,
+                        Some(Value::Bool(value)) => *value,
+                        Some(_) => {
+                            return Err(RpcError::invalid_params(
+                                "suppress_when_view_active 须为布尔值",
+                            ))
+                        }
+                    };
                     if !self.notifications.enabled() {
                         return Err(RpcError::unavailable("系统提醒已停用"));
                     }
+                    if suppress
+                        && window.is_window_active()
+                        && self.view == View::Plugin(plugin.clone())
+                    {
+                        return Ok(json!({}));
+                    }
                     self.notifications.send(NotificationPayload {
-                        title: string("title")?.into(),
+                        title: title.into(),
                         subtitle: params["subtitle"].as_str().map(str::to_owned),
                         body: params["body"].as_str().unwrap_or_default().into(),
                         target: match params["action_id"]

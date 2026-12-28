@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use tether_plugins::{
     ui::{AvatarShape, AvatarSize, CompletionTrigger, ProgressVariant, UiEntrance},
     MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState,
-    SelectOption, TabItem, UiNode,
+    SelectOption, SessionNotificationEvent, TabItem, UiNode,
 };
 
 use crate::{
@@ -1700,8 +1700,12 @@ impl PluginsState {
     pub(super) fn route_session_notification(
         &self,
         session_id: &str,
+        request_id: Option<&str>,
+        event_kind: SessionNotificationEvent,
+        app_active: bool,
+        active_plugin_view: Option<&str>,
         payload: &mut NotificationPayload,
-    ) {
+    ) -> bool {
         // cards 是 BTreeMap，首个命中项即插件 ID 字典序最小者。
         for (id, card) in &self.cards {
             if !card.snapshot.enabled
@@ -1710,19 +1714,33 @@ impl PluginsState {
             {
                 continue;
             }
-            if let Some(route) = card.snapshot.session_notifications.get(session_id) {
+            let Some(route) = card.snapshot.session_notifications.get(session_id) else {
+                continue;
+            };
+            if route.request_id.is_some() && route.request_id.as_deref() != request_id {
+                continue;
+            }
+            if route.suppress_events.contains(&event_kind)
+                || (route.suppress_when_view_active
+                    && app_active
+                    && active_plugin_view == Some(id.as_str()))
+            {
+                return false;
+            }
+            if let Some(action_id) = &route.action_id {
                 payload.target = NotificationTarget::Plugin(PluginNotification {
                     plugin_id: id.clone(),
-                    action_id: route.action_id.clone(),
+                    action_id: action_id.clone(),
                     payload: route.payload.clone().unwrap_or_default(),
                     fallback_session_id: Some(session_id.into()),
                 });
                 if let Some(subtitle) = &route.subtitle {
                     payload.subtitle = Some(subtitle.clone());
                 }
-                break;
             }
+            return true;
         }
+        true
     }
 
     fn sync(&mut self, catalog: PluginCatalog) {

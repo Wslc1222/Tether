@@ -14,7 +14,8 @@
         "type": "object", "required": ["title"],
         "properties": {
           "title": {"type": "string"}, "subtitle": {"type": "string"}, "body": {"type": "string", "default": ""},
-          "action_id": {"type": "string"}, "payload": {}
+          "action_id": {"type": "string"}, "payload": {},
+          "suppress_when_view_active": {"type": "boolean", "default": false}
         }
       }}}
     },
@@ -24,11 +25,18 @@
         {"required": ["event"], "properties": {"event": {"const": "ui.set_session_notifications"}}}
       ]},
       "then": {"required": ["params"], "properties": {"params": {
-        "description": "仅声明 entries.session_notifications 的 startup 子进程可调用。按接收顺序全量替换，空数组清除，成功返回 {ok:true}。session_id 去除首尾空白后唯一。停用暂停匹配，进程退出或重启清空。冲突时选已启用且运行中的最小插件 ID，点击无法派发时回退原会话。",
+        "description": "仅声明 entries.session_notifications 的 startup 子进程可调用。按接收顺序全量替换，空数组清除，成功返回 {ok:true}。session_id 去除首尾空白后唯一。停用暂停匹配，进程退出或重启清空。按插件 ID 字典序选首个会话和请求匹配的已启用运行中插件，命中抑制条件后停止发送，点击无法派发时回退原会话。",
         "type": "object", "required": ["items"], "additionalProperties": false,
         "properties": {"items": {"type": "array", "items": {
-          "type": "object", "required": ["session_id", "action_id"], "additionalProperties": false,
+          "type": "object", "required": ["session_id"], "additionalProperties": false,
+          "anyOf": [
+            {"required": ["action_id"]},
+            {"required": ["suppress_events"], "properties": {"suppress_events": {"minItems": 4}}}
+          ],
           "properties": {
+            "request_id": {"type": "string", "pattern": "\\S"},
+            "suppress_events": {"type": "array", "uniqueItems": true, "default": [], "items": {"enum": ["completed", "failed", "question", "approval"]}},
+            "suppress_when_view_active": {"type": "boolean", "default": false},
             "session_id": {"type": "string", "pattern": "\\S"},
             "action_id": {"type": "string", "pattern": "\\S"},
             "subtitle": {"type": "string", "pattern": "\\S"}, "payload": {}

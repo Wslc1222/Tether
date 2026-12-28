@@ -163,6 +163,7 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let assert_top_bars = |visual: &mut VisualTestContext, selectors: &[&'static str]| {
         visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("rail-chrome-top").is_none());
         for &selector in selectors {
             let bounds = visual
                 .debug_bounds(selector)
@@ -172,7 +173,7 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
         }
     };
 
-    assert_top_bars(&mut visual, &["rail-chrome-top", "command-header"]);
+    assert_top_bars(&mut visual, &["window-chrome", "command-header"]);
     handle
         .update(&mut visual, |view, window, cx| {
             view.load_test_right_panel(window, cx);
@@ -181,14 +182,14 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
         .unwrap();
     assert_top_bars(
         &mut visual,
-        &["rail-chrome-top", "command-header", "plugin-panel-header"],
+        &["window-chrome", "command-header", "plugin-panel-header"],
     );
 
     #[cfg(target_os = "macos")]
     {
         let bot_web = visual.debug_bounds("rail-item:bot_web").unwrap();
         visual.simulate_click(bot_web.center(), Default::default());
-        assert_top_bars(&mut visual, &["rail-chrome-top", "bot-web-toolbar"]);
+        assert_top_bars(&mut visual, &["window-chrome", "bot-web-toolbar"]);
     }
 }
 

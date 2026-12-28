@@ -35,7 +35,7 @@ use std::{
 use gpui_kit::{
     base::{
         async_util::{unbounded, Receiver},
-        h_flex, v_flex, Placement, StyledExt,
+        h_flex, v_flex, Placement,
     },
     component::{
         button::{Button, ButtonVariants},
@@ -54,7 +54,7 @@ use tether_core::{
     FollowUpMode, PermissionMode, RuntimeError, RuntimeEvent, SessionEventKind, SqliteStore,
     TetherRuntime,
 };
-use tether_plugins::{PluginHost, RailTarget, RightPanelMode};
+use tether_plugins::{PluginHost, RailTarget, RightPanelMode, SessionNotificationEvent};
 
 use crate::{
     icons::AppIcon,
@@ -906,15 +906,20 @@ impl TetherWindow {
                     !order.is_empty()
                 });
             }
-            let notification_session = match &event {
-                RuntimeEvent::SessionEventAppended(event)
-                    if matches!(
-                        event.kind,
-                        SessionEventKind::Completed { .. } | SessionEventKind::Failed { .. }
-                    ) =>
-                {
-                    Some(&event.session_id)
-                }
+            let notification = match &event {
+                RuntimeEvent::SessionEventAppended(event) => match event.kind {
+                    SessionEventKind::Completed { .. } => Some((
+                        &event.session_id,
+                        event.request_id.as_deref(),
+                        SessionNotificationEvent::Completed,
+                    )),
+                    SessionEventKind::Failed { .. } => Some((
+                        &event.session_id,
+                        event.request_id.as_deref(),
+                        SessionNotificationEvent::Failed,
+                    )),
+                    _ => None,
+                },
                 RuntimeEvent::QuestionUpdated {
                     session_id,
                     question,
@@ -926,26 +931,40 @@ impl TetherWindow {
                     }) {
                         self.question_drafts.remove(session_id);
                     }
-                    question.as_ref().map(|_| session_id)
+                    question.as_ref().map(|q| {
+                        (
+                            session_id,
+                            Some(q.request_id.as_str()),
+                            SessionNotificationEvent::Question,
+                        )
+                    })
                 }
                 RuntimeEvent::ApprovalUpdated {
                     session_id,
                     approval,
-                } => approval.as_ref().map(|_| session_id),
+                } => approval.as_ref().map(|a| {
+                    (
+                        session_id,
+                        Some(a.request_id.as_str()),
+                        SessionNotificationEvent::Approval,
+                    )
+                }),
                 _ => None,
             };
-            if let Some(session_id) = notification_session {
+            if let Some((session_id, ..)) = notification {
                 order_changed |= self.promote_workspace_session(session_id);
             }
-            if let Some(session_id) = notification_session.filter(|session_id| {
-                should_notify_session(
-                    self.notifications.enabled(),
-                    app_active,
-                    conversation_visible,
-                    self.state.active().map(|row| row.session.id.as_str()),
-                    session_id,
-                )
-            }) {
+            if let Some((session_id, request_id, event_kind)) =
+                notification.filter(|(session_id, ..)| {
+                    should_notify_session(
+                        self.notifications.enabled(),
+                        app_active,
+                        conversation_visible,
+                        self.state.active().map(|row| row.session.id.as_str()),
+                        session_id,
+                    )
+                })
+            {
                 if let Some(row) = self
                     .state
                     .sessions
@@ -971,9 +990,20 @@ impl TetherWindow {
                         _ => None,
                     };
                     if let Some(mut payload) = payload {
-                        self.plugins
-                            .route_session_notification(session_id, &mut payload);
-                        self.notifications.send(payload);
+                        let active_plugin_view = match &self.view {
+                            View::Plugin(id) => Some(id.as_str()),
+                            _ => None,
+                        };
+                        if self.plugins.route_session_notification(
+                            session_id,
+                            request_id,
+                            event_kind,
+                            app_active,
+                            active_plugin_view,
+                            &mut payload,
+                        ) {
+                            self.notifications.send(payload);
+                        }
                     }
                 }
             }
@@ -1579,31 +1609,6 @@ impl TetherWindow {
             .pr(px(10.))
             .gap_2()
             .debug_selector(|| "window-chrome".into())
-            .child(
-                h_flex()
-                    .h_full()
-                    .debug_selector(|| "rail-chrome-top".into())
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .size(px(22.))
-                            .rounded(px(7.))
-                            .justify_center()
-                            .bg(linear_gradient(
-                                135.,
-                                linear_color_stop(rgb(0x29364a), 0.),
-                                linear_color_stop(rgb(0x121724), 1.),
-                            ))
-                            .child(
-                                Icon::new(AppIcon::TetherLogo)
-                                    .size(px(17.))
-                                    .text_color(rgb(0x8ff2de)),
-                            ),
-                    )
-                    .child(Label::new("Tether").text_size(px(13.)).font_semibold()),
-            )
             .child(div().flex_1().min_w(px(20.)))
             .children(tools.map(|row| {
                 row.min_w_0()

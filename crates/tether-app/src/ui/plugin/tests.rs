@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use tether_plugins::{SelectOption, TabItem};
+use tether_plugins::{SelectOption, SessionNotificationEvent, TabItem};
 
 use super::{
     active_tab_index, initial_panel_open, selected_option, selection_payload, SelectChoice,
@@ -7474,6 +7474,21 @@ for i in range(1, 34):
     );
     cx.update(|cx| cx.set_reduce_motion(true));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "B-01");
+    let select = |visual: &mut VisualTestContext, group: &str| {
+        let position = visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|item| {
+                    item.visible() && item.text() == group && item.bounds().left() < px(270.)
+                })
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(position, Default::default());
+    };
+    select(&mut visual, "验收群 A");
     wait_for_plugin_text(&mut visual, "A-33");
     wait_for_plugin_element(&mut visual, "plugin-header-tools");
     assert!(visual
@@ -7509,19 +7524,6 @@ for i in range(1, 34):
     let before_switch = anchor_top(&mut visual);
     // 锚点对齐整条消息，正文前还有外置时间、6px 间隔和气泡内边距。
     assert!(before_switch.abs() <= px(42.), "{before_switch:?}");
-    let select = |visual: &mut VisualTestContext, group: &str| {
-        let position = visual.update(|window, _| {
-            texts(window)
-                .into_iter()
-                .find(|item| {
-                    item.visible() && item.text() == group && item.bounds().left() < px(270.)
-                })
-                .unwrap()
-                .bounds()
-                .center()
-        });
-        visual.simulate_click(position, Default::default());
-    };
     select(&mut visual, "验收群 B");
     wait_for_plugin_text(&mut visual, "B-01");
     assert!(visual.debug_bounds("turn-minimap").is_none());
@@ -9652,6 +9654,121 @@ for line in sys.stdin:
             }
         })
         .unwrap();
+    let failure = |id: &str, request: Option<&str>| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: id.into(),
+            session_id: background.clone(),
+            timestamp_ms: 0,
+            request_id: request.map(str::to_owned),
+            kind: SessionEventKind::Failed {
+                message: "失败".into(),
+            },
+        })
+    };
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let alpha = Arc::make_mut(&mut view.plugins.cards.get_mut("alpha").unwrap().snapshot);
+            let route = alpha.session_notifications.get_mut(&background).unwrap();
+            route.request_id = Some("turn".into());
+            route.suppress_events = vec![SessionNotificationEvent::Failed];
+            view.sync_events(
+                [
+                    failure("silent", Some("turn")),
+                    failure("independent", Some("other")),
+                    failure("missing", None),
+                    RuntimeEvent::QuestionUpdated {
+                        session_id: background.clone(),
+                        question: Some(PendingUserQuestion {
+                            session_id: background.clone(),
+                            request_id: "turn".into(),
+                            question_id: "q2".into(),
+                            message: Some("问题".into()),
+                            questions: vec![],
+                        }),
+                    },
+                ]
+                .into_iter(),
+                window,
+                cx,
+            );
+            // 首个命中插件静默时，不能继续派给 zulu。请求不匹配时仍可由 zulu 接管。
+            for winner in ["zulu", "zulu", "alpha"] {
+                let NotificationTarget::Plugin(target) = notifications.try_recv().unwrap().target
+                else {
+                    panic!()
+                };
+                assert_eq!(target.plugin_id, winner);
+            }
+            assert!(notifications.try_recv().is_err());
+            Arc::make_mut(&mut view.plugins.cards.get_mut("zulu").unwrap().snapshot).enabled =
+                false;
+            view.sync_events(
+                std::iter::once(failure("unmatched", Some("other"))),
+                window,
+                cx,
+            );
+            assert_eq!(
+                notifications.try_recv().unwrap().target,
+                NotificationTarget::Session(background.clone())
+            );
+        })
+        .unwrap();
+    for (id, active, plugin, suppressed) in [
+        ("foreground", true, "alpha", true),
+        ("background", false, "alpha", false),
+        ("other-view", true, "zulu", false),
+    ] {
+        if active {
+            visual.update(|window, _| window.activate_window());
+        } else {
+            visual.deactivate_window();
+        }
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert_eq!(window.is_window_active(), active);
+                view.view = View::Plugin(plugin.into());
+                let alpha =
+                    Arc::make_mut(&mut view.plugins.cards.get_mut("alpha").unwrap().snapshot);
+                let route = alpha.session_notifications.get_mut(&background).unwrap();
+                route.suppress_events.clear();
+                route.suppress_when_view_active = true;
+                view.sync_events(std::iter::once(failure(id, Some("turn"))), window, cx);
+            })
+            .unwrap();
+        let mut reply = plugin_call(
+            handle,
+            &mut visual,
+            "alpha",
+            "app.notify",
+            json!({"title":"提醒","suppress_when_view_active":true}),
+        );
+        assert_eq!(reply.try_recv().unwrap().unwrap(), json!({}));
+        if !suppressed {
+            assert_eq!(
+                notifications.try_recv().unwrap().target,
+                NotificationTarget::Plugin(callback.clone())
+            );
+            assert_eq!(notifications.try_recv().unwrap().title, "提醒");
+        }
+        assert!(notifications.try_recv().is_err());
+    }
+    handle
+        .update(&mut visual, |view, _, _| view.view = View::Command)
+        .unwrap();
+    for flag in [json!(null), json!("true"), json!(1)] {
+        let mut reply = plugin_call(
+            handle,
+            &mut visual,
+            "alpha",
+            "app.notify",
+            json!({"title":"提醒","suppress_when_view_active":flag}),
+        );
+        assert_eq!(
+            reply.try_recv().unwrap().unwrap_err().code,
+            "invalid_params"
+        );
+    }
     for params in [
         json!({"title":"无动作"}),
         json!({"title":"空白动作","action_id":"  "}),
