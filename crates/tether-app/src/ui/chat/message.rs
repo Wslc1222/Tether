@@ -317,12 +317,12 @@ impl<'a> Message<'a> {
                             .bg(palette.surface_bg)
                             .when_some(self.card_tone, |el, c| {
                                 el.bg(palette.surface_bg.blend(c.opacity(if palette.is_dark {
-                                    0.115
+                                    0.055
                                 } else {
-                                    0.075
+                                    0.04
                                 })))
                                 .border_1()
-                                .border_color(c.opacity(if palette.is_dark { 0.28 } else { 0.22 }))
+                                .border_color(c.opacity(if palette.is_dark { 0.15 } else { 0.14 }))
                             })
                     }
                     Surface::Tinted => el
