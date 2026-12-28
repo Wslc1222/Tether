@@ -4257,41 +4257,56 @@ impl PluginRenderer<'_, '_> {
                 .into_any_element(),
             UiNode::Code {
                 content, language, ..
-            } => v_flex()
-                .id(path.clone())
-                .w_full()
-                .min_w_0()
-                .gap_1p5()
-                .p_2()
-                .rounded(RADIUS_CONTROL)
-                .bg(Palette::current(self.cx).md_code_bg)
-                .children(language.as_ref().map(|language| {
-                    Label::new(language.clone())
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                }))
-                .child({
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    path.hash(&mut hasher);
-                    let block_key = hasher.finish();
-                    let scroll_state = self
-                        .window
-                        .use_keyed_state(("plugin-code-scroll", block_key), self.cx, |_, _| {
-                            super::markdown::CodeScrollState::default()
-                        })
-                        .read(self.cx)
-                        .clone();
-                    super::markdown::code_body(
-                        language.as_deref().unwrap_or_default(),
-                        &content.clone().into(),
-                        Palette::current(self.cx),
-                        &scroll_state,
-                        block_key,
-                        self.cx,
-                    )
-                })
-                .into_any_element(),
+            } => {
+                let palette = Palette::current(self.cx);
+                v_flex()
+                    .id(path.clone())
+                    .w_full()
+                    .min_w_0()
+                    .rounded(RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(if palette.is_dark {
+                        palette.control_border
+                    } else {
+                        palette.hairline
+                    })
+                    .bg(palette.md_code_bg)
+                    .children(language.as_ref().map(|language| {
+                        h_flex()
+                            .h(px(26.))
+                            .px(px(11.))
+                            .items_center()
+                            .border_b_1()
+                            .border_color(palette.hairline)
+                            .child(
+                                Label::new(language.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            )
+                    }))
+                    .child({
+                        use std::hash::{DefaultHasher, Hash, Hasher};
+                        let mut hasher = DefaultHasher::new();
+                        path.hash(&mut hasher);
+                        let block_key = hasher.finish();
+                        let scroll_state = self
+                            .window
+                            .use_keyed_state(("plugin-code-scroll", block_key), self.cx, |_, _| {
+                                super::markdown::CodeScrollState::default()
+                            })
+                            .read(self.cx)
+                            .clone();
+                        super::markdown::code_body(
+                            language.as_deref().unwrap_or_default(),
+                            &content.clone().into(),
+                            palette,
+                            &scroll_state,
+                            block_key,
+                            self.cx,
+                        )
+                    })
+                    .into_any_element()
+            }
             UiNode::EmptyState {
                 title, description, ..
             } => v_flex()

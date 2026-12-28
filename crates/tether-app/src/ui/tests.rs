@@ -218,7 +218,7 @@ fn dark_islands_have_rounded_edges_and_reveal_grips_only_on_interaction(cx: &mut
     assert_eq!(pill.center(), icon.center());
     assert!(pill.size.width > icon.size.width);
     let p = super::Palette::new(true);
-    assert!(p.island_border.a <= 0.08);
+    assert!((0.10..=0.16).contains(&p.island_border.a));
     for (selector, fill) in [
         ("rail-island", p.rail_bg),
         ("sidebar-island", p.sidebar_bg),

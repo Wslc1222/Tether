@@ -728,3 +728,414 @@ fn registered_rich_blocks_keep_independent_state_and_fall_back_to_source(cx: &mu
         visual.debug_bounds("内容 second").is_some(),
     );
 }
+
+#[gpui_kit::test]
+fn code_block_isolates_scroll_and_bubbles_only_at_vertical_bounds(cx: &mut TestAppContext) {
+    use super::{code_body, CodeScrollState, Palette};
+    use gpui_kit::{
+        base::v_flex, point, px, size, Context, InteractiveElement, IntoElement, Modifiers,
+        ParentElement, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+        StatefulInteractiveElement, Styled, TouchPhase, Window,
+    };
+
+    struct ScrollHarness {
+        outer: ScrollHandle,
+        state: CodeScrollState,
+        code: SharedString,
+    }
+    impl Render for ScrollHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::current(cx);
+            v_flex()
+                .id("outer-scroll")
+                .w(px(360.))
+                .h(px(340.))
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .child(code_body("txt", &self.code, palette, &self.state, 42, cx))
+                .child(div().h(px(600.)).flex_shrink_0())
+        }
+    }
+
+    let long_line = "这是一段用于触发横向滚动的长文本_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz_".repeat(3);
+    let code: SharedString = (1..=30)
+        .map(|i| format!("{i:02}: {long_line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into();
+    let outer = ScrollHandle::new();
+    let state = CodeScrollState::default();
+    let code_scroll = state.handle.clone();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let handle = cx.open_window(size(px(400.), px(380.)), |_, _| ScrollHarness {
+        outer: outer.clone(),
+        state,
+        code,
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    draw(&mut visual);
+    draw(&mut visual);
+    let code_bounds = visual.debug_bounds("code-text").unwrap();
+    let h_gutter = visual.debug_bounds("code-hscroll-gutter").unwrap();
+    let v_gutter = visual.debug_bounds("code-vscroll-gutter").unwrap();
+    // 滑条槽道必须严格位于文字可视区之外，且双轴槽道互不重叠。
+    assert!(h_gutter.top() >= code_bounds.bottom());
+    assert!(v_gutter.left() >= code_bounds.right());
+    assert!(h_gutter.right() <= v_gutter.left());
+    assert!(v_gutter.bottom() <= h_gutter.top());
+    let center = code_bounds.center();
+    let max_code = code_scroll.max_offset();
+    assert!(max_code.x > px(0.));
+    assert!(max_code.y > px(0.));
+    assert!(outer.max_offset().y > px(0.));
+
+    // 1. 纵向未到底前，只滚代码块，外层保持不动。
+    visual.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert!(code_scroll.offset().y < px(0.));
+    assert_eq!(outer.offset().y, px(0.));
+
+    // 2. 横向为主（带微小纵向分量，模拟触摸板斜滑），只横滚代码块，外层保持不动。
+    let prev_y = code_scroll.offset().y;
+    visual.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(-90.), px(-10.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert!(code_scroll.offset().x < px(0.));
+    assert_eq!(code_scroll.offset().y, prev_y);
+    assert_eq!(outer.offset().y, px(0.));
+
+    // 3. Shift + 滚轮横向滚动，不带跑外层。
+    let prev_x = code_scroll.offset().x;
+    visual.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert!(code_scroll.offset().x < prev_x);
+    assert_eq!(outer.offset().y, px(0.));
+
+    // 4. 横向到达右边界后继续横滑，仍严禁冒泡给外层纵向容器。
+    code_scroll.set_offset(point(-max_code.x, prev_y));
+    draw(&mut visual);
+    visual.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(-80.), px(-8.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert_eq!(outer.offset().y, px(0.));
+
+    // 5. 纵向到达底部后继续向下滚，放行冒泡给外层。
+    code_scroll.set_offset(point(px(0.), -max_code.y));
+    draw(&mut visual);
+    visual.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert!(outer.offset().y < px(0.));
+
+    // 6. 校验双轴滑块真实绘制位置严格落在各自槽道内，并验证纵槽道中心拖动生效。
+    let outer_y_before = outer.offset().y;
+    code_scroll.set_offset(point(px(0.), px(0.)));
+    draw(&mut visual);
+    let thumbs = visual.update(|window, cx| {
+        use gpui_kit::component::ActiveTheme;
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let thumb = cx.theme().scrollbar_thumb;
+        let hover = cx.theme().scrollbar_thumb_hover;
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.background == thumb.into() || quad.background == hover.into())
+            .map(|quad| gpui_kit::Bounds {
+                origin: point(
+                    px(quad.bounds.origin.x.0 / scale),
+                    px(quad.bounds.origin.y.0 / scale),
+                ),
+                size: size(
+                    px(quad.bounds.size.width.0 / scale),
+                    px(quad.bounds.size.height.0 / scale),
+                ),
+            })
+            .collect::<Vec<_>>()
+    });
+    let h_thumb = thumbs
+        .iter()
+        .find(|b| b.size.width > b.size.height)
+        .expect("应绘制横向滑块");
+    let v_thumb = thumbs
+        .iter()
+        .find(|b| b.size.height > b.size.width)
+        .expect("应绘制纵向滑块");
+    let code_bounds = visual.debug_bounds("code-text").unwrap();
+    let h_gutter = visual.debug_bounds("code-hscroll-gutter").unwrap();
+    let v_gutter = visual.debug_bounds("code-vscroll-gutter").unwrap();
+    assert!(h_thumb.top() >= code_bounds.bottom());
+    assert!(h_thumb.right() <= v_gutter.left());
+    assert!(v_thumb.left() >= code_bounds.right());
+    assert!(v_thumb.bottom() <= h_gutter.top());
+    // 拖动纵槽道中心向下，code_scroll.offset().y 应变负且外层不变。
+    let v_start = point(v_gutter.center().x, v_thumb.center().y);
+    let v_end = point(v_gutter.center().x, v_thumb.center().y + px(80.));
+    visual.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: v_start,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(gpui_kit::MouseMoveEvent {
+        position: v_end,
+        pressed_button: Some(gpui_kit::MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    visual.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: v_end,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    draw(&mut visual);
+    assert!(code_scroll.offset().y < px(0.));
+    assert_eq!(outer.offset().y, outer_y_before);
+}
+
+#[gpui_kit::test]
+fn code_block_shows_horizontal_scrollbar_only_when_overflowing_and_supports_drag(
+    cx: &mut TestAppContext,
+) {
+    use super::{code_body, CodeScrollState, Palette};
+    use gpui_kit::{
+        component::ActiveTheme, point, px, size, Context, IntoElement, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Styled,
+        Window,
+    };
+
+    struct BarHarness {
+        code: SharedString,
+        state: CodeScrollState,
+        key: u64,
+    }
+    impl Render for BarHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::current(cx);
+            div()
+                .w(px(320.))
+                .child(code_body("txt", &self.code, palette, &self.state, self.key, cx))
+        }
+    }
+
+    let thumb_quads = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let thumb = cx.theme().scrollbar_thumb;
+            let hover = cx.theme().scrollbar_thumb_hover;
+            window
+                .painted_quads()
+                .iter()
+                .filter(|quad| quad.background == thumb.into() || quad.background == hover.into())
+                .map(|quad| gpui_kit::Bounds {
+                    origin: point(
+                        px(quad.bounds.origin.x.0 / scale),
+                        px(quad.bounds.origin.y.0 / scale),
+                    ),
+                    size: size(
+                        px(quad.bounds.size.width.0 / scale),
+                        px(quad.bounds.size.height.0 / scale),
+                    ),
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    // 短代码块不应出现横向滚动条或额外槽道。
+    let short_handle = cx.open_window(size(px(360.), px(200.)), |_, _| BarHarness {
+        code: "short line".into(),
+        state: CodeScrollState::default(),
+        key: 1,
+    });
+    let mut short_visual = VisualTestContext::from_window(short_handle.into(), cx);
+    assert!(thumb_quads(&mut short_visual).is_empty());
+    assert!(short_visual.debug_bounds("code-hscroll-gutter").is_none());
+    assert!(short_visual.debug_bounds("code-vscroll-gutter").is_none());
+
+    // 超宽代码块应显示底部横向滚动条（滑块严格位于文字区下方槽道内），且拖动槽道可向右滚动。
+    let wide_state = CodeScrollState::default();
+    let wide_scroll = wide_state.handle.clone();
+    let wide_handle = cx.open_window(size(px(360.), px(200.)), |_, _| BarHarness {
+        code: "0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz_0123456789_END_"
+            .repeat(3)
+            .into(),
+        state: wide_state,
+        key: 2,
+    });
+    let mut wide_visual = VisualTestContext::from_window(wide_handle.into(), cx);
+    wide_visual.update(|window, cx| window.draw(cx).clear(cx));
+    let thumbs = thumb_quads(&mut wide_visual);
+    assert!(!thumbs.is_empty());
+    let code_bounds = wide_visual.debug_bounds("code-text").unwrap();
+    let h_gutter = wide_visual.debug_bounds("code-hscroll-gutter").unwrap();
+    assert!(h_gutter.top() >= code_bounds.bottom());
+    let thumb = thumbs[0];
+    assert!(thumb.size.width > thumb.size.height);
+    // 真实绘制出的滑块也必须严格落在独立横槽道内，不得叠回 code-text。
+    assert!(thumb.top() >= code_bounds.bottom());
+    assert!(thumb.top() >= h_gutter.top());
+    assert!(thumb.bottom() <= h_gutter.bottom());
+
+    // 点击 code-text 底部文字区不会误触发横向滑条拖动。
+    let text_bottom = point(h_gutter.left() + px(24.), code_bounds.bottom() - px(4.));
+    wide_visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: text_bottom,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    wide_visual.simulate_event(MouseMoveEvent {
+        position: point(text_bottom.x + px(80.), text_bottom.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    wide_visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(text_bottom.x + px(80.), text_bottom.y),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    wide_visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(wide_scroll.offset().x, px(0.));
+
+    // 按住横槽道中心（严格位于 code-text 下方）向右拖动，offset.x 应正常变负。
+    let start = point(thumb.center().x, h_gutter.center().y);
+    let end = point(start.x + px(80.), h_gutter.center().y);
+    wide_visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: start,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    wide_visual.simulate_event(MouseMoveEvent {
+        position: end,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    wide_visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: end,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    wide_visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(wide_scroll.offset().x < px(0.));
+}
+
+#[gpui_kit::test]
+fn code_block_overflow_gutter_converges_without_oscillation_at_critical_width(
+    cx: &mut TestAppContext,
+) {
+    use super::{code_body, CodeScrollState, Palette};
+    use gpui_kit::{
+        component::scroll::Scrollbar, px, size, Context, IntoElement, ParentElement, Pixels,
+        Render, SharedString, Styled, Window,
+    };
+
+    struct ResizeHarness {
+        width: Pixels,
+        code: SharedString,
+        state: CodeScrollState,
+    }
+    impl Render for ResizeHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::current(cx);
+            div()
+                .w(self.width)
+                .child(code_body("txt", &self.code, palette, &self.state, 99, cx))
+        }
+    }
+
+    let track = Scrollbar::width();
+    let code: SharedString = (1..=30)
+        .map(|i| format!("{i:02}: 0123456789_ABCDEFGHIJ_0123456789"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into();
+    let state = CodeScrollState::default();
+    let scroll_handle = state.handle.clone();
+    let overflow = state.overflow.clone();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let handle = cx.open_window(size(px(800.), px(420.)), |_, _| ResizeHarness {
+        width: px(200.),
+        code,
+        state,
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    draw(&mut visual);
+    draw(&mut visual);
+    assert!(scroll_handle.max_offset().x > px(0.));
+    let content_w = scroll_handle.bounds().size.width + scroll_handle.max_offset().x;
+    // 在临界宽度（content_w 附近及 content_w + track 附近）反复测试，最多 2 帧必须稳定无震荡。
+    for delta in [-10., -1., 0., 1., 6., 12., 14., 24.] {
+        let width = content_w + px(delta);
+        handle
+            .update(&mut visual, |view, _, cx| {
+                view.width = width;
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        draw(&mut visual);
+        let settled = overflow.get();
+        assert!(settled.vertical);
+        let expect_h = content_w > (width - track) + px(0.5);
+        assert_eq!(settled.horizontal, expect_h, "width={width:?}, content_w={content_w:?}");
+        // 再连续重绘 3 帧确认状态绝不翻转震荡。
+        for _ in 0..3 {
+            draw(&mut visual);
+            assert_eq!(overflow.get(), settled);
+        }
+    }
+}

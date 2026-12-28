@@ -120,7 +120,15 @@ fn apply_node_style<E: Styled + IntoElement>(
         let Some(state) = state.filter(|_| t > 0.) else {
             continue;
         };
-        let mix = |base: Hsla, target: Hsla| base.interpolate(&target, t.min(1.));
+        let mix = |base: Hsla, target: Hsla| {
+            if t <= 0. {
+                base
+            } else if t >= 1. {
+                target
+            } else {
+                base.interpolate(&target, t)
+            }
+        };
         if let Some(color) = state.bg.map(resolve) {
             if t >= 1. {
                 gradient = None;

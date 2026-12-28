@@ -1,9 +1,10 @@
 use std::{
     borrow::{Borrow, Cow},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, LazyLock},
 };
 
@@ -19,6 +20,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         label::Label,
+        scroll::{Scrollbar, ScrollbarMode},
         ActiveTheme,
     },
     prelude::FluentBuilder,
@@ -677,6 +679,12 @@ fn code_cards(
                     )
                 })
                 .flatten();
+            let scroll_state = window
+                .use_keyed_state(("code-scroll", block_key), cx, |_, _| {
+                    CodeScrollState::default()
+                })
+                .read(cx)
+                .clone();
             let (label, toggle, body, extra_actions, code) = if let Some(rich) = rich {
                 let code = rich.source_override.unwrap_or_else(|| block.code.clone());
                 let state = window.use_keyed_state(("code-source", block_key), cx, |_, _| false);
@@ -699,7 +707,7 @@ fn code_cards(
                         }),
                 );
                 let body = if show_source {
-                    code_body(&block.language, &code, palette, cx)
+                    code_body(&block.language, &code, palette, &scroll_state, block_key, cx)
                 } else {
                     rich.body
                 };
@@ -722,7 +730,14 @@ fn code_cards(
                 (
                     block.language.clone(),
                     None,
-                    code_body(&block.language, &block.code, palette, cx),
+                    code_body(
+                        &block.language,
+                        &block.code,
+                        palette,
+                        &scroll_state,
+                        block_key,
+                        cx,
+                    ),
                     vec![],
                     block.code.clone(),
                 )
@@ -734,13 +749,19 @@ fn code_cards(
                 .min_w_0()
                 .rounded(RADIUS_CONTROL)
                 .border_1()
-                .border_color(palette.hairline)
+                .border_color(if palette.is_dark {
+                    palette.control_border
+                } else {
+                    palette.hairline
+                })
                 .bg(palette.md_code_bg)
                 .child(
                     h_flex()
                         .h(px(28.))
                         .justify_between()
                         .px(px(11.))
+                        .border_b_1()
+                        .border_color(palette.hairline)
                         .child(
                             div().min_w_0().debug_selector(|| label.to_string()).child(
                                 Label::new(label)
@@ -784,28 +805,216 @@ fn code_cards(
         })
 }
 
+const CODE_MAX_HEIGHT: Pixels = px(300.);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CodeScrollOverflow {
+    pub(super) horizontal: bool,
+    pub(super) vertical: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CodeScrollState {
+    pub(super) handle: ScrollHandle,
+    pub(super) last_offset: Rc<Cell<Point<Pixels>>>,
+    pub(super) overflow: Rc<Cell<CodeScrollOverflow>>,
+}
+
+impl Default for CodeScrollState {
+    fn default() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            last_offset: Rc::new(Cell::new(Point::default())),
+            overflow: Rc::new(Cell::new(CodeScrollOverflow::default())),
+        }
+    }
+}
+
+fn code_scrollbar(scrollbar: Scrollbar, thumb: Hsla, hover: Hsla) -> Scrollbar {
+    scrollbar
+        .viewport_from_layout()
+        .mode(ScrollbarMode::Always)
+        .styles(|styles| {
+        styles
+            .track(|s| s.bg(transparent_black()).border_color(transparent_black()))
+            .track_hover(|s| s.bg(transparent_black()).border_color(transparent_black()))
+            .track_active(|s| s.bg(transparent_black()).border_color(transparent_black()))
+            .thumb(|s| s.bg(thumb).radius(px(4.)))
+            .thumb_hover(|s| s.bg(hover).radius(px(4.)))
+            .thumb_active(|s| s.bg(hover).radius(px(4.)))
+    })
+}
+
 pub(super) fn code_body(
     language: &str,
     code: &SharedString,
     palette: Palette,
+    state: &CodeScrollState,
+    block_key: u64,
     cx: &App,
 ) -> AnyElement {
-    div()
-        .id("code-text")
+    let track = Scrollbar::width();
+    let overflow = state.overflow.get();
+    let max = state.handle.max_offset();
+    let current = state.handle.offset();
+    state.last_offset.set(point(
+        current.x.clamp(-max.x, px(0.)),
+        current.y.clamp(-max.y, px(0.)),
+    ));
+    let handle = state.handle.clone();
+    let last_offset = state.last_offset.clone();
+    let (thumb, hover) = if cx.theme().is_dark() {
+        (
+            palette.text_secondary.opacity(0.45),
+            palette.text_secondary.opacity(0.72),
+        )
+    } else {
+        (
+            cx.theme().scrollbar_thumb,
+            cx.theme().scrollbar_thumb_hover,
+        )
+    };
+    let content = div()
+        .id(("code-text", block_key))
         .debug_selector(|| "code-text".into())
+        .flex_1()
         .min_w_0()
-        .max_h(px(300.))
+        .max_h(CODE_MAX_HEIGHT)
         .overflow_scroll()
+        .track_scroll(&state.handle)
+        .on_scroll(move |event, window, cx| {
+            let max = handle.max_offset();
+            let old = last_offset.get();
+            let delta = event.delta.pixel_delta(window.line_height());
+            if delta.x == px(0.) && delta.y == px(0.) {
+                return;
+            }
+            let has_h = max.x > px(0.);
+            let has_v = max.y > px(0.);
+            let shift_horizontal = event.modifiers.shift && has_h && delta.y.abs() > px(0.);
+            let is_horizontal = has_h && (shift_horizontal || delta.x.abs() >= delta.y.abs());
+            if is_horizontal {
+                let move_x = if shift_horizontal { delta.y } else { delta.x };
+                let next_x = (old.x + move_x).clamp(-max.x, px(0.));
+                let next = point(next_x, old.y);
+                handle.set_offset(next);
+                last_offset.set(next);
+                window.refresh();
+                cx.stop_propagation();
+                return;
+            }
+            if has_v {
+                let can_scroll_down = delta.y < px(0.) && old.y > -max.y + px(0.5);
+                let can_scroll_up = delta.y > px(0.) && old.y < px(-0.5);
+                if can_scroll_down || can_scroll_up {
+                    let next_y = (old.y + delta.y).clamp(-max.y, px(0.));
+                    let next = point(old.x, next_y);
+                    handle.set_offset(next);
+                    last_offset.set(next);
+                    window.refresh();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            // 到达边界或无纵向溢出时恢复夹紧位置，放行冒泡给外层滚动容器。
+            handle.set_offset(old);
+            last_offset.set(old);
+        })
         .px(px(11.))
-        .pb(px(11.))
+        .pt(px(8.))
+        .pb(px(8.))
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(px(13.))
         .line_height(px(19.))
         .text_color(palette.text_body)
         .whitespace_nowrap()
+        .flex()
+        .items_start()
         .child(
-            StyledText::new(code.clone()).with_highlights(highlight_code(language, code, &palette)),
+            div().flex_shrink_0().whitespace_nowrap().child(
+                StyledText::new(code.clone())
+                    .with_highlights(highlight_code(language, code, &palette)),
+            ),
+        );
+    let measure_state = state.clone();
+    let measure = canvas(
+        move |outer_bounds, window, _| {
+            let max = measure_state.handle.max_offset();
+            let vp = measure_state.handle.bounds().size;
+            if vp.width <= px(0.) && vp.height <= px(0.) {
+                return;
+            }
+            // 用内容真实尺寸与外层可用尺寸直接判定双轴溢出，避免槽道自耦合震荡。
+            let content_w = vp.width + max.x;
+            let content_h = vp.height + max.y;
+            let next_v = content_h > CODE_MAX_HEIGHT + px(0.5);
+            let avail_w = outer_bounds.size.width - if next_v { track } else { px(0.) };
+            let next_h = content_w > avail_w + px(0.5);
+            let next = CodeScrollOverflow {
+                horizontal: next_h,
+                vertical: next_v,
+            };
+            if measure_state.overflow.get() != next {
+                measure_state.overflow.set(next);
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+    v_flex()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_stretch()
+                .child(content)
+                .when(overflow.vertical, |el| {
+                    el.child(
+                        div()
+                            .w(track)
+                            .flex_shrink_0()
+                            .relative()
+                            .debug_selector(|| "code-vscroll-gutter".into())
+                            .child(code_scrollbar(
+                                Scrollbar::vertical(&state.handle).id(("code-vscroll", block_key)),
+                                thumb,
+                                hover,
+                            )),
+                    )
+                }),
         )
+        .when(overflow.horizontal, |el| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .h(track)
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(track)
+                            .relative()
+                            .debug_selector(|| "code-hscroll-gutter".into())
+                            .child(code_scrollbar(
+                                Scrollbar::horizontal(&state.handle)
+                                    .id(("code-hscroll", block_key)),
+                                thumb,
+                                hover,
+                            )),
+                    )
+                    .when(overflow.vertical, |row| {
+                        row.child(div().w(track).h(track).flex_shrink_0())
+                    }),
+            )
+        })
+        .child(measure)
         .into_any_element()
 }
 

@@ -368,14 +368,14 @@ impl Palette {
             inset_bg,
             selected_bg,
             island_border: if dark {
-                white().opacity(0.075)
+                white().opacity(0.12)
             } else {
                 black().opacity(0.07)
             },
             highlight_border: white().opacity(if dark { 0.06 } else { 0.75 }),
             accent_text: accent,
-            hairline: color(0xE4E4E4, 0x333333),
-            control_border: color(0xD4D4D4, 0x464646),
+            hairline: color(0xE4E4E4, 0x424242),
+            control_border: color(0xD4D4D4, 0x545454),
             text_primary,
             text_secondary,
             text_body: color(0x242422, 0xE3E3E0),
@@ -383,7 +383,7 @@ impl Palette {
             md_table_head: text_primary,
             md_strong: text_primary,
             md_code: color(0x464643, 0xCBCBC5),
-            md_code_bg: color(0xEEEEEB, 0x2C2C2C),
+            md_code_bg: color(0xEEEEEB, 0x1B1B1B),
             md_link: accent,
             tool_verb: color(0x1F5579, 0xA7C4DA),
             syntax_keyword: accent,
@@ -987,6 +987,23 @@ mod tests {
                 ] {
                     let ratio = contrast(text, background);
                     assert!(ratio >= 4.5, "{mode:?}: {ratio}");
+                }
+                if mode.is_dark() {
+                    let cb_on_code = contrast(palette.control_border, palette.md_code_bg);
+                    let cb_on_surface = contrast(palette.control_border, palette.surface_bg);
+                    let hair_on_surface = contrast(palette.hairline, palette.surface_bg);
+                    assert!(
+                        cb_on_code >= 2.0,
+                        "暗黑 control_border / md_code_bg 对比度过低: {cb_on_code}"
+                    );
+                    assert!(
+                        cb_on_surface >= 1.8,
+                        "暗黑 control_border / surface_bg 对比度过低: {cb_on_surface}"
+                    );
+                    assert!(
+                        hair_on_surface >= 1.4,
+                        "暗黑 hairline / surface_bg 对比度过低: {hair_on_surface}"
+                    );
                 }
                 let track = theme.tab_bar_segmented;
                 assert!(
