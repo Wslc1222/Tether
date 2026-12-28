@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
             {dark};
             {dark};
             const darkTheme = [[...classes], style.textContent.includes('color-scheme: dark;'),
-                style.textContent.includes('--background:#0c0d10;'), root.dataset.motion,
+                style.textContent.includes('--background:#0d0d0d;'), root.dataset.motion,
                 style.textContent.includes('--tether-duration-normal:0ms;')];
             {light};
             JSON.stringify([darkTheme, [...classes], events, style.textContent.includes('color-scheme: light;')])"#

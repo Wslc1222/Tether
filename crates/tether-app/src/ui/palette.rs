@@ -271,7 +271,8 @@ impl Palette {
         // 极暗中性色在深色模式下用浅银显示，原始值仍供色板、偏好与协议使用。
         let raw = rgb(raw_accent);
         let max = raw.r.max(raw.g).max(raw.b);
-        let ink = max <= 48. / 255. && max - raw.r.min(raw.g).min(raw.b) <= 4. / 255.;
+        let neutral = max - raw.r.min(raw.g).min(raw.b) <= 4. / 255.;
+        let ink = max <= 48. / 255. && neutral;
         let seed = if dark && ink {
             rgb(0xEEEEEE).into()
         } else {
@@ -279,23 +280,23 @@ impl Palette {
         };
         let tint = |light, night, strength| {
             let base = color(light, night);
-            if ink {
+            if neutral {
                 return base;
             }
             let mixed = base.blend(seed.opacity(strength));
             Hsla::from(rgb(hex_value(mixed)))
         };
-        let canvas_bg = tint(0xECEFF3, 0x0C0D10, 0.032);
-        let rail_bg = tint(0xF6F7FA, 0x14161B, 0.022);
-        let sidebar_bg = tint(0xF8F9FB, 0x15171D, 0.022);
-        let island_bg = tint(0xFFFFFF, 0x181B22, 0.012);
-        let surface_bg = tint(0xFFFFFF, 0x21252F, 0.008);
-        let soft_bg = tint(0xEFF2F6, 0x252A36, 0.020);
-        let inset_bg = tint(0xE5E9F0, 0x1D202A, 0.014);
-        let selected_bg = if ink {
-            color(0xE6EAF1, 0x303644)
+        let canvas_bg = tint(0xEFEFEF, 0x0D0D0D, 0.032);
+        let rail_bg = tint(0xF7F7F7, 0x161616, 0.022);
+        let sidebar_bg = tint(0xF9F9F9, 0x181818, 0.022);
+        let island_bg = tint(0xFFFFFF, 0x1C1C1C, 0.012);
+        let surface_bg = tint(0xFFFFFF, 0x252525, 0.008);
+        let soft_bg = tint(0xF2F2F2, 0x2A2A2A, 0.020);
+        let inset_bg = tint(0xE8E8E8, 0x212121, 0.014);
+        let selected_bg = if neutral {
+            color(0xE6E6E6, 0x343434)
         } else {
-            tint(0xF6F7FA, 0x252A36, if dark { 0.13 } else { 0.10 })
+            tint(0xF7F7F7, 0x2A2A2A, if dark { 0.13 } else { 0.10 })
         };
         let accent_foreground = color(0xFFFFFF, 0x141414);
         let text_secondary = color(0x5D5D58, 0xABABA7);
@@ -371,8 +372,8 @@ impl Palette {
             },
             highlight_border: white().opacity(if dark { 0.06 } else { 0.75 }),
             accent_text: accent,
-            hairline: color(0xE1E5EC, 0x303643),
-            control_border: color(0xCDD4DF, 0x414958),
+            hairline: color(0xE4E4E4, 0x333333),
+            control_border: color(0xD4D4D4, 0x464646),
             text_primary,
             text_secondary,
             text_body: color(0x242422, 0xE3E3E0),
@@ -722,7 +723,7 @@ mod tests {
         let light = Palette::new(false);
         assert_eq!(hex_value(light.accent), 0x111111);
         assert_eq!(hex_value(light.surface_bg), 0xFFFFFF);
-        assert_eq!(hex_value(light.canvas_bg), 0xECEFF3);
+        assert_eq!(hex_value(light.canvas_bg), 0xEFEFEF);
         for hex in [0, 0x111111, 0x171819, 0x303030] {
             let dark = Palette::with_accent(true, hex);
             let snapshot = dark.appearance();
@@ -733,6 +734,46 @@ mod tests {
             assert_eq!(snapshot.tokens["--tether-accent-fg"], "#141414");
             assert!(contrast(dark.accent, dark.accent_foreground) >= 4.5);
             assert!(contrast(dark.accent_text, dark.selected_bg()) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn neutral_accents_use_achromatic_surfaces_and_borders() {
+        for dark in [false, true] {
+            for hex in [0x000000, 0x111111, 0x808080, 0xFFFFFF] {
+                let p = Palette::with_accent(dark, hex);
+                for (name, c) in [
+                    ("canvas_bg", p.canvas_bg),
+                    ("rail_bg", p.rail_bg),
+                    ("sidebar_bg", p.sidebar_bg),
+                    ("island_bg", p.island_bg),
+                    ("surface_bg", p.surface_bg),
+                    ("soft_bg", p.soft_bg),
+                    ("inset_bg", p.inset_bg),
+                    ("selected_bg", p.selected_bg),
+                    ("hairline", p.hairline),
+                    ("control_border", p.control_border),
+                ] {
+                    let value = hex_value(c);
+                    let (r, g, b) = ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
+                    assert!(
+                        r == g && g == b,
+                        "{name} for #{hex:06X} dark={dark} is not neutral gray: #{value:06X}"
+                    );
+                }
+            }
+
+            let red = Palette::with_accent(dark, 0xD94B43);
+            let canvas = hex_value(red.canvas_bg);
+            assert!(
+                ((canvas >> 16) & 0xFF) > (canvas & 0xFF),
+                "chromatic red accent should tint canvas_bg toward red (dark={dark}): #{canvas:06X}"
+            );
+            let selected = hex_value(red.selected_bg);
+            assert!(
+                ((selected >> 16) & 0xFF) > (selected & 0xFF),
+                "chromatic red accent should tint selected_bg toward red (dark={dark}): #{selected:06X}"
+            );
         }
     }
 
@@ -787,8 +828,8 @@ mod tests {
     #[test]
     fn widget_css_uses_palette_colors_and_includes_all_theme_variables() {
         for (dark, expected_mode, background, foreground, error) in [
-            (false, "light", "#eceff3", "#1a1a19", "#a8262d"),
-            (true, "dark", "#0c0d10", "#efefed", "#ff8082"),
+            (false, "light", "#efefef", "#1a1a19", "#a8262d"),
+            (true, "dark", "#0d0d0d", "#efefed", "#ff8082"),
         ] {
             let (mode, css) = Palette::new(dark).widget_theme();
             let mut crisp = Palette::new(dark);
