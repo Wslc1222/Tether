@@ -414,6 +414,8 @@ pub(crate) struct TetherWindow {
     show_sessions_in_sidebar: bool,
     sidebar_width: f32,
     shell_drag: Option<ShellDrag>,
+    surface_morph: motion::SurfaceMorph,
+    web_drag_handles: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     collapsed_sidebars: HashSet<View>,
     session_sort_mode: SessionSortMode,
     follow_up_mode: FollowUpMode,
@@ -771,6 +773,8 @@ impl TetherWindow {
             show_sessions_in_sidebar: false,
             sidebar_width: SIDEBAR_WIDTH - GAP,
             shell_drag: None,
+            surface_morph: Default::default(),
+            web_drag_handles: Default::default(),
             collapsed_sidebars: HashSet::new(),
             session_sort_mode: SessionSortMode::default(),
             follow_up_mode: FollowUpMode::default(),
@@ -1408,9 +1412,13 @@ impl TetherWindow {
                 self.sidebar_width,
                 "拖动调整侧栏宽度，双击复原",
             ),
-            Edge::Panel { .. } => (
+            Edge::Panel { limit, .. } => (
                 "panel-resize",
-                f32::from(self.right_panel_width(window)),
+                if self.surface_morph.active() && self.shell_drag.is_none() {
+                    f32::from(self.surface_morph.geometry.bounds.size.width).clamp(260., *limit)
+                } else {
+                    f32::from(self.right_panel_width(window))
+                },
                 "拖动调整右栏宽度，双击复原",
             ),
             Edge::Morph {
@@ -1440,6 +1448,20 @@ impl TetherWindow {
         h_flex()
             .id(name)
             .group(name)
+            .when(
+                edge != Edge::Sidebar && self.plugin_webview_target().is_some(),
+                |el| {
+                    let handles = self.web_drag_handles.clone();
+                    el.child(
+                        canvas(
+                            move |bounds, _, _| handles.borrow_mut().push(bounds),
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            )
             .debug_selector(move || name.into())
             .flex_shrink_0()
             .justify_center()
@@ -1579,7 +1601,11 @@ impl TetherWindow {
             .shell_drag
             .as_ref()
             .filter(|d| matches!(d.edge,Edge::Morph{from,..} if mode==from));
-        let distance = drag.map_or(0., ShellDrag::visual);
+        let distance = if self.surface_morph.active() {
+            0.
+        } else {
+            drag.map_or(0., ShellDrag::visual)
+        };
         gpui_kit::base::motion::spring(
             if mode == tether_plugins::SurfaceMode::Card {
                 "card-height"
@@ -1587,7 +1613,7 @@ impl TetherWindow {
                 "panel-height"
             },
             px(distance),
-            if drag.is_some() || cx.reduce_motion() {
+            if self.surface_morph.reset || drag.is_some() || cx.reduce_motion() {
                 gpui_kit::base::motion::Spring::new(Duration::ZERO)
             } else {
                 cx.theme().motion_tokens().spring_move
@@ -2058,6 +2084,7 @@ impl Render for TetherWindow {
             worker.push_appearance(Palette::current(cx));
         }
         self.plugins.begin_frame();
+        self.web_drag_handles.borrow_mut().clear();
         if let Some(picker) = &self.model_picker {
             picker.begin_frame();
         }
@@ -2070,12 +2097,35 @@ impl Render for TetherWindow {
                 .right_panel_target(&self.view)
                 .map(str::to_owned);
         }
+        let presented = self.presented_surface();
+        let tracking_tab = presented
+            .as_ref()
+            .is_some_and(|(_, _, mode)| *mode == tether_plugins::SurfaceMode::Tab);
+        self.surface_morph.begin(
+            presented,
+            self.plugins.worker.is_some()
+                && self.startup_error.is_none()
+                && self.plugins.error.is_none(),
+            self.shell_drag.as_ref(),
+            window,
+            cx,
+        );
+        let reset = self.surface_morph.reset;
+        if reset {
+            self.plugins.exiting_panel = None;
+            self.set_overlay_open(
+                "plugin-popover",
+                self.plugins.right.popover.is_some()
+                    && !Self::popover_can_dock(window, self.left_chrome_width()),
+                cx,
+            );
+        }
         let panel_width = self.right_panel_width(window);
         let overlay_mode = self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
         let panel_sample = motion::presence(
             "right-panel-layer",
             show_panel && overlay_mode,
-            if overlay_mode && !cx.has_active_drag() && self.shell_drag.is_none() {
+            if !reset && overlay_mode && !cx.has_active_drag() && self.shell_drag.is_none() {
                 cx.theme().motion_tokens().duration_normal
             } else {
                 Duration::ZERO
@@ -2093,7 +2143,12 @@ impl Render for TetherWindow {
         let docked_width = gpui_kit::base::motion::spring(
             "right-panel-docked-width",
             docked_target,
-            if showing_web || overlay_mode || cx.has_active_drag() || self.shell_drag.is_some() {
+            if reset
+                || showing_web
+                || overlay_mode
+                || cx.has_active_drag()
+                || self.shell_drag.is_some()
+            {
                 gpui_kit::base::motion::Spring::new(Duration::ZERO)
             } else {
                 cx.theme().motion_tokens().spring_move
@@ -2105,6 +2160,59 @@ impl Render for TetherWindow {
         if !show_panel && !overlay_panel && docked_width <= px(0.1) {
             self.plugins.exiting_panel = None;
         }
+        let panel_share =
+            docked_width + px(GAP) * (f32::from(docked_width) / f32::from(panel_width));
+        let card_docked = self.plugins.right.popover.is_some()
+            && Self::popover_can_dock(window, self.left_chrome_width());
+        let viewport = window.viewport_size();
+        let mut target = motion::Geometry {
+            outside: panel_share,
+            radius: 19.,
+            ..Default::default()
+        };
+        if show_panel {
+            let top = if overlay_mode { px(0.) } else { px(ISLAND_TOP) };
+            target.bounds = Bounds::new(
+                point(viewport.width - panel_width - px(GAP), top),
+                size(panel_width, viewport.height - top - px(GAP)),
+            );
+        } else if self.plugins.right.popover.is_some() {
+            let width = px(plugin::BUSINESS_POPOVER_WIDTH).min(viewport.width - px(24.));
+            let inset = px(2. * GAP + 1.);
+            let top = px(MAIN_HEADER_BOTTOM + GAP);
+            let height = self.surface_morph.card_height.get();
+            target.bounds = Bounds::new(
+                point(viewport.width - width - inset, top),
+                size(
+                    width,
+                    if height > px(0.) {
+                        height
+                    } else {
+                        viewport.height - top - inset
+                    },
+                ),
+            );
+            target.radius = 16.;
+            if card_docked {
+                target.inside = width + px(2. * GAP);
+            }
+        }
+        if overlay_panel {
+            target.header_inset = panel_width + px(2. * GAP);
+        }
+        self.surface_morph.sample(target);
+        // 同屏恢复的持久右栏及其手柄使用自己的目标尺寸，只有正文占位随升格过渡。
+        if tracking_tab {
+            self.surface_morph.geometry.bounds = target.bounds;
+        }
+        let morphing = self.surface_morph.active();
+        let geometry = self.surface_morph.geometry;
+        let shell = geometry.bounds;
+        let visual_width = if morphing && show_panel {
+            shell.size.width
+        } else {
+            panel_width
+        };
         cx.set_global(chat::timeline::SidesClosed(
             self.sidebar_extent() == 0. && !show_panel && self.plugins.right.popover.is_none(),
         ));
@@ -2123,6 +2231,10 @@ impl Render for TetherWindow {
         .then(|| {
             let panel = self
                 .plugin_panel(overlay_panel, window, cx)
+                .w(visual_width)
+                .when(!tracking_tab, |panel| {
+                    panel.child(self.surface_morph.record(1.))
+                })
                 .overflow_hidden()
                 .h_full()
                 .bg(palette.island_bg);
@@ -2132,8 +2244,13 @@ impl Render for TetherWindow {
                 .items_stretch()
                 .flex_shrink_0()
                 .pl(px(GAP))
-                .w(panel_width + px(GAP))
-                .child(raised(panel, palette, 19., palette::Elevation::Raised))
+                .w(visual_width + px(GAP))
+                .child(raised(
+                    panel,
+                    palette,
+                    geometry.radius,
+                    palette::Elevation::Raised,
+                ))
                 .on_mouse_down(MouseButton::Left, |event, w, _| {
                     if event.position.y < px(TOP_INSET + CHROME_TOP) {
                         w.prevent_default();
@@ -2159,13 +2276,33 @@ impl Render for TetherWindow {
             _ => None,
         };
         let header_inset = overlay_panel && header.is_some();
-        let header = header.map(|h| h.when(header_inset, |el| el.pr(panel_width + px(2. * GAP))));
+        let header = header.map(|h| {
+            h.when(geometry.header_inset > px(0.), |el| {
+                el.pr(geometry.header_inset)
+            })
+        });
         let popover_margin_top = px(if header.is_some() {
             GAP
         } else {
             CHROME_TOP + GAP
         });
         let (docked_popover, overlay_popover) = match popover {
+            Some((_, card)) if morphing => (
+                None,
+                Some(
+                    deferred(
+                        card.absolute()
+                            .top(shell.top())
+                            .right(viewport.width - shell.right())
+                            .w(shell.size.width)
+                            .h(shell.size.height)
+                            .max_h(shell.size.height)
+                            .rounded(px(geometry.radius))
+                            .occlude(),
+                    )
+                    .with_priority(2),
+                ),
+            ),
             Some((true, card)) => (
                 Some(card.mt(popover_margin_top).mx(px(GAP)).mb(px(GAP))),
                 None,
@@ -2174,6 +2311,17 @@ impl Render for TetherWindow {
             None => (None, None),
         };
         let (docked_panel, overlay_panel) = match panel {
+            Some(panel) if morphing && !overlay_panel => (
+                None,
+                Some(deferred(
+                    panel
+                        .absolute()
+                        .top(shell.top())
+                        .right(viewport.width - shell.right())
+                        .h(shell.size.height)
+                        .occlude(),
+                )),
+            ),
             Some(panel) if overlay_panel => {
                 let viewport = Bounds::new(Point::default(), window.viewport_size());
                 let dismiss =
@@ -2203,6 +2351,11 @@ impl Render for TetherWindow {
                             .top_0()
                             .bottom(px(GAP + lift))
                             .right(px(GAP) - panel_width * (1. - panel_sample.progress))
+                            .when(morphing, |el| {
+                                el.top(shell.top())
+                                    .bottom(viewport.size.height - shell.bottom())
+                                    .right(viewport.size.width - shell.right())
+                            })
                             .occlude()
                             .on_mouse_down_out(cx.listener(
                                 move |view, event: &MouseDownEvent, _, cx| {
@@ -2239,8 +2392,7 @@ impl Render for TetherWindow {
                 panel.map(|panel| {
                     div()
                         .flex_shrink_0()
-                        .w(docked_width
-                            + px(GAP) * (f32::from(docked_width) / f32::from(panel_width)))
+                        .w(panel_share)
                         .mb(px(lift))
                         .when(docked_width < panel_width, |el| el.overflow_hidden())
                         .child(panel.h_full())
@@ -2398,10 +2550,24 @@ impl Render for TetherWindow {
         };
         let view_motion =
             window.use_keyed_state("main-view-motion", cx, |_, _| (view_key.clone(), false));
-        if view_motion.read(cx).0 != view_key {
-            view_motion.update(cx, |state, _| *state = (view_key.clone(), !showing_web));
+        if view_motion.read(cx).0 != view_key || reset && view_motion.read(cx).1 {
+            view_motion.update(cx, |state, _| {
+                *state = (view_key.clone(), !showing_web && !reset)
+            });
         }
-        let body = v_flex().flex_1().min_w_0().h_full().child(body);
+        let body = v_flex()
+            .debug_selector(|| "main-body".into())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(body)
+            .when(
+                self.view == View::Command
+                    && self.plugins.active_command_tab.is_some()
+                    && (!show_panel || tracking_tab)
+                    && self.plugins.right.popover.is_none(),
+                |body| body.child(self.surface_morph.record(0.)),
+            );
         let body = if !showing_web && view_motion.read(cx).1 {
             motion::enter(
                 body,
@@ -2424,7 +2590,15 @@ impl Render for TetherWindow {
         }
         let root = v_flex();
         #[cfg(target_os = "macos")]
-        let root = root.capture_any_mouse_down(|event, window, _| {
+        let handles = self.web_drag_handles.clone();
+        #[cfg(target_os = "macos")]
+        let root = root.capture_any_mouse_down(move |event, window, _| {
+            // AppKit 仍会把拖动和松手交给按下手柄的 GPUI 视图，无需让网页失焦。
+            if event.button == MouseButton::Left
+                && handles.borrow().iter().any(|b| b.contains(&event.position))
+            {
+                return;
+            }
             if let Some(view) = crate::webview::gpui_native_view(window) {
                 crate::webview::capture_gpui_click(&view, event.position);
             }
@@ -2508,7 +2682,10 @@ impl Render for TetherWindow {
                         .min_w_0()
                         .min_h_0()
                         .child(body)
-                        .children(docked_popover),
+                        .children(docked_popover)
+                        .when(morphing, |row| {
+                            row.child(div().flex_shrink_0().w(geometry.inside))
+                        }),
                 )
                 .children(
                     toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
@@ -2539,7 +2716,11 @@ impl Render for TetherWindow {
                         .absolute()
                         .top(px(ISLAND_TOP + 6.))
                         .left_0()
-                        .right_0()
+                        .right(if showing_web && show_panel && drag.edge != Edge::Sidebar {
+                            panel_width + px(GAP)
+                        } else {
+                            px(0.)
+                        })
                         .justify_center()
                         .child(
                             div()
@@ -2557,9 +2738,10 @@ impl Render for TetherWindow {
             });
         let root = root
             .relative()
-            .child(self.chrome(tools).when(overlay_mode && show_panel, |bar| {
-                bar.mr(panel_width + px(GAP * 2.))
-            }))
+            .child(self.chrome(tools).when(
+                geometry.header_inset > px(0.) && (show_panel || morphing),
+                |bar| bar.mr(geometry.header_inset),
+            ))
             .child(
                 h_flex()
                     .flex_1()
@@ -2569,7 +2751,10 @@ impl Render for TetherWindow {
                     .child(rail.mr(px(GAP)))
                     .children(sessions)
                     .child(main)
-                    .children(docked_panel),
+                    .children(docked_panel)
+                    .when(morphing, |row| {
+                        row.child(div().flex_shrink_0().w(geometry.outside))
+                    }),
             )
             .children(hint)
             .children(overlay_panel)

@@ -46,7 +46,7 @@ pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
     })
 }
 
-const BUSINESS_POPOVER_WIDTH: f32 = 340.;
+pub(in crate::ui) const BUSINESS_POPOVER_WIDTH: f32 = 340.;
 
 impl PluginCard {
     fn system_popover_width(&self) -> Pixels {
@@ -103,7 +103,7 @@ impl TetherWindow {
             })
     }
 
-    fn popover_can_dock(window: &Window, left_chrome: Pixels) -> bool {
+    pub(in crate::ui) fn popover_can_dock(window: &Window, left_chrome: Pixels) -> bool {
         window.viewport_size().width
             >= left_chrome + px(BUSINESS_POPOVER_WIDTH + MIN_MAIN_WIDTH + GAP * 2.)
     }
@@ -334,7 +334,10 @@ impl TetherWindow {
             || self.open_overlays.iter().any(|key| {
                 !panel || !matches!(key.as_str(), "plugin-right-panel" | "plugin-system-popover")
             })
-            || self.shell_drag.is_some()
+            || self
+                .shell_drag
+                .as_ref()
+                .is_some_and(|drag| drag.edge == Edge::Sidebar)
             || self.model_picker.is_some()
             || (self.view == View::Command && self.slash_composer.is_open())
             || self.open_session_menu.is_some()
@@ -1038,6 +1041,46 @@ impl TetherWindow {
         )
     }
 
+    pub(in crate::ui) fn presented_surface(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<tether_plugins::PluginSnapshot>,
+        String,
+        SurfaceMode,
+    )> {
+        // 回到指挥台时可能同时恢复另一个持久右栏。只让刚升格的前台标签
+        // 接续其来源动画，不改变 right_surface 对右栏、Inspector 的优先级。
+        if self.view == View::Command
+            && self.plugins.right.inspector.is_none()
+            && self.plugin_panel_open
+            && self.shell_drag.is_none()
+        {
+            if let Some(id) = self
+                .plugins
+                .active_command_tab
+                .as_ref()
+                .filter(|id| self.persistent_panel_owner() != Some(id.as_str()))
+            {
+                if let Some(entry) = self
+                    .plugins
+                    .right
+                    .tab_entries
+                    .get(id)
+                    .filter(|entry| self.surface_morph.tracks_tab(id, entry))
+                {
+                    return Some((
+                        self.plugins.cards.get(id)?.snapshot.clone(),
+                        entry.clone(),
+                        SurfaceMode::Tab,
+                    ));
+                }
+            }
+        }
+        let surface = self.right_surface()?;
+        let snapshot = self.plugins.cards.get(&surface.plugin_id)?.snapshot.clone();
+        Some((snapshot, surface.entry_id?, surface.mode))
+    }
+
     pub(super) fn right_surface(&self) -> Option<SurfaceSelection> {
         let right = &self.plugins.right;
         if let Some(inspector) = &right.inspector {
@@ -1582,7 +1625,7 @@ impl TetherWindow {
                 "plugin-popover-layer"
             },
             !docked,
-            if docked {
+            if docked || !system && self.surface_morph.reset {
                 std::time::Duration::ZERO
             } else {
                 std::time::Duration::from_millis(150)
@@ -1627,6 +1670,12 @@ impl TetherWindow {
             window,
             cx,
         );
+        let morphing = !system && self.surface_morph.active();
+        let content = content.or_else(|| {
+            self.surface_morph
+                .preview(&plugin, PluginSlot::Popover)
+                .map(|root| super::surface_preview(root, cx))
+        });
         // 悬浮与停靠共用主岛内沿，跨过 1px 描边后再留出间距。
         let inset = px(GAP * 2. + 1.);
         let top = px(MAIN_HEADER_BOTTOM + GAP);
@@ -1647,6 +1696,12 @@ impl TetherWindow {
         };
         let separate = system && self.plugins.right.popover.is_some();
         let show_header = card.snapshot.manifest.popover_header;
+        let handle = (!system)
+            .then(|| self.surface_handle(SurfaceMode::Card, window, cx))
+            .flatten();
+        let fixed_height =
+            px(2. + if show_header { 32. } else { 0. } + if handle.is_some() { 18. } else { 0. });
+        let measured = self.surface_morph.card_height.clone();
         let card = v_flex()
             .id(overlay_id)
             .debug_selector(move || {
@@ -1742,8 +1797,8 @@ impl TetherWindow {
                         ),
                 )
             })
-            .child(super::motion::enter(
-                v_flex()
+            .child({
+                let body = v_flex()
                     .id(scroll_id.clone())
                     .min_h_0()
                     .p_2p5()
@@ -1752,30 +1807,47 @@ impl TetherWindow {
                         |el| el.overflow_hidden(),
                         |el| el.overflow_y_scroll(),
                     )
+                    .when(morphing, |el| {
+                        el.flex_shrink_0()
+                            .max_h((height - fixed_height).max(px(0.)))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        measured.set(bounds.size.height + fixed_height)
+                                    },
+                                    |_, _, _, _| (),
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                    })
                     .child(content.unwrap_or_else(|| {
                         Label::new("正在加载…")
                             .text_sm()
                             .text_color(palette.text_secondary)
                             .into_any_element()
-                    })),
-                (ElementId::from("popover-content"), scroll_id),
-                super::motion::HOVER,
-                point(px(0.), px(0.)),
-                false,
-                cx,
-            ))
-            .when(!system, |el| {
-                el.child(div().flex_shrink_0().h(px(self.morph_offset(
-                    SurfaceMode::Card,
-                    window,
-                    cx,
-                ))))
+                    }));
+                if progressive || morphing {
+                    body.into_any_element()
+                } else {
+                    super::motion::enter(
+                        body,
+                        (ElementId::from("popover-content"), scroll_id),
+                        super::motion::HOVER,
+                        point(px(0.), px(0.)),
+                        false,
+                        cx,
+                    )
+                }
             })
-            .children(
-                (!system)
-                    .then(|| self.surface_handle(SurfaceMode::Card, window, cx))
-                    .flatten(),
-            );
+            .when(!system, |el| {
+                el.child(self.surface_morph.record(1.)).child(
+                    div()
+                        .flex_shrink_0()
+                        .h(px(self.morph_offset(SurfaceMode::Card, window, cx))),
+                )
+            })
+            .children(handle.map(|grip| grip.when(morphing, |el| el.mt_auto())));
         Some((docked, card))
     }
 }
@@ -2070,6 +2142,11 @@ impl TetherWindow {
                 )
             })
         };
+        let content = content.or_else(|| {
+            self.surface_morph
+                .preview(id, slot)
+                .map(|root| super::surface_preview(root, cx))
+        });
         // 原生 WebView 位于 GPUI 之上，提示需要独立的布局空间。
         let tab_toast = (mounted && slot == PluginSlot::CommandTab)
             .then(|| self.toast_element(true, window, cx))

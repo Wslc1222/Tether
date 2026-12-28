@@ -685,6 +685,14 @@ impl TetherWindow {
         let title = manifest.name.clone();
         let icon = manifest.icon.clone();
         let entry_id = request.entry_id;
+        let leaving_panel = request.open
+            && !system
+            && previous.is_some_and(|s| {
+                s.mode == Panel
+                    && s.entry_id.is_some()
+                    && s.entry_id == entry_id
+                    && matches!(mode, Card | Tab)
+            });
         let migrate = !system && (progressive || entry.is_some_and(|e| e.explicit()));
         if request.open && mode != Tab && !system && (mode == Panel || migrate) {
             if let Some(destination) = self.take_tab_return_view(plugin) {
@@ -837,6 +845,14 @@ impl TetherWindow {
                     self.set_plugin_panel_open(false, cx);
                 }
             }
+        }
+        if leaving_panel
+            && self
+                .right_surface()
+                .is_some_and(|s| s.plugin_id == plugin && s.mode == mode)
+        {
+            self.plugins.exiting_panel = None;
+            self.set_overlay_open("plugin-right-panel", false, cx);
         }
         Ok(())
     }

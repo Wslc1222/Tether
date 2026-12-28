@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,6 +21,254 @@ use gpui_kit::{
 };
 
 use super::palette::Palette;
+
+use tether_plugins::{PluginSlot, PluginSnapshot, PluginState, SurfaceMode};
+
+const MORPH_DURATION: Duration = Duration::from_millis(230);
+const CONTENT_WAIT: Duration = Duration::from_millis(120);
+
+struct Presented {
+    snapshot: Arc<PluginSnapshot>,
+    entry: String,
+    mode: SurfaceMode,
+    viewport: Size<Pixels>,
+    over_limit: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Geometry {
+    pub bounds: Bounds<Pixels>,
+    pub radius: f32,
+    // 浮卡在主岛内占位，面板在主岛外占位。两者之和才是正文让出的宽度。
+    pub inside: Pixels,
+    pub outside: Pixels,
+    pub header_inset: Pixels,
+}
+
+struct TransitionFrame {
+    start: Instant,
+    preview_until: Instant,
+    grab: Option<Geometry>,
+    remaining: f32,
+    from: Geometry,
+    preview: Option<(Arc<PluginSnapshot>, PluginSlot, Task<()>)>,
+}
+
+#[derive(Default)]
+pub(super) struct SurfaceMorph {
+    last: Option<Presented>,
+    frame: Option<TransitionFrame>,
+    measured: Rc<Cell<Bounds<Pixels>>>,
+    pub card_height: Rc<Cell<Pixels>>,
+    pub geometry: Geometry,
+    pub reset: bool,
+}
+
+impl SurfaceMorph {
+    pub fn active(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    pub fn tracks_tab(&self, plugin: &str, entry: &str) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            matches!(last.mode, SurfaceMode::Panel | SurfaceMode::Tab)
+                && last.snapshot.manifest.id == plugin
+                && last.entry == entry
+        })
+    }
+
+    pub fn record(&self, border: f32) -> impl IntoElement {
+        let measured = self.measured.clone();
+        canvas(
+            move |bounds, _, _| measured.set(bounds.dilate(px(border))),
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub fn preview(&self, id: &str, slot: PluginSlot) -> Option<&tether_plugins::UiNode> {
+        let last = self.last.as_ref()?;
+        let (snapshot, source, _) = self.frame.as_ref()?.preview.as_ref()?;
+        (last.mode.slot() == slot && snapshot.manifest.id == id)
+            .then(|| snapshot.views.get(source))
+            .flatten()
+    }
+
+    // 只比较草稿门禁确认后实际显示的相邻两帧，拖动和后台标签不会改变形态。
+    pub fn begin(
+        &mut self,
+        current: Option<(Arc<PluginSnapshot>, String, SurfaceMode)>,
+        worker: bool,
+        drag: Option<&super::ShellDrag>,
+        window: &mut Window,
+        cx: &mut Context<super::TetherWindow>,
+    ) {
+        use SurfaceMode::{Card, Panel, Tab};
+        let viewport = window.viewport_size();
+        let now = cx.background_executor().now();
+        let over_limit = drag
+            .is_some_and(|d| matches!(d.edge, super::Edge::Panel{limit,..} if d.visual() > limit));
+        let previous = self.last.take();
+        self.last = current.map(|(snapshot, entry, mode)| Presented {
+            snapshot,
+            entry,
+            mode,
+            viewport,
+            over_limit,
+        });
+        self.reset = self.active();
+        let Some((old, new)) = previous.as_ref().zip(self.last.as_ref()) else {
+            self.frame = None;
+            return;
+        };
+        if old.snapshot.manifest.id != new.snapshot.manifest.id
+            || old.entry != new.entry
+            || old.snapshot.restart_count != new.snapshot.restart_count
+        {
+            self.frame = None;
+            return;
+        }
+        let changed = matches!(
+            (old.mode, new.mode),
+            (Card | Tab, Panel) | (Panel, Card | Tab)
+        );
+        self.reset |= changed;
+        let bounds = self.measured.get();
+        if cx.reduce_motion()
+            || viewport != old.viewport
+            || drag.is_some_and(|d| d.edge == super::Edge::Sidebar || new.mode == Tab)
+            || new.snapshot.state != PluginState::Running
+            || !new.snapshot.enabled
+            || bounds.size.width <= px(0.)
+        {
+            self.frame = None;
+            return;
+        }
+        let rebound = drag.is_none() && old.over_limit && old.mode == Panel && new.mode == Panel;
+        if changed || rebound {
+            let from = Geometry {
+                bounds,
+                ..self.geometry
+            };
+            self.reset = true;
+            self.card_height.set(px(0.));
+            let preview = if changed
+                && worker
+                && !new.snapshot.manifest.webview_owns(new.mode.slot())
+                && !new.snapshot.views.contains_key(&new.mode.slot())
+                && old.snapshot.views.contains_key(&old.mode.slot())
+            {
+                let timer = cx.background_executor().timer(CONTENT_WAIT);
+                let view = cx.weak_entity();
+                let task = window.spawn(cx, async move |cx| {
+                    timer.await;
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+                Some((old.snapshot.clone(), old.mode.slot(), task))
+            } else {
+                None
+            };
+            self.frame = Some(TransitionFrame {
+                start: now,
+                preview_until: now + CONTENT_WAIT,
+                grab: None,
+                from,
+                remaining: 1.,
+                preview,
+            });
+        } else if old.mode != new.mode {
+            self.frame = None;
+        }
+        if let Some(frame) = &mut self.frame {
+            let slot = new.mode.slot();
+            if now >= frame.preview_until
+                || !worker
+                || new.snapshot.views.contains_key(&slot)
+                || old.snapshot.render_generations.get(&slot)
+                    != new.snapshot.render_generations.get(&slot)
+            {
+                frame.preview = None;
+            }
+            // 手柄接管最后一次实际绘制的壳体。位移始终相对按下时的几何，
+            // 不叠加前一帧的位移，按住超过动画时长也不会自动跳到终点。
+            if let Some(drag) = drag {
+                let origin = *frame.grab.get_or_insert(Geometry {
+                    bounds,
+                    ..self.geometry
+                });
+                frame.from = origin;
+                match drag.edge {
+                    super::Edge::Panel { .. } => {
+                        let delta = px(drag.visual() - drag.initial);
+                        frame.from.bounds.origin.x -= delta;
+                        frame.from.bounds.size.width += delta;
+                        if origin.outside > px(0.) {
+                            frame.from.outside = (origin.outside + delta).max(px(0.));
+                        }
+                        if origin.header_inset > px(0.) {
+                            frame.from.header_inset = (origin.header_inset + delta).max(px(0.));
+                        }
+                    }
+                    super::Edge::Morph { from, .. } => {
+                        let delta = px(drag.visual());
+                        frame.from.bounds.size.height = if from == Card {
+                            origin.bounds.size.height + delta
+                        } else {
+                            (origin.bounds.size.height - delta).max(px(18.))
+                        };
+                    }
+                    super::Edge::Sidebar => unreachable!(),
+                }
+                frame.remaining = 1.;
+                return;
+            }
+            if frame.grab.take().is_some() {
+                frame.from = Geometry {
+                    bounds,
+                    ..self.geometry
+                };
+                frame.start = now;
+            }
+            let elapsed = now.saturating_duration_since(frame.start);
+            if elapsed >= MORPH_DURATION {
+                self.frame = None;
+            } else {
+                frame.remaining =
+                    (1. - elapsed.as_secs_f32() / MORPH_DURATION.as_secs_f32()).powi(3);
+                window.request_animation_frame();
+            }
+        }
+    }
+
+    pub fn sample(&mut self, target: Geometry) {
+        let Some(frame) = &self.frame else {
+            self.geometry = target;
+            return;
+        };
+        if frame.remaining == 1. {
+            self.geometry = frame.from;
+            return;
+        }
+        let remaining = frame.remaining;
+        let mix = |a: Pixels, b: Pixels| b + (a - b) * remaining;
+        let a = frame.from;
+        let b = target.bounds;
+        self.geometry = Geometry {
+            bounds: Bounds::new(
+                point(mix(a.bounds.left(), b.left()), mix(a.bounds.top(), b.top())),
+                size(
+                    mix(a.bounds.size.width, b.size.width),
+                    mix(a.bounds.size.height, b.size.height),
+                ),
+            ),
+            radius: target.radius + (a.radius - target.radius) * remaining,
+            inside: mix(a.inside, target.inside),
+            outside: mix(a.outside, target.outside),
+            header_inset: mix(a.header_inset, target.header_inset),
+        };
+    }
+}
 
 pub(super) const HOVER: Duration = Duration::from_millis(120);
 const LOOP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 24 + 1);

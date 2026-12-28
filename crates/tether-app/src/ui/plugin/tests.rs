@@ -6256,10 +6256,9 @@ hide_host_header = true
                 ]
             })
         };
-        snapshot.views.insert(
-            PluginSlot::MainView,
-            serde_json::from_value(root).unwrap(),
-        );
+        snapshot
+            .views
+            .insert(PluginSlot::MainView, serde_json::from_value(root).unwrap());
         let catalog = PluginCatalog {
             scan: 1,
             plugins: BTreeMap::from([("small-chat".into(), Arc::new(snapshot.clone()))]),
@@ -8284,6 +8283,110 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
             })
             .unwrap();
     }
+    // 开启动画后，原生页面在手柄按下、超限拖动、松手升格的每一帧都只有一个挂载点。
+    visual.update(|_, cx| cx.set_reduce_motion(false));
+    for grip in ["surface-grip", "panel-resize"] {
+        let start = visual.debug_bounds(grip).unwrap().center();
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                assert!(view.shell_drag.is_some());
+                assert!(view
+                    .web_drag_handles
+                    .borrow()
+                    .iter()
+                    .any(|b| b.contains(&start)));
+                assert!(!view.plugin_webview_occluded());
+            })
+            .unwrap();
+        let end = if grip == "panel-resize" {
+            point(start.x - px(90.), start.y)
+        } else {
+            start
+        };
+        visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                assert!(!view.plugin_webview_occluded());
+                assert_eq!(
+                    view.plugin_webview_target(),
+                    Some((id, PluginSlot::RightPanel))
+                );
+            })
+            .unwrap();
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        draw(&mut visual);
+    }
+    handle
+        .read_with(&visual, |view, _| {
+            assert_eq!(
+                view.plugin_webview_target(),
+                Some((id, PluginSlot::CommandTab))
+            );
+            assert!(!view.plugin_webview_occluded());
+            assert!(view.plugins.exiting_panel.is_none());
+            assert!(view.surface_morph.active());
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("plugin-right-panel").is_none());
+    assert!(visual.debug_bounds("plugin-command-tab").is_some());
+    visual.update(|_, cx| cx.set_reduce_motion(true));
+    plugin_call(
+        handle,
+        &mut visual,
+        id,
+        "ui.set_right_panel",
+        json!({"open":true}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    draw(&mut visual);
+    // 同一按下位置分别在右下角、窗口外释放。重复释放不得消费第二次。
+    visual.simulate_resize(size(px(1640.), px(860.)));
+    for end in [point(px(1629.), px(855.)), point(px(1650.), px(875.))] {
+        handle
+            .update(&mut visual, |view, _, cx| {
+                view.plugins.panel_widths.insert(id.into(), px(365.));
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        let start = point(px(1260.), px(422.));
+        assert!(visual
+            .debug_bounds("panel-resize")
+            .unwrap()
+            .contains(&start));
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                let drag = view.shell_drag.as_ref().unwrap();
+                assert!(drag.delta < 0. && !drag.armed());
+            })
+            .unwrap();
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(point(px(0.), px(0.)), MouseButton::Left, Default::default());
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                assert!(view.shell_drag.is_none());
+                assert_eq!(view.plugins.panel_widths[id], px(260.));
+                assert_eq!(
+                    view.plugin_webview_target(),
+                    Some((id, PluginSlot::RightPanel))
+                );
+            })
+            .unwrap();
+    }
+    handle
+        .update(&mut visual, |view, _, _| {
+            view.plugins.panel_widths.remove(id);
+        })
+        .unwrap();
     // 保持宽窗停靠，点击标签不应先触发覆盖层的外部点击关闭。
     visual.simulate_resize(size(px(1550.), px(720.)));
     draw(&mut visual);
@@ -9962,7 +10065,10 @@ fn gemini_web_plugin_bot_is_selectable_alongside_builtin_gemini(cx: &mut TestApp
     );
     let spec = host.snapshot("gemini-web").unwrap().manifest.bots[0].clone();
     assert_eq!(spec.id, "gemini-web");
-    assert_eq!(spec.web_url.as_deref(), Some("https://gemini.google.com/app"));
+    assert_eq!(
+        spec.web_url.as_deref(),
+        Some("https://gemini.google.com/app")
+    );
     assert!(!spec.managed);
 
     let gemini_web_desc = BotDescriptor {
@@ -10852,4 +10958,410 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
             })
             .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn progressive_surface_morph_preserves_bounds_and_limits_preview(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("morph");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="morph"
+name="Morph"
+version="1"
+entry="python3 main.py"
+panel_header=false
+right_panel_width=480
+slots=["right_panel","command_tab","popover"]
+[[entries.header_actions]]
+id="review"
+icon="file-diff"
+label="检视"
+mode="popover"
+scope="context"
+surfaces=["card","panel","tab"]
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("main.py"),r#"
+import json,sys
+opens=0
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown":break
+    if f.get("event")=="ui.slot_state" and f["params"]["slot"]=="popover" and f["params"]["visible"]:
+        opens+=1
+        if opens==1:
+            print(json.dumps(dict(event="ui.render",params=dict(slot="popover",root=dict(kind="text",value="source")))),flush=True)
+        if opens==3:
+            print(json.dumps(dict(event="ui.render",params=dict(slot="right_panel",root=dict(kind="text",value="cached")))),flush=True)
+"#).unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Command, px(1660.));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_element(&mut v, "plugin-header-action:morph:review");
+    let switch = |v: &mut VisualTestContext, mode: &str| {
+        plugin_call(
+            handle,
+            v,
+            "morph",
+            "ui.set_surface",
+            json!({"open":true,"mode":mode}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(v);
+        handle
+            .read_with(v, |view, _| assert!(view.plugins.exiting_panel.is_none()))
+            .unwrap();
+    };
+    let tick = |v: &mut VisualTestContext, ms| {
+        v.executor().advance_clock(Duration::from_millis(ms));
+        v.run_until_parked();
+        draw(v);
+    };
+    let body = |v: &mut VisualTestContext| v.debug_bounds("main-body").unwrap().size.width;
+    let panel = |v: &mut VisualTestContext| v.debug_bounds("plugin-right-panel").unwrap();
+    let card = |v: &mut VisualTestContext| v.debug_bounds("plugin-popover").unwrap();
+    switch(&mut v, "card");
+    wait_for_plugin_text(&mut v, "source");
+    tick(&mut v, 300);
+    let original = card(&mut v);
+    let width = body(&mut v);
+    switch(&mut v, "panel");
+    assert_eq!(panel(&mut v), original);
+    assert_eq!(body(&mut v), width);
+    assert!(v.debug_bounds("plugin-popover").is_none());
+    assert!(v.debug_bounds("surface-preview").is_some());
+    assert!(v.debug_bounds("plugin-panel-header").is_none());
+    tick(&mut v, 80);
+    let partial = panel(&mut v);
+    assert!(partial.size.width > original.size.width);
+    let partial_width = body(&mut v);
+    assert!(partial_width < width);
+    let grip = v.debug_bounds("surface-grip").unwrap().center();
+    v.simulate_mouse_down(grip, MouseButton::Left, Default::default());
+    draw(&mut v);
+    assert_eq!(panel(&mut v), partial);
+    assert_eq!(body(&mut v), partial_width);
+    tick(&mut v, 250);
+    assert_eq!(panel(&mut v), partial);
+    let up = point(grip.x, grip.y - px(64.));
+    v.simulate_mouse_move(up, MouseButton::Left, Default::default());
+    draw(&mut v);
+    let dragged = panel(&mut v);
+    assert_eq!(dragged.origin, partial.origin);
+    assert_eq!(dragged.size.width, partial.size.width);
+    assert!(dragged.size.height < partial.size.height);
+    assert_eq!(body(&mut v), partial_width);
+    v.simulate_mouse_up(up, MouseButton::Left, Default::default());
+    draw(&mut v);
+    assert_eq!(card(&mut v), dragged);
+    assert_eq!(body(&mut v), partial_width);
+    tick(&mut v, 250);
+    assert_eq!(card(&mut v), original);
+    handle
+        .update(&mut v, |view, _, _| {
+            view.plugins
+                .cards
+                .get_mut("morph")
+                .unwrap()
+                .widgets
+                .remove(&super::Surface::Slot(PluginSlot::Popover));
+        })
+        .unwrap();
+    switch(&mut v, "panel");
+    handle
+        .read_with(&v, |view, _| {
+            let card = &view.plugins.cards["morph"];
+            assert!(!card
+                .widgets
+                .contains_key(&super::Surface::Slot(PluginSlot::Popover)));
+            assert_eq!(card.snapshot.render_generations[&PluginSlot::Popover], 1);
+        })
+        .unwrap();
+    tick(&mut v, 121);
+    assert!(v.debug_bounds("surface-preview").is_none());
+    assert!(v.debug_bounds("plugin-panel-header").is_some());
+    tick(&mut v, 120);
+    let full = panel(&mut v);
+    assert_eq!(full.size.width, px(480.));
+    assert!(body(&mut v) < partial_width);
+    switch(&mut v, "card");
+    assert_eq!(card(&mut v), full);
+    assert!(v.debug_bounds("plugin-right-panel").is_none());
+    tick(&mut v, 65);
+    let mid = card(&mut v);
+    assert!(mid.size.height < full.size.height && mid.size.height > original.size.height);
+    let mid_width = body(&mut v);
+    switch(&mut v, "panel");
+    assert_eq!(panel(&mut v), mid);
+    assert_eq!(body(&mut v), mid_width);
+    tick(&mut v, 60);
+    let reversed = panel(&mut v);
+    assert!(reversed.size.height > mid.size.height);
+    switch(&mut v, "card");
+    assert_eq!(card(&mut v), reversed);
+    tick(&mut v, 250);
+    assert_eq!(card(&mut v), original);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle
+        .read_with(&v, |view, _| {
+            view.plugins.cards["morph"]
+                .snapshot
+                .views
+                .contains_key(&PluginSlot::RightPanel)
+        })
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+        v.run_until_parked();
+    }
+    switch(&mut v, "panel");
+    assert!(v.debug_bounds("surface-preview").is_none());
+    assert!(v.debug_bounds("plugin-panel-header").is_none());
+    tick(&mut v, 80);
+    let resize = v.debug_bounds("panel-resize").unwrap().center();
+    let before = panel(&mut v);
+    let space = body(&mut v);
+    v.simulate_mouse_down(resize, MouseButton::Left, Default::default());
+    draw(&mut v);
+    assert_eq!(panel(&mut v), before);
+    assert_eq!(body(&mut v), space);
+    let right = point(resize.x + px(20.), resize.y);
+    v.simulate_mouse_move(right, MouseButton::Left, Default::default());
+    draw(&mut v);
+    let narrower = panel(&mut v);
+    assert_eq!(narrower.size.width, before.size.width - px(20.));
+    assert_eq!(narrower.right(), before.right());
+    assert_eq!(body(&mut v), space + px(20.));
+    v.simulate_mouse_up(right, MouseButton::Left, Default::default());
+    draw(&mut v);
+    assert_eq!(panel(&mut v), narrower);
+    assert_eq!(body(&mut v), space + px(20.));
+    tick(&mut v, 250);
+    let full = panel(&mut v);
+    assert_eq!(full.size.width, narrower.size.width);
+    let start = v.debug_bounds("panel-resize").unwrap().center();
+    let end = point(start.x - (px(680.) - full.size.width), start.y);
+    v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    draw(&mut v);
+    assert!(panel(&mut v).size.width > px(600.));
+    let stretched = body(&mut v);
+    v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    draw(&mut v);
+    assert!(v.debug_bounds("plugin-right-panel").is_none());
+    assert!(v.debug_bounds("plugin-command-tab").is_some());
+    assert!(v.debug_bounds("surface-preview").is_some());
+    assert_eq!(body(&mut v), stretched);
+    tick(&mut v, 65);
+    let released = body(&mut v);
+    tick(&mut v, 200);
+    let expanded = body(&mut v);
+    assert!(stretched < released && released < expanded);
+    switch(&mut v, "panel");
+    assert_eq!(body(&mut v), expanded);
+    assert!(v.debug_bounds("plugin-command-tab").is_none());
+    tick(&mut v, 60);
+    assert!(body(&mut v) < expanded && body(&mut v) > stretched);
+    tick(&mut v, 200);
+    assert_eq!(panel(&mut v), full);
+    switch(&mut v, "card");
+    v.simulate_resize(size(px(1380.), px(600.)));
+    draw(&mut v);
+    assert_eq!(card(&mut v).size.width, px(340.));
+    let narrow = card(&mut v);
+    let narrow_width = body(&mut v);
+    switch(&mut v, "panel");
+    assert_eq!(panel(&mut v), narrow);
+    assert_eq!(body(&mut v), narrow_width);
+    tick(&mut v, 60);
+    let mixed = body(&mut v);
+    tick(&mut v, 200);
+    let overlay = panel(&mut v);
+    let wide = body(&mut v);
+    assert_eq!(overlay.top(), px(0.));
+    assert!(wide > mixed && mixed > narrow_width);
+    switch(&mut v, "card");
+    assert_eq!(card(&mut v), overlay);
+    assert_eq!(body(&mut v), wide);
+    tick(&mut v, 60);
+    assert!(body(&mut v) > narrow_width && body(&mut v) < wide);
+    tick(&mut v, 200);
+    assert_eq!(card(&mut v), narrow);
+    assert_eq!(body(&mut v), narrow_width);
+    switch(&mut v, "panel");
+    tick(&mut v, 50);
+    handle
+        .update(&mut v, |view, _, cx| {
+            Arc::make_mut(&mut view.plugins.cards.get_mut("morph").unwrap().snapshot)
+                .restart_count += 1;
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut v);
+    assert_eq!(panel(&mut v), overlay);
+    switch(&mut v, "card");
+    tick(&mut v, 50);
+    v.update(|_, cx| cx.set_reduce_motion(true));
+    draw(&mut v);
+    assert_eq!(card(&mut v), narrow);
+    switch(&mut v, "panel");
+    assert_eq!(panel(&mut v), overlay);
+    switch(&mut v, "card");
+    assert_eq!(card(&mut v), narrow);
+}
+
+#[gpui_kit::test]
+fn promoted_tab_keeps_identity_beside_restored_panel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let plugins = ["agent-group", "usage-panel"]
+        .into_iter()
+        .map(|id| {
+            let mut snapshot = host.snapshot(id).unwrap();
+            snapshot.enabled = true;
+            snapshot.state = PluginState::Running;
+            for entry in &mut snapshot.manifest.entries.header_actions {
+                entry.requires.clear();
+            }
+            for slot in [PluginSlot::RightPanel, PluginSlot::CommandTab] {
+                snapshot.views.insert(
+                    slot,
+                    serde_json::from_value(json!({"kind":"text","value":id})).unwrap(),
+                );
+            }
+            (id.to_owned(), Arc::new(snapshot))
+        })
+        .collect();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(1640.), px(860.)), |w, cx| {
+        let mut view = TetherWindow::loading(w, cx, View::Command, false);
+        view.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins,
+                ..Default::default()
+            },
+            w,
+            cx,
+        );
+        view
+    });
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let open = |v: &mut VisualTestContext, id: &str, entry: &str, mode: &str| {
+        plugin_call(
+            handle,
+            v,
+            id,
+            "ui.set_surface",
+            json!({"open":true,"mode":mode,"entry_id":entry}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(v);
+    };
+    open(&mut v, "usage-panel", "usage_summary", "panel");
+    let usage = v.debug_bounds("plugin-right-panel").unwrap();
+    handle
+        .update(&mut v, |view, w, cx| {
+            view.set_view(View::Plugin("agent-group".into()), w, cx)
+        })
+        .unwrap();
+    draw(&mut v);
+    open(&mut v, "agent-group", "view_options", "panel");
+    v.update(|_, cx| cx.set_reduce_motion(false));
+    let start = v.debug_bounds("panel-resize").unwrap().center();
+    let end = point(start.x - px(280.), start.y);
+    v.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    draw(&mut v);
+    v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    draw(&mut v);
+    for ms in [0, 80, 170] {
+        if ms > 0 {
+            v.executor().advance_clock(Duration::from_millis(ms));
+            draw(&mut v);
+        }
+        handle
+            .read_with(&v, |view, _| {
+                assert!(view.view == View::Command);
+                assert_eq!(view.persistent_panel_owner(), Some("usage-panel"));
+                assert_eq!(
+                    view.plugins.active_command_tab.as_deref(),
+                    Some("agent-group")
+                );
+                let (snapshot, entry, mode) = view.presented_surface().unwrap();
+                assert_eq!(snapshot.manifest.id, "agent-group");
+                assert_eq!(entry, "view_options");
+                assert_eq!(mode, tether_plugins::SurfaceMode::Tab);
+                assert_eq!(view.surface_morph.active(), ms != 170);
+            })
+            .unwrap();
+        assert_eq!(v.debug_bounds("plugin-right-panel").unwrap(), usage);
+        // main-view-motion 的淡入首帧同时下移 6px，正文必须直接贴合标签栏。
+        assert_eq!(
+            v.debug_bounds("plugin-command-tab").unwrap().top(),
+            v.debug_bounds("command-tabs").unwrap().bottom()
+        );
+    }
+    open(&mut v, "agent-group", "view_options", "panel");
+    handle
+        .read_with(&v, |view, _| {
+            assert!(view.view == View::Plugin("agent-group".into()));
+            assert!(view.surface_morph.active());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn surface_preview_skips_all_hidden_subtrees_and_spacing(cx: &mut TestAppContext) {
+    use gpui_kit::{base::v_flex, Context, IntoElement, ParentElement, Render, Window};
+    struct Preview(tether_plugins::UiNode);
+    impl Render for Preview {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex().child(super::surface_preview(&self.0, cx))
+        }
+    }
+    cx.update(gpui_kit::init);
+    let node = |children: Vec<Value>| {
+        serde_json::from_value(json!({"kind":"column","children":children})).unwrap()
+    };
+    let shown = json!({"kind":"text","value":"保留"});
+    let handle = cx.open_window(size(px(400.), px(400.)), |_, _| {
+        Preview(node(vec![shown.clone()]))
+    });
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut v);
+    let before = v.debug_bounds("surface-preview").unwrap();
+    assert!(before.size.height > px(0.));
+    handle
+        .update(&mut v, |view, _, cx| {
+            let hidden = json!({"kind":"text","value":"不应展示"});
+            view.0 = node(vec![
+                shown,
+                json!({"kind":"section","visible":false,"title":"隐藏标题","children":[hidden]}),
+                json!({"kind":"alert","visible":false,"message":"隐藏提示"}),
+                json!({"kind":"box","visible":false,"children":[hidden]}),
+                json!({"kind":"card","visible":false,"children":[hidden]}),
+            ]);
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut v);
+    assert_eq!(v.debug_bounds("surface-preview").unwrap(), before);
 }

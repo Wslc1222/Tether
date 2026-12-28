@@ -9,7 +9,7 @@ mod style;
 mod surfaces;
 mod tab_strip;
 mod timeline;
-pub(super) use surfaces::{append_plugin_menu, plugin_icon};
+pub(super) use surfaces::{append_plugin_menu, plugin_icon, BUSINESS_POPOVER_WIDTH};
 
 #[cfg(test)]
 mod tests;
@@ -106,7 +106,7 @@ pub(super) struct PluginsState {
     exiting_modal: Option<PluginModal>,
     issues: Arc<[PluginDiscoveryIssue]>,
     scan: u64,
-    error: Option<SharedString>,
+    pub(super) error: Option<SharedString>,
     pending: Option<PluginOperation>,
 
     pub(super) popover_triggers: OverlayTriggers,
@@ -1153,8 +1153,8 @@ slots = ["right_panel"]
                 card.running() && card.snapshot.enabled && !card.snapshot.manifest.panel_header
             });
         let content = if webview {
-            id.map(|id| {
-                self.plugin_surface(&id, PluginSlot::RightPanel, window, cx)
+            id.as_deref().map(|id| {
+                self.plugin_surface(id, PluginSlot::RightPanel, window, cx)
                     .into_any_element()
             })
         } else {
@@ -1173,6 +1173,12 @@ slots = ["right_panel"]
                 )
             })
         };
+        let content = content.or_else(|| {
+            let id = id.as_deref()?;
+            self.surface_morph
+                .preview(id, PluginSlot::RightPanel)
+                .map(|root| surface_preview(root, cx))
+        });
         let web_mounted = self
             .plugin_webview_target()
             .is_some_and(|(_, slot)| slot == PluginSlot::RightPanel);
@@ -5126,6 +5132,125 @@ impl PluginRenderer<'_, '_> {
             }
         })
     }
+}
+
+// 过渡中的旧树只能生成静态图元。没有 Window、Context、控件缓存或动作分派入口。
+fn surface_preview(root: &UiNode, cx: &App) -> AnyElement {
+    fn paint(node: &UiNode, cx: &App) -> Option<AnyElement> {
+        let palette = Palette::current(cx);
+        let column = v_flex().min_w_0().gap_1();
+        let children = |nodes: &[UiNode]| {
+            nodes
+                .iter()
+                .filter_map(|child| paint(child, cx))
+                .collect::<Vec<_>>()
+        };
+        let element = match node {
+            UiNode::Box {
+                visible: Some(false),
+                ..
+            }
+            | UiNode::Card {
+                visible: Some(false),
+                ..
+            }
+            | UiNode::Section {
+                visible: Some(false),
+                ..
+            }
+            | UiNode::Alert {
+                visible: Some(false),
+                ..
+            } => return None,
+            UiNode::Box {
+                children: nodes,
+                direction,
+                gap,
+                padding,
+                padding_x,
+                padding_y,
+                width,
+                height,
+                surface,
+                ..
+            } => {
+                let pad = spacing_px(padding.as_deref(), 0.);
+                column
+                    .when(direction.as_deref() == Some("row"), |el| {
+                        el.flex_row().items_center()
+                    })
+                    .gap(spacing_px(gap.as_deref(), 4.))
+                    .px(spacing_px(padding_x.as_deref(), pad.into()))
+                    .py(spacing_px(padding_y.as_deref(), pad.into()))
+                    .when_some(*width, |el, w| el.w(px(w)))
+                    .when_some(*height, |el, h| el.h(px(h)))
+                    .when(surface.is_some(), |el| {
+                        el.bg(palette.surface_bg).rounded_md()
+                    })
+                    .children(children(nodes))
+            }
+            UiNode::Row {
+                children: nodes,
+                gap,
+                ..
+            } => h_flex()
+                .gap(spacing_px(gap.as_deref(), 4.))
+                .children(children(nodes)),
+            UiNode::Column {
+                children: nodes, ..
+            }
+            | UiNode::Grid {
+                children: nodes, ..
+            }
+            | UiNode::Scroll {
+                children: nodes, ..
+            } => column.children(children(nodes)),
+            UiNode::Section {
+                children: nodes,
+                title,
+                ..
+            } => column.p_2().child(title.clone()).children(children(nodes)),
+            UiNode::Card {
+                children: nodes,
+                title,
+                ..
+            } => column
+                .p_2()
+                .children(title.clone())
+                .children(children(nodes)),
+            UiNode::Text {
+                value, tone, style, ..
+            } => div()
+                .truncate()
+                .text_sm()
+                .when(style.as_deref() == Some("caption"), |el| el.text_xs())
+                .when_some(tone_color(tone.as_deref(), cx), |el, color| {
+                    el.text_color(color)
+                })
+                .child(value.clone()),
+            UiNode::Badge { label, .. } | UiNode::Button { label, .. } => {
+                div().px_1().text_xs().truncate().child(label.clone())
+            }
+            UiNode::Icon { name, .. } => {
+                div().children(plugin_icon(name).map(|icon| Icon::new(icon).size(px(16.))))
+            }
+            UiNode::Spacer { .. } => div().flex_1(),
+            UiNode::Divider { .. } => div().h(px(1.)).bg(palette.hairline),
+            UiNode::Markdown { content, .. } | UiNode::Code { content, .. } => {
+                div().text_sm().child(content.clone())
+            }
+            _ => div().h(px(18.)).rounded_md().bg(palette.hairline),
+        };
+        Some(element.into_any_element())
+    }
+    v_flex()
+        .debug_selector(|| "surface-preview".into())
+        .relative()
+        .min_h_0()
+        .overflow_hidden()
+        .children(paint(root, cx))
+        .child(div().absolute().inset_0().occlude())
+        .into_any_element()
 }
 
 struct PluginSurfaceTree {
