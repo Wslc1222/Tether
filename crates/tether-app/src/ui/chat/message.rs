@@ -316,13 +316,11 @@ impl<'a> Message<'a> {
                         crate::ui::raised(el, palette, 14., crate::ui::palette::Elevation::Card)
                             .bg(palette.surface_bg)
                             .when_some(self.card_tone, |el, c| {
-                                el.bg(palette.surface_bg.blend(c.opacity(if palette.is_dark {
-                                    0.055
-                                } else {
-                                    0.04
-                                })))
-                                .border_1()
-                                .border_color(c.opacity(if palette.is_dark { 0.15 } else { 0.14 }))
+                                el.bg(palette.surface_bg.blend(c.opacity(0.025)))
+                                    .border_1()
+                                    .border_color(palette.island_border.blend(c.opacity(
+                                        if palette.is_dark { 0.08 } else { 0.09 },
+                                    )))
                             })
                     }
                     Surface::Tinted => el

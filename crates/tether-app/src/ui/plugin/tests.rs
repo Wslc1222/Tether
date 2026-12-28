@@ -12052,9 +12052,7 @@ for line in sys.stdin:
                     .bounds()
                     .scale(scale)
                     .center();
-                let bg = p
-                    .surface_bg
-                    .blend(color.opacity(if p.is_dark { 0.055 } else { 0.04 }));
+                let bg = p.surface_bg.blend(color.opacity(0.025));
                 assert!(
                     quads
                         .iter()
@@ -12064,7 +12062,7 @@ for line in sys.stdin:
             }
             let bg = p
                 .surface_bg
-                .blend(p.accent.opacity(if p.is_dark { 0.055 } else { 0.04 }));
+                .blend(p.accent.opacity(if p.is_dark { 0.03 } else { 0.028 }));
             assert!(quads
                 .iter()
                 .any(|q| q.bounds == composer.scale(scale) && q.background == bg.into()));

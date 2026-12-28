@@ -157,7 +157,7 @@ pub(in crate::ui) fn frame(
                 .blend(
                     palette
                         .accent
-                        .opacity(if palette.is_dark { 0.16 } else { 0.14 }),
+                        .opacity(0.10),
                 )
         } else {
             palette.island_border
@@ -181,7 +181,7 @@ pub(in crate::ui) fn frame(
                 .blend(
                     palette
                         .accent
-                        .opacity(if palette.is_dark { 0.055 } else { 0.04 }),
+                        .opacity(if palette.is_dark { 0.03 } else { 0.028 }),
                 )
         } else {
             palette.surface_bg
