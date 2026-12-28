@@ -1683,7 +1683,7 @@ fn manifest_and_frame_schemas_agree_on_wave_one_fields() {
 #[test]
 fn chat_composer_round_trips_and_patches_all_action_slots() {
     let mut wire = json!({
-        "kind": "chat_composer", "key": "composer", "input_key": "draft", "value": "草稿",
+        "kind": "chat_composer", "surface":"tinted", "key": "composer", "input_key": "draft", "value": "草稿",
         "action_id": "send", "rows": 1, "max_rows": 6, "submit_on_enter": true,
         "emit_on_change": false, "revision": 7, "allow_images": true,
         "completions": [{"trigger":"@","items":[{"value":"成员","label":"成员"}]}],
@@ -1818,13 +1818,14 @@ fn chat_message_preserves_turn_projection_and_patches_its_slots() {
     let frame = |root| json!({"id":"1","method":"ui.render","params":{"slot":"modal","root":root}});
     validator.validate(&frame(wire.clone())).unwrap();
     validator.validate(&frame(patched)).unwrap();
-    let mut ordered = json!({"kind":"chat_message","role":"assistant","surface":"elevated","card_tone":"info","blocks":[
+    let mut ordered = json!({"kind":"chat_message","role":"assistant","surface":"elevated","card_tone":"info","card_tint":"avatar","blocks":[
         {"kind":"turn_stream","session_id":"s","request_id":"r","include":[]},
         {"kind":"custom","node":{"kind":"row","children":[{"kind":"button","label":"回复","action_id":"go","key":"inner"}]}},
         {"kind":"plan","entries":[{"content":"验证","status":"in_progress","priority":"low"}]}
     ]});
     validator.validate(&frame(ordered.clone())).unwrap();
     let mut parsed: UiNode = serde_json::from_value(ordered.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap()["card_tint"], "avatar");
     let mut visited = false;
     parsed.visit(&mut |node| visited |= node.key() == Some("inner"));
     assert!(visited);
@@ -1843,6 +1844,7 @@ fn chat_message_preserves_turn_projection_and_patches_its_slots() {
     assert!(!validator.is_valid(&frame(ordered)));
     for (field, value) in [
         ("role", json!("operator")),
+        ("card_tint", json!("invalid")),
         ("source_turn", json!({"session_id":"session"})),
         ("actions", json!([{"kind":"unknown"}])),
         ("padding", json!(10)),

@@ -5,6 +5,20 @@ use tether_core::{ToolCallContent, ToolCallKind, ToolCallStatus, ToolLocation, U
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ChatCardTint {
+    Avatar,
+    Accent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatComposerSurface {
+    Elevated,
+    Tinted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChatActionsVisibility {
     Always,
     Hover,
@@ -13,6 +27,8 @@ pub enum ChatActionsVisibility {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatComposer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ChatComposerSurface>,
     pub input_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -176,6 +192,8 @@ pub struct ChatMessage {
     pub appearance: Option<ChatMessageAppearance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_tone: Option<ChatMessageTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_tint: Option<ChatCardTint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions_visibility: Option<ChatActionsVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

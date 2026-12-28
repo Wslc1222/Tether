@@ -1491,6 +1491,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
 
     let composer = keyed(&view, "composer_input").unwrap();
     assert_eq!(composer["kind"], "chat_composer");
+    assert_eq!(composer["surface"], "tinted");
     assert_eq!(composer["submit_on_enter"], true);
     let revision = composer["revision"].as_u64().unwrap();
 
@@ -1815,6 +1816,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
         .await;
     let composer = approval["children"].as_array().unwrap().last().unwrap();
     assert_eq!(composer["kind"], "chat_composer");
+    assert_eq!(composer["surface"], "tinted");
     assert!(composer["queue"]["items"].is_array());
     let card = &composer["controls"][0];
     assert_eq!(card["title"], "确认写入发布说明");
@@ -2314,6 +2316,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     assert_eq!(avatar["shape"], "squircle");
     assert_eq!(avatar["size"], 44);
     let message = find_node(&streaming, &|n| block(n, "markdown")["text"] == REPORT).unwrap();
+    assert_eq!(message["card_tint"], "avatar");
     assert_eq!(message["sender"]["avatar_seed"], avatar["seed"]);
     assert_eq!(message["sender"]["avatar_shape"], "squircle");
     group.click_node(target, RightPanel, None).await;
@@ -2440,6 +2443,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
         .await;
     assert!(find_node(&failure, &|card| {
         card["appearance"] == "danger"
+            && card.get("card_tint").is_none()
             && block(card, "status")["tone"] == "danger"
             && has_text(card, REPORT)
             && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))

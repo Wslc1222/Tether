@@ -6,8 +6,8 @@ use gpui_kit::{
     *,
 };
 use tether_plugins::ui::{
-    ChatMessage, ChatMessageAppearance, ChatMessageBlock as Block, ChatMessageRole, Tone,
-    TurnStreamPart,
+    ChatCardTint, ChatMessage, ChatMessageAppearance, ChatMessageBlock as Block, ChatMessageRole,
+    Tone, TurnStreamPart,
 };
 
 use crate::ui::chat::{
@@ -58,6 +58,27 @@ impl PluginRenderer<'_, '_> {
         let mut message = Message::new(&scope, node.role);
         message.appearance = node.appearance.unwrap_or(ChatMessageAppearance::Plain);
         message.card_tone = tone_color(node.card_tone.map(Tone::as_str), self.cx);
+        if !matches!(
+            message.appearance,
+            ChatMessageAppearance::Danger | ChatMessageAppearance::Warning
+        ) && !matches!(node.card_tone, Some(Tone::Danger | Tone::Warning))
+        {
+            message.card_tone = match node.card_tint {
+                Some(ChatCardTint::Avatar) => node.sender.as_ref().and_then(|sender| {
+                    crate::ui::avatar::accent_color(
+                        sender.avatar_src.as_deref(),
+                        workspace,
+                        sender.avatar_seed.as_deref(),
+                        sender.avatar_variant,
+                        self.window,
+                        self.cx,
+                    )
+                }),
+                Some(ChatCardTint::Accent) => Some(Palette::current(self.cx).accent),
+                None => None,
+            }
+            .or(message.card_tone);
+        }
         message.hover_actions =
             node.actions_visibility == Some(tether_plugins::ui::ChatActionsVisibility::Hover);
         message.workspace = workspace;

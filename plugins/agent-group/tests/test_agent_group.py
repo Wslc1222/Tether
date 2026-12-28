@@ -3853,6 +3853,7 @@ class ProtocolTests(unittest.TestCase):
         self.click(find_ui(modal, key="canvas-detail"), "mention_member", slot="modal")
         modal = self.render()["modal"]
         quick = find_ui(modal, key=ui.QUICK_KEY)
+        self.assertEqual(quick["surface"], "tinted")
         self.assertEqual(quick["value"], "@测试-2 ")
         self.assertIn("测试-2", [item["value"] for item in quick["completions"][0]["items"]])
         self.assertNotIn("reply_to", quick)
@@ -5290,6 +5291,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((scroll["key"], scroll["kind"], scroll["stick_to_bottom"]), ("chat_scroll", "chat_timeline", True))
         self.assertEqual(scroll["anchor_key"], f"group:{group_id}:{self.plugin.topic_id}")
         self.assertNotIn("max_width", scroll)
+        self.assertEqual(dock["surface"], "tinted")
         self.assertEqual((dock["kind"], dock["input_key"]), ("chat_composer", ui.COMPOSER_KEY))
 
     def test_chat_dates_message_alignment_and_quotes(self):
@@ -8898,9 +8900,11 @@ class ProtocolTests(unittest.TestCase):
         for message, tone, role in [(dispatch, "accent", "Lead"), (report, "info", "执行"),
                                     (stream, "success", "验收")]:
             bubble = find_ui(main, key=f"msg-{message['id']}")
+            self.assertEqual(bubble["card_tint"], "avatar")
             self.assertEqual((bubble["card_tone"], bubble["sender"]["avatar_tone"]), (tone, tone))
             self.assertIn({"label": role, "tone": tone}, bubble["sender"]["badges"])
             self.assertTrue(bubble["sender"]["icon"])
+        self.assertNotIn("card_tint", failed_card)
         self.assertEqual(failed_card["card_tone"], "danger")
         for bubble in (node for node in flow if node["kind"] == "chat_message"):
             self.assertEqual(bubble["actions_visibility"], "hover")

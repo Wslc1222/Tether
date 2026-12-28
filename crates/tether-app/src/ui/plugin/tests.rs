@@ -7242,7 +7242,13 @@ for line in sys.stdin:
         visual.update(|window, cx| {
             // 行首内联代码的绘制起点反映真实标记列宽，覆盖有序与无序列表。
             let scale = window.scale_factor();
-            let code = super::Palette::current(cx).md_code_bg;
+            let palette = super::Palette::current(cx);
+            assert!(window
+                .painted_quads()
+                .iter()
+                .any(|q| q.bounds == composer.scale(scale)
+                    && q.background == palette.surface_bg.into()));
+            let code = palette.md_code_bg;
             let card = card.scale(scale);
             let starts: std::collections::BTreeMap<_, _> = window
                 .painted_quads()
@@ -11962,5 +11968,106 @@ fn group_and_diff_panel_drag_measure_signed_distance_after_leaving_edge(cx: &mut
                 assert_eq!(width(&mut v), target.min(px(600.)));
             }
         }
+    }
+}
+
+#[gpui_kit::test]
+fn chat_tints_follow_sender_and_theme_without_overriding_alerts(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        component::{Theme, ThemeMode},
+        hsla, rgb, Hsla,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("tints");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"protocol_version = 3
+id = "tints"
+name = "聊天取色测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+target = "main_view"
+label = "聊天"
+icon = "file"
+main_layout = "fixed"
+hide_host_header = true
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("red.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##).unwrap();
+    fs::write(plugin.join("main.py"), r#"
+import json, sys, pathlib
+sender = dict(name="成员", avatar_seed="member:lead")
+base = dict(kind="chat_message", role="assistant", surface="elevated", card_tint="avatar", card_tone="info", sender=sender)
+items = [
+    dict(base,key="a",content="首条"),
+    dict(base,key="b",content="跟进"),
+    dict(base,key="c",content="失败",appearance="danger",card_tone="danger"),
+    dict(base,key="d",content="图片",sender=dict(sender,name="图片成员",avatar_src=str(pathlib.Path(__file__).resolve().with_name("red.svg")))),
+    dict(base,key="e",content="远程",sender=dict(name="Bot")),
+    dict(base,key="f",content="主题",card_tint="accent"),
+]
+root = dict(kind="column",grow=True,gap="none",children=[
+    dict(kind="chat_timeline",items=items),
+    dict(kind="chat_composer",surface="tinted",input_key="draft",value="",action_id="send")])
+for line in sys.stdin:
+    if json.loads(line).get("event") == "host.init":
+        print(json.dumps({"event":"ui.render","params":{"slot":"main_view","root":root}}),flush=True)
+"#).unwrap();
+    let handle = start_panel_fixture(cx, dir.path(), View::Plugin("tints".into()), px(1080.));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.simulate_resize(size(px(1080.), px(980.)));
+    wait_for_plugin_text(&mut visual, "首条");
+    visual.run_until_parked();
+    for (mode, accent) in [(ThemeMode::Light, 0x4057ed), (ThemeMode::Dark, 0xd16129)] {
+        visual.update(|window, cx| {
+            Theme::change(mode, Some(window), cx);
+            super::Palette::with_accent(mode == ThemeMode::Dark, accent).apply(cx);
+        });
+        draw(&mut visual);
+        draw(&mut visual);
+        let composer = visual.debug_bounds("composer").unwrap();
+        visual.update(|window, cx| {
+            let p = super::Palette::current(cx);
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            let generated = Hsla::from(rgb(0xf771a3));
+            for (label, color) in [
+                ("首条", generated),
+                ("跟进", generated),
+                ("失败", p.status_error),
+                ("图片", hsla(0., 0.8, 0.5, 1.)),
+                ("远程", p.tool_verb),
+                ("主题", p.accent),
+            ] {
+                let center = texts(window)
+                    .into_iter()
+                    .find(|t| t.visible() && t.text() == label)
+                    .unwrap()
+                    .bounds()
+                    .scale(scale)
+                    .center();
+                let bg = p
+                    .surface_bg
+                    .blend(color.opacity(if p.is_dark { 0.115 } else { 0.075 }));
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.bounds.contains(&center) && q.background == bg.into()),
+                    "{label} 缺少 {bg:?} 背景"
+                );
+            }
+            let bg = p
+                .surface_bg
+                .blend(p.accent.opacity(if p.is_dark { 0.10 } else { 0.065 }));
+            assert!(quads
+                .iter()
+                .any(|q| q.bounds == composer.scale(scale) && q.background == bg.into()));
+        });
     }
 }

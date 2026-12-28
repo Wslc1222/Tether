@@ -4258,7 +4258,7 @@ impl PluginRenderer<'_, '_> {
             UiNode::Code {
                 content, language, ..
             } => v_flex()
-                .id(path)
+                .id(path.clone())
                 .w_full()
                 .min_w_0()
                 .gap_1p5()
@@ -4270,17 +4270,32 @@ impl PluginRenderer<'_, '_> {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                 }))
-                .child(super::markdown::code_body(
-                    language.as_deref().unwrap_or_default(),
-                    &content.clone().into(),
-                    Palette::current(self.cx),
-                    self.cx,
-                ))
+                .child({
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut hasher = DefaultHasher::new();
+                    path.hash(&mut hasher);
+                    let block_key = hasher.finish();
+                    let scroll_state = self
+                        .window
+                        .use_keyed_state(("plugin-code-scroll", block_key), self.cx, |_, _| {
+                            super::markdown::CodeScrollState::default()
+                        })
+                        .read(self.cx)
+                        .clone();
+                    super::markdown::code_body(
+                        language.as_deref().unwrap_or_default(),
+                        &content.clone().into(),
+                        Palette::current(self.cx),
+                        &scroll_state,
+                        block_key,
+                        self.cx,
+                    )
+                })
                 .into_any_element(),
             UiNode::EmptyState {
                 title, description, ..
             } => v_flex()
-                .id(path)
+                .id(path.clone())
                 .w_full()
                 .min_w_0()
                 .gap_1()

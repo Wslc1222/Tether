@@ -2129,6 +2129,7 @@ impl TetherWindow {
                             composer::frame(
                                 SharedString::from(format!("composer-border:{id}")),
                                 focused,
+                                None,
                                 palette,
                                 window,
                                 cx,

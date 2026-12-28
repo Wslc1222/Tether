@@ -141,14 +141,24 @@ pub(in crate::ui) fn control_reveal(
 pub(in crate::ui) fn frame(
     id: impl Into<ElementId>,
     focused: bool,
+    surface: Option<tether_plugins::ui::ChatComposerSurface>,
     palette: Palette,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
+    let tinted = surface == Some(tether_plugins::ui::ChatComposerSurface::Tinted);
     let color = gpui_kit::base::motion::transition(
         id.into(),
         if focused {
             palette.accent
+        } else if tinted {
+            palette
+                .island_border
+                .blend(
+                    palette
+                        .accent
+                        .opacity(if palette.is_dark { 0.28 } else { 0.22 }),
+                )
         } else {
             palette.island_border
         },
@@ -165,7 +175,17 @@ pub(in crate::ui) fn frame(
         .pb(px(5.))
         .map(|shell| crate::ui::raised(shell, palette, 18., Elevation::Raised))
         .border_color(color)
-        .bg(palette.surface_bg)
+        .bg(if tinted {
+            palette
+                .surface_bg
+                .blend(
+                    palette
+                        .accent
+                        .opacity(if palette.is_dark { 0.10 } else { 0.065 }),
+                )
+        } else {
+            palette.surface_bg
+        })
 }
 
 pub(in crate::ui) fn editor(state: &Entity<TextareaState>) -> Textarea {

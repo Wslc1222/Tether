@@ -3560,10 +3560,13 @@
         }
       ]
     },
+    "ChatCardTint": {"type": "string", "enum": ["avatar", "accent"]},
+    "ChatComposerSurface": {"type": "string", "enum": ["elevated", "tinted"]},
     "ChatComposer": {
       "type": "object",
       "properties": {
         "kind": {"const": "chat_composer"},
+        "surface": {"anyOf": [{"$ref": "#/$defs/ChatComposerSurface"}, {"type": "null"}]},
         "allow_images": {"type": ["boolean", "null"]},
         "key": {"type": ["string", "null"]},
         "value": {"type": "string"},
@@ -3723,6 +3726,7 @@
         "kind": {"const": "chat_message"},
         "surface": {"anyOf": [{"$ref":"#/$defs/ChatMessageSurface"},{"type":"null"}]},
         "blocks": {"type":["array","null"],"items":{"$ref":"#/$defs/ChatMessageBlock"}},
+        "card_tint": {"anyOf": [{"$ref": "#/$defs/ChatCardTint"}, {"type": "null"}]},
         "card_tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
         "actions_visibility": {"enum": ["always", "hover", null]},
         "key": {"type": ["string", "null"]},

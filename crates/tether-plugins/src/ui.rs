@@ -87,12 +87,13 @@ pub struct MenuItem {
 
 mod chat;
 pub use chat::{
-    ChatAction, ChatActionsVisibility, ChatApprovalOption, ChatComposer, ChatContentFormat,
-    ChatControl, ChatMessage, ChatMessageAppearance, ChatMessageBadge, ChatMessageBlock,
-    ChatMessageImage, ChatMessageQuote, ChatMessageRole, ChatMessageSender, ChatMessageSurface,
-    ChatMessageTone, ChatMessageTone as Tone, ChatMinimapItem, ChatPlanEntry, ChatPlanPriority,
-    ChatPlanStatus, ChatProcessGroup, ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply,
-    ChatSessionTurnRef, ChatTimeline, ChatTimelinePresentation, TurnStreamPart,
+    ChatAction, ChatActionsVisibility, ChatApprovalOption, ChatCardTint, ChatComposer,
+    ChatComposerSurface, ChatContentFormat, ChatControl, ChatMessage, ChatMessageAppearance,
+    ChatMessageBadge, ChatMessageBlock, ChatMessageImage, ChatMessageQuote, ChatMessageRole,
+    ChatMessageSender, ChatMessageSurface, ChatMessageTone, ChatMessageTone as Tone,
+    ChatMinimapItem, ChatPlanEntry, ChatPlanPriority, ChatPlanStatus, ChatProcessGroup,
+    ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply, ChatSessionTurnRef, ChatTimeline,
+    ChatTimelinePresentation, TurnStreamPart,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

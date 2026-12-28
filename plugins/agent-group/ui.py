@@ -293,7 +293,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
         "排队中" if queued else None,
         "已完成" if foldable else None,
     ]
-    card.update(role="assistant", surface="elevated", card_tone=tone, sender={
+    card.update(role="assistant", surface="elevated", card_tone=tone, card_tint="avatar", sender={
         "name": sender, "avatar_tone": tone, "icon": icon, "model": model, "badges": badges,
         "subtitle": " · ".join(filter(None, metadata)) or None,
         **(_sender_avatar(member, message.get("sender_id") or sender, name=sender) if sender_type == "member"
@@ -325,6 +325,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
             blocks.append({"kind": "status", "detail": detail, "thinking": True})
         return card
     if status == "failed":
+        card.pop("card_tint", None)
         card.update(appearance="danger", card_tone="danger")
         blocks.append({"kind": "status", "detail": tool_hint or "回复失败", "tone": "danger"})
     elif status == "cancelled":
@@ -1300,7 +1301,7 @@ def build_view_options(group, members, states, events, view_mode, member_filter,
     if not full:
         return _panel("group-view-options", group, members, [*canvas, *controls])
     composer = {
-        "kind": "chat_composer", "key": QUICK_KEY, "input_key": QUICK_KEY, "value": quick_draft,
+        "kind": "chat_composer", "surface": "tinted", "key": QUICK_KEY, "input_key": QUICK_KEY, "value": quick_draft,
         "action_id": f"canvas_send:{group['id']}:{group['topic_id']}",
         "placeholder": "输入 @成员，发送至当前群聊话题…", "rows": 1, "max_rows": 3,
         "submit_on_enter": True, "emit_on_change": True, "revision": quick_revision, "allow_images": False,
@@ -1605,7 +1606,7 @@ def build_main_view(
         verb = "回复" if reply_target else "发给"
         placeholder = f"{verb} {recipient_name}，输入 @ 提及成员…"
     composer = {
-        "kind": "chat_composer", "key": COMPOSER_KEY, "input_key": COMPOSER_KEY, "value": composer_initial_value,
+        "kind": "chat_composer", "surface": "tinted", "key": COMPOSER_KEY, "input_key": COMPOSER_KEY, "value": composer_initial_value,
         "action_id": f"send:{group['id']}:{group['topic_id']}",
         "placeholder": placeholder, "rows": 1, "max_rows": 5,
         "submit_on_enter": True, "emit_on_change": True, "revision": composer_revision, "allow_images": True,

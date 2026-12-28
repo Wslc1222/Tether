@@ -344,10 +344,17 @@ impl PluginRenderer<'_, '_> {
             switcher,
             queue,
             approval,
-            frame: composer::frame(border, focused, palette, self.window, self.cx)
-                .children(reply)
-                .child(composer::editor_field().child(editor))
-                .child(composer::toolbar(leading, trailing)),
+            frame: composer::frame(
+                border,
+                focused,
+                composer.surface,
+                palette,
+                self.window,
+                self.cx,
+            )
+            .children(reply)
+            .child(composer::editor_field().child(editor))
+            .child(composer::toolbar(leading, trailing)),
             footer: footer.map(|footer| composer::footer().child(footer).into_any_element()),
         }
         .render(path, self.window, self.cx)
