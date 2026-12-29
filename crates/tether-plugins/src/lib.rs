@@ -35,7 +35,7 @@ pub use ui::{
     ModalSize, PluginSlot, RichBlockOutput, RightPanelMode, RightPanelRole, SelectOption,
     SessionNotificationEvent, SessionNotificationRoute, SetCommandTabParams, SetModalParams,
     SetRightPanelParams, SetSurfaceParams, StatusItem, SurfaceMode, TabItem, TabStrip,
-    TabStripItem, UiNode,
+    TabStripItem, TabTargetView, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;

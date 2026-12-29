@@ -230,7 +230,8 @@ function picture(doc) {
     draw();
   }
   const label = el("small"), hud=el("div",null,"fp-img-hud");
-  tools.append(action("maximize","适应",()=>{autoFit=true;fit();}),action("square-dashed","1:1",()=>{autoFit=false;x=y=0;scale=1;draw();}),label,
+  const dock=el("div",null,"image-dock");
+  dock.append(action("maximize","适应",()=>{autoFit=true;fit();}),action("square-dashed","1:1",()=>{autoFit=false;x=y=0;scale=1;draw();}),label,
     action("zoom-out","缩小",()=>{autoFit=false;scale=Math.max(.05,scale/1.25);draw();}),
     action("zoom-in","放大",()=>{autoFit=false;scale=Math.min(8,scale*1.25);draw();}),
     action("grid-2x2","棋盘格",()=>stage.classList.toggle("check")));
@@ -272,7 +273,7 @@ function picture(doc) {
     img.onerror=img.onload=null;
     disposePicture=null;
   };
-  stage.append(img,hud); canvas.append(stage);
+  stage.append(img,hud); canvas.append(stage,dock);
   observer.observe(stage);
   img.src=doc.file_url;
 }
@@ -310,7 +311,11 @@ function render(doc) {
       const frame=el("iframe");
       frame.title=doc.name;
       frame.setAttribute("sandbox","allow-scripts");
-      frame.srcdoc=`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`+doc.source;
+      if(!doc.file_url) {
+        canvas.append(el("div","HTML 预览地址不可用","empty"));
+        break;
+      }
+      frame.src=doc.file_url;
       canvas.append(frame); break;
     }
     case "pdf": {
@@ -421,20 +426,24 @@ function render(doc) {
       });
       canvas.append(article); break;
     default:
-      tools.append(el("span","前 4 KiB · 只读","binary-meta"));
-      const guide=el("div",null,"card quick-guide"), quick=action("eye","快速查看",()=>send("quick_look"));
-      quick.className="primary";
-      quick.append("Quick Look",el("kbd","空格"));
-      guide.append(fileIcon(doc.name),el("strong",doc.name),el("small",size(doc.size)+" · 二进制文件"),quick);
-      article.append(guide);
-      if(doc.dump) {
-        const hex=el("div",null,"card hex"), dump=el("pre");
-        for(const row of doc.dump.split("\n")) {
-          dump.append(el("span",row.slice(0,10),"key"),row.slice(10,59),el("span",row.slice(59)+"\n","str"));
-        }
-        hex.append(el("strong","十六进制 · 前 4 KiB"),dump);
-        article.append(hex);
+      const guide=el("div",null,"card quick-guide");
+      const format=doc.extension?.toUpperCase()||"文件";
+      const type={DMG:"macOS 磁盘映像",PKG:"macOS 安装包",IPA:"iOS 安装包",APK:"Android 安装包",
+        EXE:"Windows 可执行文件",ISO:"光盘映像",PSD:"Photoshop 文档"}[format]||"二进制文件";
+      const fields=el("dl"), buttons=el("div",null,"quick-actions"), drive=el("div",null,"drive");
+      drive.append(icon("package"));
+      for(const [key,value] of [["类型",type+" · "+format],["大小",size(doc.size)],
+          ["修改时间",doc.modified?new Date(doc.modified*1000).toLocaleString("zh-CN"):"—"],["路径",doc.path]]) {
+        fields.append(el("dt",key),el("dd",value));
       }
-      canvas.append(article);
+      for(const [key,name,label] of [["quick_look","eye","Quick Look 空格"],["open_path","external-link","系统打开"],
+        ["reveal_in_finder","folder-open","在 Finder 中定位"],["clipboard_write","copy","复制路径"]]) {
+        const btn=action(name,label,()=>send(key));
+        btn.append(label);
+        if(key==="quick_look") btn.className="primary";
+        buttons.append(btn);
+      }
+      guide.append(drive,el("strong",doc.name),fields,buttons);
+      article.className="binary-card";article.append(guide);canvas.append(article);
   }
 }

@@ -1251,7 +1251,7 @@ impl TetherWindow {
                 self.persist_sidebar_collapse();
             }
             if self.view == View::Command
-                && self.plugins.active_command_tab.is_none()
+                && self.plugins.tabs(&self.view).active.is_none()
                 && self.state.active().is_none()
                 && self.session_draft.is_none()
             {
@@ -1282,12 +1282,12 @@ impl TetherWindow {
 
     fn conversation_visible(&self) -> bool {
         self.view == View::Command
-            && self.plugins.active_command_tab.is_none()
+            && self.plugins.tabs(&self.view).active.is_none()
             && self.state.active().is_some()
     }
 
     fn composer_id(&self) -> Option<&str> {
-        if self.view != View::Command || self.plugins.active_command_tab.is_some() {
+        if self.view != View::Command || self.plugins.tabs(&self.view).active.is_some() {
             return None;
         }
         self.state
@@ -1371,11 +1371,13 @@ impl TetherWindow {
             self.workspace_group_edit = None;
             self.switch_view_panel(&view, cx);
         }
-        if let View::Plugin(id) = &view {
-            self.select_webview_slot(id, tether_plugins::PluginSlot::MainView, cx);
-        }
         self.close_model_picker(_window, cx, false);
         self.view = view.clone();
+        if let Some(tab) = self.plugins.tabs(&view).active.clone() {
+            self.select_webview_slot(&tab, tether_plugins::PluginSlot::CommandTab, cx);
+        } else if let View::Plugin(id) = &view {
+            self.select_webview_slot(id, tether_plugins::PluginSlot::MainView, cx);
+        }
         self.open_overlays.retain(|key| {
             matches!(
                 key.as_str(),
@@ -1620,7 +1622,8 @@ impl TetherWindow {
     }
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        let resume_tab = self.view != View::Command && self.plugins.active_command_tab.is_some();
+        let resume_tab =
+            self.view != View::Command && self.plugins.tabs(&View::Command).active.is_some();
         if view == View::Command && !resume_tab {
             self.plugins.select_session_tab();
         }
@@ -2327,7 +2330,7 @@ impl Render for TetherWindow {
         }
         let tab_target = tracking_tab
             && self.promoted_modal.is_none()
-            && self.view == View::Command
+            && self.plugins.tabs(&self.view).active.is_some()
             && !show_panel;
         if tab_target {
             // 标签页实际占据主岛描边内、标签栏下的正文矩形。不能插值到默认的零矩形。
@@ -2366,12 +2369,10 @@ impl Render for TetherWindow {
         });
         self.sync_plugin_visibility(show_panel);
         // 右栏退场动画可能和标签页同帧显示，此时优先把共享编辑器交给标签页。
-        let mut command_tab = self
-            .plugins
-            .active_command_tab
-            .clone()
-            .filter(|_| self.view == View::Command)
-            .map(|id| self.plugin_surface(&id, tether_plugins::PluginSlot::CommandTab, window, cx));
+        let mut command_tab =
+            self.plugins.tabs(&self.view).active.clone().map(|id| {
+                self.plugin_surface(&id, tether_plugins::PluginSlot::CommandTab, window, cx)
+            });
         let palette = Palette::current(cx);
         // 只挂载一份目标内容。用外壳裁剪目标尺寸，避免从窄卡片宽度逐帧重排编辑器。
         let tab_layer = if tab_target && morphing {
@@ -2696,15 +2697,20 @@ impl Render for TetherWindow {
             .plugin_dialog(window, cx)
             .map(|dialog| deferred(dialog).with_priority(5));
         let body = match self.view {
-            View::Command if tab_layer.is_some() => {
+            View::Command | View::Plugin(_) if tab_layer.is_some() => {
                 // 过渡中保留原工作面的背景，禁止其接收输入；目标标签仅在上层挂载一次。
                 let origin = self
                     .plugins
-                    .command_tabs
+                    .tabs(&self.view)
+                    .items
                     .iter()
-                    .find(|tab| Some(&tab.plugin_id) == self.plugins.active_command_tab.as_ref())
+                    .find(|tab| {
+                        Some(&tab.plugin_id) == self.plugins.tabs(&self.view).active.as_ref()
+                    })
                     .and_then(|tab| tab.return_view.as_ref());
-                let previous = if let Some(View::Plugin(id)) = origin {
+                let previous = if let View::Plugin(id) = &self.view {
+                    self.plugins.main_preview(id, cx)
+                } else if let Some(View::Plugin(id)) = origin {
                     self.plugins.main_preview(id, cx)
                 } else {
                     Some(self.conversation(window, cx).into_any_element())
@@ -2717,6 +2723,9 @@ impl Render for TetherWindow {
                     .children(previous)
                     .child(div().absolute().inset_0().occlude())
                     .into_any_element()
+            }
+            View::Plugin(_) if command_tab.is_some() => {
+                command_tab.take().unwrap().into_any_element()
             }
             View::Command => command_tab
                 .unwrap_or_else(|| self.conversation(window, cx))
@@ -2771,8 +2780,7 @@ impl Render for TetherWindow {
             .child(body)
             .when(
                 tab_layer.is_none()
-                    && self.view == View::Command
-                    && self.plugins.active_command_tab.is_some()
+                    && self.plugins.tabs(&self.view).active.is_some()
                     && (!show_panel || tracking_tab)
                     && self.plugins.right.popover.is_none(),
                 |body| body.child(self.surface_morph.record(0.)),

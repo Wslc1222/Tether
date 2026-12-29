@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import difflib
 import os
-import stat
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -68,38 +66,6 @@ def checked_path(workspace: Path, path: str) -> Path:
     if target.is_symlink() or not Path(os.path.realpath(target)).is_relative_to(root):
         raise ValueError("无法编辑符号链接或工作区外的文件")
     return target
-
-
-def save(workspace: Path, path: str, content: str, *, disk_sha256: str | None,
-         overwrite: bool = False) -> str | None:
-    """返回写入字节的摘要，磁盘基准冲突时返回 None。"""
-    target = checked_path(workspace, path)
-    mode = None
-    if target.exists():
-        if not target.is_file():
-            raise ValueError("目标不是普通文件")
-        mode = stat.S_IMODE(target.stat().st_mode)
-        if not overwrite:
-            digest = sha256()
-            with target.open("rb") as stream:
-                while chunk := stream.read(65536):
-                    digest.update(chunk)
-            if digest.hexdigest() != disk_sha256:
-                return None
-    elif not overwrite:
-        return None
-    data = content.encode("utf-8")
-    temp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
-    name = Path(temp.name)
-    try:
-        with temp:
-            temp.write(data)
-        if mode is not None:
-            name.chmod(mode)
-        os.replace(name, target)
-        return sha256(data).hexdigest()
-    finally:
-        name.unlink(missing_ok=True)
 
 
 def new_lines(workspace: Path, path: str) -> int | None:

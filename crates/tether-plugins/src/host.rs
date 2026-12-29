@@ -138,6 +138,8 @@ pub struct HostInner {
     settings: Arc<PluginSettingsStore>,
     app: Mutex<PluginAppState>,
     focus: Mutex<crate::FocusContext>,
+    scope: Mutex<focus::ActiveScope>,
+    workspace_grants: Mutex<BTreeMap<String, Arc<()>>>,
     motion_mode: Mutex<PluginMotionMode>,
     appearance: Mutex<Option<PluginAppearance>>,
     events: broadcast::Sender<PluginHostEvent>,
@@ -279,6 +281,8 @@ impl PluginHost {
             issues,
             settings: Arc::new(settings),
             app: Mutex::default(),
+            scope: Mutex::default(),
+            workspace_grants: Mutex::default(),
             focus: Mutex::new(crate::FocusContext {
                 view: "command".into(),
                 runner_ids,
@@ -416,6 +420,7 @@ impl PluginHost {
             | "mcp.tool_progress"
             | "ui.set_session_notifications"
             | "ui.render"
+            | "webview.grant_html_preview"
             | "webview.grant_file_url"
             | "webview.revoke_file_url"
             | "ui.render_patch" => Err(RpcError::new(
@@ -456,19 +461,18 @@ impl PluginHost {
                 self.ensure_started(plugin_id)
                     .await
                     .map_err(webview_rpc_error)?;
-                let rpc = plugin
-                    .view
-                    .data
-                    .lock()
-                    .unwrap()
+                let mut data = plugin.view.data.lock().unwrap();
+                let rpc = data
                     .rpc
-                    .clone()
+                    .as_ref()
                     .ok_or_else(|| RpcError::unavailable("插件子进程未运行"))?;
-                rpc.send_frame(RpcFrame::event(
-                    "webview.message",
-                    json!({ "payload": payload }),
-                ))
-                .await?;
+                if !rpc.try_notify("webview.message", json!({"payload":payload})) {
+                    return Err(RpcError::unavailable("插件消息队列已满"));
+                }
+                data.last_action_origin = remote
+                    .cloned()
+                    .map(remote::ActionOrigin::Remote)
+                    .unwrap_or(remote::ActionOrigin::Desktop);
                 Ok(json!({ "ok": true }))
             }
             _ => {
@@ -877,6 +881,10 @@ impl PluginHost {
                 let Ok(workspaces) = self.runtime.list_workspaces() else {
                     return;
                 };
+                self.workspace_grants
+                    .lock()
+                    .unwrap()
+                    .retain(|id, _| workspaces.iter().any(|w| &w.id == id));
                 self.prune_focus(None, Some(&workspaces));
                 if !self.has_topic_subscriber("workspaces") {
                     return;
@@ -1298,6 +1306,7 @@ impl Plugin {
                         restart_count: 0,
                     },
                     rpc: None,
+                    view_scope: None,
                     opened_files: VecDeque::new(),
                     started: false,
                     uninstalling: false,
@@ -1347,6 +1356,7 @@ impl Plugin {
             if !enabled {
                 data.opened_files.clear();
                 data.snapshot.view_context = None;
+                data.view_scope = None;
             }
             data.snapshot.enabled = enabled;
             if !enabled {
@@ -1416,6 +1426,7 @@ impl Plugin {
         if data.started {
             data.snapshot.restart_count += 1;
             data.snapshot.view_context = None;
+            data.view_scope = None;
         }
         static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let instance_id = NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1532,6 +1543,7 @@ pub(super) struct PluginView {
 pub(super) struct PluginData {
     pub(super) snapshot: PluginSnapshot,
     pub(super) rpc: Option<Arc<RpcClient>>,
+    view_scope: Option<focus::ViewScope>,
     pub(super) opened_files: VecDeque<PathBuf>,
     started: bool,
     uninstalling: bool,
@@ -1633,7 +1645,7 @@ fn subscribes_any(subscriptions: &BTreeSet<String>, topics: &[&str]) -> bool {
             subscriptions.contains(*topic)
                 || (!matches!(
                     *topic,
-                    "motion" | "appearance" | "plugins" | "focus" | "updates"
+                    "motion" | "appearance" | "plugins" | "focus" | "view_scope" | "updates"
                 ) && subscriptions.contains("*"))
         })
 }
@@ -1692,7 +1704,9 @@ impl PluginView {
                 rpc.close();
             }
             data.last_action_origin = remote::ActionOrigin::Unknown;
+            data.opened_files.clear();
             data.snapshot.view_context = None;
+            data.view_scope = None;
             data.snapshot.state = state;
             data.snapshot.pid = None;
             data.snapshot.views.clear();

@@ -287,6 +287,8 @@ fn ordered_surface_call(method: &str) -> bool {
     matches!(
         method,
         "ui.set_session_notifications"
+            | "app.set_view_scope"
+            | "app.get_view_scope"
             | "app.set_view_context"
             | "app.get_focus_context"
             | "plugins.dispatch_action"
@@ -349,6 +351,7 @@ async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()>
                     | "core.submit_follow_up"
                     | "ui.render"
                     | "ui.render_patch"
+                    | "webview.grant_html_preview"
                     | "plugins.dispatch_action"
             ) {
                 if let Ok(RpcFrame::Request { id, .. }) = frame {
@@ -704,7 +707,7 @@ async fn handle_method(
                 })?;
             Ok(json!({ "patched": true }))
         }
-        "webview.grant_file_url" | "webview.revoke_file_url" => {
+        "webview.grant_html_preview" | "webview.grant_file_url" | "webview.revoke_file_url" => {
             if ctx.dispatcher.manifest.webview.is_none() {
                 return Err(RpcError::new("forbidden", "插件未声明 webview"));
             }
@@ -715,12 +718,23 @@ async fn handle_method(
                 return Err(RpcError::invalid_params("插件未声明 webview"));
             }
             let payload = webview_message_payload(params)?;
-            let delivered = ctx.dispatcher.view.webviews.notify(
-                Some(&ctx.dispatcher.manifest.id),
-                &[],
-                "webview.message",
-                || json!({ "payload": payload }),
-            );
+            // 同一插件同时挂载在桌面和手机时，桌面 HTML 句柄不能随普通消息广播。
+            fn desktop_preview(value: &Value) -> bool {
+                match value {
+                    Value::String(s) => s.contains("tether-plugin://") && s.contains("/_html/"),
+                    Value::Array(items) => items.iter().any(desktop_preview),
+                    Value::Object(fields) => fields.values().any(desktop_preview),
+                    _ => false,
+                }
+            }
+            let webviews = &ctx.dispatcher.view.webviews;
+            let id = Some(ctx.dispatcher.manifest.id.as_str());
+            let params = || json!({"payload":payload});
+            let delivered = if desktop_preview(&payload) {
+                webviews.notify_desktop(id, &[], "webview.message", params)
+            } else {
+                webviews.notify(id, &[], "webview.message", params)
+            };
             Ok(json!({ "delivered": delivered }))
         }
 
@@ -750,7 +764,10 @@ pub(super) async fn dispatch_shared(
     }
 
     match method {
-        "app.set_view_context" | "app.get_focus_context" => {
+        "app.set_view_scope"
+        | "app.get_view_scope"
+        | "app.set_view_context"
+        | "app.get_focus_context" => {
             let inner = ctx
                 .host
                 .upgrade()
@@ -771,7 +788,10 @@ pub(super) async fn dispatch_shared(
                 let url = String::deserialize(d)?;
                 if !url
                     .strip_prefix("tether-plugin://")
-                    .and_then(|s| s.split_once("/_file/"))
+                    .and_then(|s| {
+                        s.split_once("/_file/")
+                            .or_else(|| s.strip_suffix("/index.html")?.split_once("/_html/"))
+                    })
                     .is_some_and(|(id, token)| {
                         crate::manifest::valid_id(id) && !token.is_empty() && !token.contains('/')
                     })
@@ -789,7 +809,22 @@ pub(super) async fn dispatch_shared(
                 .map_or_else(|| json!({}), |url| json!({"url":url}));
             ctx.bridge.call_app(&ctx.manifest.id, method, params).await
         }
-        "webview.grant_file_url" | "app.quick_look" => {
+        "webview.grant_html_preview" | "webview.grant_file_url" | "app.quick_look" => {
+            let html = method == "webview.grant_html_preview";
+            if html && ctx.remote_only() {
+                return Err(RpcError::unavailable("HTML 预览仅供桌面 WebView 使用"));
+            }
+            let mut params = params;
+            let draft = if html {
+                params
+                    .as_object_mut()
+                    .and_then(|p| p.remove("draft_content"))
+            } else {
+                None
+            };
+            if draft.as_ref().is_some_and(|value| !value.is_string()) {
+                return Err(RpcError::invalid_params("draft_content 需要字符串"));
+            }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct FileParams {
@@ -816,8 +851,20 @@ pub(super) async fn dispatch_shared(
                 .runtime
                 .list_workspaces()
                 .map_err(|error| RpcError::internal(error.to_string()))?;
-            let allowed = {
+            if html
+                && !path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm"))
+            {
+                return Err(RpcError::invalid_params("需要 HTML 文件"));
+            }
+            let workspace = workspaces.iter().find(|w| path.starts_with(&w.path));
+            let delivered = {
                 let data = ctx.view.data.lock().unwrap();
+                if !data.snapshot.enabled {
+                    return Err(RpcError::unavailable("插件未启用"));
+                }
                 let image = path
                     .extension()
                     .and_then(|s| s.to_str())
@@ -837,21 +884,40 @@ pub(super) async fn dispatch_shared(
                                 | "heif"
                         )
                     });
-                data.snapshot.enabled
-                    && (workspaces.iter().any(|w| path.starts_with(&w.path))
-                        || data.opened_files.iter().any(|file| {
-                            file == &path
-                                || image && file.parent().is_some_and(|dir| path.starts_with(dir))
-                        }))
+                data.opened_files.iter().any(|file| {
+                    file == &path || image && file.parent().is_some_and(|dir| path.starts_with(dir))
+                })
             };
-            if !allowed {
-                return Err(RpcError::new(
-                    "forbidden",
-                    "文件不在工作区或本插件已打开的文件范围内",
-                ));
+            let host = ctx
+                .host
+                .upgrade()
+                .ok_or_else(|| RpcError::unavailable("宿主已退出"))?;
+            let scope = if let Some(workspace) = workspace {
+                let mut grants = host.workspace_grants.lock().unwrap();
+                Some(Arc::downgrade(
+                    grants.entry(workspace.id.clone()).or_default(),
+                ))
+            } else if delivered {
+                None
+            } else {
+                let scope = host.scope.lock().unwrap();
+                if !scope.allows_file(&ctx.runtime, &path) {
+                    return Err(RpcError::new(
+                        "forbidden",
+                        "文件未获工作区、交付或当前视图授权",
+                    ));
+                }
+                Some(Arc::downgrade(&scope.lifetime))
+            };
+            let mut params = json!({"path":path});
+            if html {
+                params["workspace"] = json!(workspace.is_some());
+                if let Some(draft) = draft {
+                    params["draft_content"] = draft;
+                }
             }
             ctx.bridge
-                .call_app(&ctx.manifest.id, method, json!({"path":path}))
+                .call_scoped_file(&ctx.manifest.id, method, params, scope)
                 .await
         }
         "ui.set_status_items" => {

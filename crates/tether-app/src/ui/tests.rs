@@ -1231,6 +1231,7 @@ fn update_rpc_keeps_the_custom_source_private_and_refuses_parallel_checks(cx: &m
                 let (reply, mut result) = tokio::sync::oneshot::channel();
                 view.handle_plugin_call(
                     AppCall {
+                        scope: None,
                         plugin: "test".into(),
                         method: method.into(),
                         params,

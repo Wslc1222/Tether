@@ -41,17 +41,6 @@ def dimensions(b):
     return None, None
 
 
-def binary(path):
-    with path.open("rb") as f:
-        data = f.read(4096)
-    lines = []
-    for offset in range(0, len(data), 16):
-        part = data[offset:offset+16]
-        chars = "".join(chr(x) if 32 <= x < 127 else "." for x in part)
-        lines.append(f"{offset:08X}  {part.hex(' '):47}  |{chars}|")
-    return dict(kind="binary", dump="\n".join(lines))
-
-
 def notebook(obj):
     def text(value, field, separator=""):
         if isinstance(value, str):
@@ -98,7 +87,13 @@ def preview(path: Path, root=None, allow_edit=True, revision=1):
     result = dict(name=path.name, path=str(path), size=stat.st_size, modified=stat.st_mtime,
                   extension=ext, read_only=True, revision=revision, kind="text")
     try:
-        if ext in IMAGES:
+        if ext in ("htm", "html"):
+            result.update(kind="html", file_url=None)
+            if stat.st_size > TEXT_LIMIT:
+                return dict(result, large=True)
+        elif ext in ("dmg", "pkg", "ipa", "apk", "exe", "iso", "bin", "pages", "key", "psd", "usdz", "numbers"):
+            return dict(result, kind="binary")
+        elif ext in IMAGES:
             with path.open("rb") as f:
                 w, h = dimensions(f.read(65536))
             result.update(kind="image", width=w, height=h, file_url=None)
@@ -122,15 +117,17 @@ def preview(path: Path, root=None, allow_edit=True, revision=1):
             return result
         with path.open("rb") as f:
             data = f.read(TEXT_LIMIT + 1)
-        if b"\0" in data or ext in ("pages", "key", "psd", "usdz", "numbers"):
-            result.update(binary(path))
+        if b"\0" in data:
+            if result["kind"] != "html":
+                result.update(kind="binary")
             return result
         truncated = len(data) > TEXT_LIMIT
         encoding = "utf-8-sig" if data.startswith(codecs.BOM_UTF8) else "utf-8"
         try:
             source = codecs.getincrementaldecoder(encoding)().decode(data[:TEXT_LIMIT], final=not truncated)
         except UnicodeDecodeError:
-            result.update(binary(path))
+            if result["kind"] != "html":
+                result.update(kind="binary")
             return result
         result.update(source=source, language=LANG.get(ext, ext or "text"), lines=source.count("\n")+1,
                       encoding=encoding, truncated=truncated, digest=digest(data),
@@ -142,8 +139,8 @@ def preview(path: Path, root=None, allow_edit=True, revision=1):
     except Exception as error:
         # 格式解析库的异常类型各异，坏文件不应终止插件。
         result["warning"] = f"无法完整解析 · {error}"
-        if "source" not in result:
-            result.update(binary(path))
+        if "source" not in result and result["kind"] != "html":
+            result.update(kind="binary")
     return result
 
 

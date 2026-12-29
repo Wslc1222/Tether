@@ -153,6 +153,10 @@ fn main() {
                 plugin_webview::tests::visible_plugin_textarea_accepts_click_then_returns_focus,
             ),
             (
+                "html_preview_sandbox",
+                plugin_webview::tests::html_preview_sandbox,
+            ),
+            (
                 "preview_reparents_without_reload_and_streams_ranges",
                 plugin_webview::tests::preview_reparents_without_reload_and_streams_ranges,
             ),

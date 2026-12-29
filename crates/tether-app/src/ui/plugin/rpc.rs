@@ -91,6 +91,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         let AppCall {
+            scope,
             plugin,
             method,
             params,
@@ -197,16 +198,19 @@ impl TetherWindow {
             return;
         }
         let result = (|| {
+            if scope.as_ref().is_some_and(|s| s.strong_count() == 0) {
+                return Err(RpcError::new("forbidden", "视图授权已失效"));
+            }
             match method.as_str() {
                 "app.get_state" => {
                     let mut state = json!(self.plugin_app_state(cx));
                     state["motion_mode"] =
                         json!(PluginMotionMode::from_reduced(cx.reduce_motion()));
                     state["reduce_motion"] = json!(cx.reduce_motion());
-                    state["command_tabs"] = Value::Array(self.plugins.command_tabs.iter().map(|tab| json!({
+                    state["command_tabs"] = Value::Array(self.plugins.tabs(&self.view).items.iter().map(|tab| json!({
                         "plugin_id": tab.plugin_id,
                         "title": tab.title,
-                        "active": self.view == View::Command && self.plugins.active_command_tab.as_ref() == Some(&tab.plugin_id),
+                        "active": self.plugins.tabs(&self.view).active.as_ref() == Some(&tab.plugin_id),
                     })).collect());
                     state["right_panel"] = json!({
                         "open": self.plugin_panel_visible(window),
@@ -505,11 +509,22 @@ impl TetherWindow {
                 }
                 "app.open_url" => cx.open_url(plugin_open_url(string("url")?)?.as_str()),
                 #[cfg(target_os = "macos")]
+                "webview.grant_html_preview" => {
+                    return self.plugin_webview.borrow_mut().grant_html(
+                        &plugin,
+                        std::path::Path::new(string("path")?),
+                        params["draft_content"].as_str(),
+                        params["workspace"] == true,
+                        scope,
+                    );
+                }
+                #[cfg(target_os = "macos")]
                 "webview.grant_file_url" => {
-                    return self
-                        .plugin_webview
-                        .borrow_mut()
-                        .grant_file(&plugin, std::path::Path::new(string("path")?));
+                    return self.plugin_webview.borrow_mut().grant_scoped_file(
+                        &plugin,
+                        std::path::Path::new(string("path")?),
+                        scope,
+                    );
                 }
                 #[cfg(target_os = "macos")]
                 "webview.revoke_file_url" => {
@@ -531,7 +546,10 @@ impl TetherWindow {
                     return Ok(json!({"ok":true}));
                 }
                 #[cfg(not(target_os = "macos"))]
-                "app.quick_look" | "webview.grant_file_url" | "webview.revoke_file_url" => {
+                "app.quick_look"
+                | "webview.grant_html_preview"
+                | "webview.grant_file_url"
+                | "webview.revoke_file_url" => {
                     return Err(RpcError::unavailable("当前系统不支持原生文件预览"));
                 }
                 "app.open_path" => cx.open_with_system(std::path::Path::new(string("path")?)),
@@ -573,11 +591,11 @@ impl TetherWindow {
             .ok_or_else(|| RpcError::unavailable("插件不可用"))?;
         let manifest = &card.snapshot.manifest;
         let progressive = matches!(command, SurfaceCommand::Set(_));
-        let active_tab = self.view == View::Command
-            && self.plugins.active_command_tab.as_deref() == Some(plugin);
+        let active_tab = self.plugins.tabs(&self.view).active.as_deref() == Some(plugin);
         let return_view = self
             .plugins
-            .command_tabs
+            .tabs(&self.view)
+            .items
             .iter()
             .find(|tab| tab.plugin_id == plugin)
             .filter(|_| active_tab)
@@ -622,12 +640,8 @@ impl TetherWindow {
         };
         // 从来源视图升格的前台标签已绑定入口。两个收回接口都可以沿用它，
         // 即使同一插件还有其他支持 Panel 的入口，也不会选到其他面板。
-        if request.open
-            && request.mode == Some(Panel)
-            && request.entry_id.is_none()
-            && return_view.is_some()
-        {
-            request.entry_id = self.plugins.right.tab_entries.get(plugin).cloned();
+        if request.open && request.mode == Some(Panel) && request.entry_id.is_none() && active_tab {
+            request.entry_id = self.plugins.tabs(&self.view).entries.get(plugin).cloned();
         }
         let entry =
             if progressive
@@ -697,7 +711,11 @@ impl TetherWindow {
                 RpcError::new("forbidden", "插件未声明对应槽位")
             });
         }
-        let same = previous.is_some_and(|s| s.mode == mode && s.entry_id == request.entry_id);
+        let same = if slot == PluginSlot::CommandTab && active_tab {
+            self.plugins.tabs(&self.view).entries.get(plugin) == request.entry_id.as_ref()
+        } else {
+            previous.is_some_and(|s| s.mode == mode && s.entry_id == request.entry_id)
+        };
         if progressive && (!request.open && !same) {
             return Ok(());
         }
@@ -743,6 +761,16 @@ impl TetherWindow {
             self.promoted_modal = Some(source);
             return Ok(());
         }
+        let target = if (progressive
+            || tab
+                .as_ref()
+                .is_some_and(|p| p.target_view == Some(tether_plugins::TabTargetView::Current)))
+            && self.plugins.accepts_tabs(&self.view)
+        {
+            self.view.clone()
+        } else {
+            View::Command
+        };
         let title = manifest.name.clone();
         let icon = manifest.icon.clone();
         let entry_id = request.entry_id;
@@ -761,20 +789,25 @@ impl TetherWindow {
         }
         if request.open && mode != Tab && !system && (mode == Panel || migrate) {
             if let Some(destination) = self.take_tab_return_view(plugin) {
-                self.plugins.active_command_tab = None;
+                self.plugins.tabs_mut(&self.view).active = None;
                 if migrate {
-                    self.plugins.right.tab_entries.remove(plugin);
+                    self.plugins.tabs_mut(&self.view).entries.remove(plugin);
                     self.plugins
-                        .command_tabs
+                        .tabs_mut(&self.view)
+                        .items
                         .retain(|tab| tab.plugin_id != plugin);
                 }
                 self.change_view(destination, window, cx);
-            }
-            if migrate && self.plugins.active_command_tab.as_deref() == Some(plugin) {
+            } else if migrate && self.plugins.tabs(&self.view).active.as_deref() == Some(plugin) {
+                if matches!(self.view, View::Plugin(_)) {
+                    let tabs = self.plugins.tabs_mut(&self.view);
+                    tabs.items.retain(|t| t.plugin_id != plugin);
+                    tabs.entries.remove(plugin);
+                }
                 if mode == Card && active_tab {
                     self.activate_command_tab(None, window, cx);
                 } else {
-                    self.plugins.active_command_tab = None;
+                    self.plugins.tabs_mut(&self.view).active = None;
                 }
             }
         }
@@ -829,30 +862,45 @@ impl TetherWindow {
                     badge: tab.as_ref().and_then(|t| t.badge.clone()),
                     badge_tone: tab.and_then(|t| t.badge_tone),
                 };
-                if let Some(old) = self
-                    .plugins
-                    .command_tabs
-                    .iter_mut()
-                    .find(|item| item.plugin_id == plugin)
-                {
+                let tabs = self.plugins.tabs_mut(&target);
+                if let Some(old) = tabs.items.iter_mut().find(|item| item.plugin_id == plugin) {
                     if !progressive {
-                        if !focus || self.plugins.right.tab_entries.contains_key(plugin) {
+                        if !focus || tabs.entries.contains_key(plugin) {
                             next.return_view = old.return_view.take();
                         }
                         *old = next;
                     }
                 } else {
-                    self.plugins.command_tabs.push(next);
+                    tabs.items.push(next);
                 }
                 if let Some(entry) = entry_id {
-                    self.plugins.right.tab_entries.insert(plugin.into(), entry);
+                    tabs.entries.insert(plugin.into(), entry);
                 }
                 if focus {
-                    self.activate_command_tab(Some(plugin), window, cx);
+                    if target != self.view {
+                        if matches!(self.view, View::Plugin(_)) {
+                            if let Some(item) =
+                                tabs.items.iter_mut().find(|t| t.plugin_id == plugin)
+                            {
+                                item.return_view = Some(self.view.clone());
+                            }
+                        }
+                        tabs.active = Some(plugin.into());
+                        self.set_view(target, window, cx);
+                    } else {
+                        self.activate_command_tab(Some(plugin), window, cx);
+                    }
                 }
                 cx.notify();
             }
-            Tab => self.close_command_tab(plugin, window, cx),
+            Tab if target == self.view => self.close_command_tab(plugin, window, cx),
+            Tab => {
+                let tabs = self.plugins.tabs_mut(&target);
+                tabs.entries.remove(plugin);
+                tabs.items.retain(|t| t.plugin_id != plugin);
+                tabs.active.take_if(|id| id == plugin);
+                cx.notify();
+            }
             Panel => {
                 let owns = self
                     .plugins

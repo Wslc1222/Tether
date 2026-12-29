@@ -66,7 +66,7 @@ entry = "dist/index.html"
 - 可选 `webview.slots` 取顶层 `slots` 中的 `main_view`、`command_tab`、`right_panel`，不得重复，省略或空数组等同于 `["main_view"]`。仅网页包含 `main_view` 时需要 `target = "main_view"` 的 `entries.rail`。`webview.entry` 是以 `/` 分隔的插件目录相对路径，禁止绝对路径、`..` 段和 NUL。扩展名为 `.html` 或 `.htm`，忽略大小写。宿主校验真实路径严格位于插件目录内并指向常规文件。ZIP 可携带前端文件，继续沿用越界路径和符号链接拒绝规则。
 - 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `bots`。声明执行器、MCP、文件处理器、富内容、托管 Bot、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的任一槽位调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
 - 桌面对接复用单一原生 `WKWebView`，通过 `tether-plugin://<插件 ID>/<路径>` 加载同一插件目录内的资源，使用严格的本地 CSP。同页在槽位间移动保留页面状态，选中同插件的网页标签或主视图时收起共享网页的右栏，打开右栏时共享网页的标签退到后台。离开可见槽位后停止 WebView 事件投递并在闲置时回收实例。WebContent 终止时仅重建插件 WebView。
-- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`bots.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_events`、`mcp.emit_event`、`mcp.register_resources`、`mcp.tool_progress`、`ui.set_session_notifications`、`ui.render`、`webview.grant_file_url`、`webview.revoke_file_url`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
+- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`bots.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_events`、`mcp.emit_event`、`mcp.register_resources`、`mcp.tool_progress`、`ui.set_session_notifications`、`ui.render`、`webview.grant_html_preview`、`webview.grant_file_url`、`webview.revoke_file_url`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
 - `PluginHost::set_active_webview(Some(id))` 激活已启用且声明 `[webview]` 的插件，并从清单 `subscribe` 初始化订阅。传 `None` 清空活跃状态。活跃 WebView 的 `events.subscribe` 仅替换自身订阅，子进程订阅独立维护。`PluginHost::subscribe_webview_events` 提供带 `plugin_id` 的事件。`app.changed`、本插件的 `settings.updated` 和 `ui.slot_state` 始终发送给相应的活跃 WebView，其余主题事件按订阅匹配。
 
 | 方向 | 请求及结果 |
@@ -76,11 +76,15 @@ entry = "dist/index.html"
 
 `payload` 为任意 JSON 值，包括 null。`webview.message` 由请求直接触发，独立于主题订阅。
 
-仅声明 WebView 的插件子进程能调用 `webview.grant_file_url({path})` 和 `webview.revoke_file_url({url?})`，页面直接调用返回 `forbidden`。授权返回 `GrantFileUrlResult`（`{url,mime_type,size}`）。URL 为 `tether-plugin://<plugin_id>/_file/<UUID v4>`，只读 GET / HEAD。GET 支持单段 Range（bytes 单位忽略大小写，偏移量仅接受 ASCII 十进制数字，成功 206，范围无效为 416），HEAD 忽略 Range 并返回完整文件的响应头。每插件保留最近 256 个句柄，撤销指定 URL 或省略 URL 全部撤销（显式 null 被拒绝），成功返回 `{ok:true}`，停用、重启及页面回收时失效。禁止将文件 URL 作为桥接主页面。HTML 使用无同源权限的沙箱 iframe。三个文件 RPC 均拒绝未声明的参数。
+仅声明 WebView 的插件子进程能调用 `webview.grant_file_url({path})` 和 `webview.revoke_file_url({url?})`，页面直接调用返回 `forbidden`。授权返回 `GrantFileUrlResult`（`{url,mime_type,size}`）。URL 为 `tether-plugin://<plugin_id>/_file/<UUID v4>`，只读 GET / HEAD。GET 支持单段 Range（bytes 单位忽略大小写，偏移量仅接受 ASCII 十进制数字，成功 206，范围无效为 416），HEAD 忽略 Range 并返回完整文件的响应头。每插件保留最近 256 个句柄，撤销指定 URL 或省略 URL 全部撤销（显式 null 被拒绝），成功返回 `{ok:true}`，停用、重启及页面回收时失效。禁止将文件 URL 作为桥接主页面。HTML 使用无同源权限的沙箱 iframe。文件 RPC 均拒绝未声明的参数。
+
+`webview.grant_html_preview({path,draft_content?})` 仅供声明 `[webview]` 的插件子进程在桌面调用。页面调用或无能力时返回 `forbidden`，远端来源或来源未知且仅远端挂载时返回 `unavailable`。要求已授权的 .htm/.html 常规文件，返回 `GrantHtmlPreviewResult`（`{url,mime_type,size}`，size 为注入前字节数）。把 `tether-plugin://<plugin_id>/_html/<UUID v4>/index.html` 赋给 `<iframe sandbox="allow-scripts">` 的 src，禁止 allow-same-origin。宿主分片读取磁盘文档。传入 UTF-8 字符串 draft_content 时预览内存草稿，不落盘。更新时申请新句柄，切换 iframe 后用 `webview.revoke_file_url({url})` 撤销旧句柄。两类句柄共用数量和回收规则。WebView 向子进程发消息时记录来源，子进程通过 webview.post_message 回传含 HTML 句柄的载荷时仅投递给桌面。
+
+子文档独立 CSP 允许内联脚本与样式、Tailwind、Google Fonts、cdnjs、jsdelivr、unpkg、esm.sh 等内嵌 HTML 白名单，图片支持 data: 和 blob:。禁用 connect、表单和同源访问。工作区内只允许同一 URL 前缀下相对文档目录的 CSS、JS、图片和字体，拒绝父目录和越界链接。工作区外不加载任何本地邻接资源。文档只可导航到子框架，静态资源不能作为导航目标。插件主页面 CSP 不变。普通文件 URL 仍将 HTML、JS、CSS 降为纯文本。
 
 macOS 预览 PDF 时可在已授权的 PDF URL 后追加 `?page=N` 发起 GET（页码从 1 开始）。未指定 `page` 时按原文件响应。指定时只接受单个正整数，空值、零、负数、非数字、溢出和越界均返回 422，不回退为原始 PDF。宿主通过 CoreGraphics 从授权句柄按页绘制，返回最长边 2048 像素的 PNG，`X-PDF-Pages` 响应头为总页数。最多同时绘制两页，等待队列最多 8 项，已取消请求在绘制前跳过。队列满或无法绘制时返回 422。若已解析出文档总页数，失败响应仍通过 `X-PDF-Pages` 返回总页数，便于跳过损坏页。未能解析总页数时可重试或使用系统快速查看。
 
-`app.quick_look({path})` 由桌面调用 macOS QLPreviewPanel，成功返回 `{ok:true}`，不支持返回 `unavailable`。与文件授权共用路径规则。只接受不含父目录段的绝对普通文件，真实路径须位于已注册工作区内、属于宿主最近交给该插件的 256 个文件之一，或为这些文件所在目录树内的图片。
+`app.quick_look({path})` 由桌面调用 macOS QLPreviewPanel，成功返回 `{ok:true}`，不支持返回 `unavailable`。与文件授权共用路径规则。只接受不含父目录段的绝对普通文件，真实路径须位于已注册工作区内、属于宿主最近交给该插件的 256 个文件之一，为这些文件所在目录树内的图片，或属于当前视图已验证的 artifact_paths。
 
 桌面宿主在页面脚本执行前注入 `window.tether`。
 
@@ -111,7 +115,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `plugins.respond_dialog({request_id,submitted,values?,surface_id?})` | 回复当前调用方和视口的待处理表单。values 是对象，默认 `{}`。成功返回 `{ok:true}`，归属不符、已经处理或过期返回 `not_found`。 |
 | `plugins.release_surface({surface_id})` | 撤销该视口的槽位、WebView、动作来源和面板状态，取消所有待处理表单。允许单向事件或 RPC，返回 `{ok:true}`。 |
 | `plugins.set_context({active_workspace_id?,active_session_id?})` | 省略保留原值，null 清除，字符串替换。变更通过 app.changed 同步，后续桌面上下文更新也会覆盖共享值。返回 `{ok:true}`。 |
-| `plugins.read_local_image({plugin_id,path})` | 返回 `{mime_type,data_base64,filename}`。允许该插件数据、缓存或已授权工作区目录内的文件。目录外仅允许当前视图显式引用的绝对文件路径，包括 `image.path`、`chat_message.images[].path`、`chat_message.blocks[kind=images].items[].path`、`avatar.src`、`chat_message.sender.avatar_src` 与 `textarea` / `chat_composer` 的 `completions[].items[].avatar_src`。越界符号链接和越界相对路径不能获得授权。相对路径按当前工作区解析。规范化后校验，限 10 MiB 内的 PNG、JPEG、WebP、GIF、BMP、SVG 常规文件，越界返回 forbidden。 |
+| `plugins.read_local_image({plugin_id,path})` | 返回 `{mime_type,data_base64,filename}`。允许该插件数据、缓存或已授权工作区目录内的文件。目录外允许当前 view_scope 的已验证产物、所列会话登记的 Prompt.images，以及当前视图显式引用的绝对文件路径，包括 `image.path`、`chat_message.images[].path`、`chat_message.blocks[kind=images].items[].path`、`avatar.src`、`chat_message.sender.avatar_src` 与 `textarea` / `chat_composer` 的 `completions[].items[].avatar_src`。越界符号链接和越界相对路径不能获得授权。相对路径按当前工作区解析。规范化后校验，限 10 MiB 内的 PNG、JPEG、WebP、GIF、BMP、SVG 常规文件，越界返回 forbidden。 |
 | `plugins.webview_init({plugin_id})` | 对应 WebView 初始化载荷。远端初始化及 settings.updated 均删除 secret 设置键。 |
 | `plugins.webview_activate({plugin_id,surface_id?})` | 激活已启用且声明 webview 的插件，从清单初始化订阅。plugin_id 为 null 时注销。返回 `{active_plugin_id}`。 |
 | `plugins.webview_rpc({plugin_id,method,params?,surface_id?})` | 复用 WebView RPC，返回内层结果。events.subscribe 只替换该远程视口的订阅。禁止转发 app.secrets_* 与 plugins.*。 |
@@ -184,7 +188,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
-清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `appearance`、`motion`、`focus`、`updates` 和 `plugins` 外的主题。初始化快照独立于订阅。
+清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `appearance`、`motion`、`focus`、`view_scope`、`updates` 和 `plugins` 外的主题。初始化快照独立于订阅。
 
 | 主题 | 推送事件 |
 | --- | --- |
@@ -314,6 +318,12 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - 会话完成、失败、等待回答、等待确认仍遵循原有提醒开关与可见性规则。宿主按插件 ID 字典序遍历已启用、运行中且声明能力的插件。会话或请求不匹配时继续查找。首个匹配项决定是否发送及点击动作，静默时也立即结束匹配。发送时若提供 `subtitle` 则替换副标题，其余文案不变。未命中时点击打开原会话。
 - 点击使用发送时保存的插件、动作和 payload，冷启动等待首次目录同步。目标仍启用、运行且声明能力时按上述 notification 来源派发，无需等待路由重新上报。插件缺失、停用、退出、撤销声明、后台不可用或派发失败时打开原会话，原会话已删除时显示提示。派发成功仅表示动作已入队。
 
+## 视图作用域
+
+- 声明 main_view 的插件用 `app.set_view_scope({scope_id?,workspace_id?,session_ids?,artifact_paths?})` 完整替换自己的作用域，返回 `{ok:true}`。空对象清空。仅保留存在且与指定工作区一致的会话。任何插件或 WebView 使用 `app.get_view_scope({})` 获取当前 `{view,scope_id,workspace_id,session_ids,artifact_paths}`。两个单值 ID 可为 null，列表默认空。显式订阅 `view_scope` 后，有效快照变化时收到 `app.view_scope_changed`，params 直接是新快照。
+- 指挥台 view 为 command，scope_id 为当前会话 ID，session_ids 仅含当前会话。无会话时分别为 null 和空数组。插件主视图 view 为 `plugin:<id>`，辅助标签不改变这个值。群聊按 `topic:<topic_id>` 合并该话题历史和执行会话，按最新顺序上报最多 256 个去重的持久图片路径。
+- artifact_paths 仅保留规范绝对常规文件，来源限已注册工作区、所列会话持久化的 Prompt.images、上报方 data_dir。正文路径没有授权效力。当前作用域还可按需核验所列会话的 Prompt.images 原路径，不要求将这些路径重新广播。当前作用域为两个文件授权 RPC、app.quick_look、plugins.read_local_image 提供额外的单文件权限。切换作用域后旧临时授权失效，返回原视图可查询其最近上报并重新申请。删除会话或工作区时清理关联数据，停用、退出或重启清空上报。FocusContext、FileContext 和 PluginRemoteSummary.view_context 均不携带作用域产物。
+
 ## 业务焦点
 
 `FocusContext` 为 `{view,workspace_id,session_id,runner_ids}`。workspace_id 和 session_id 可为 null，执行器列表缺省为空数组。业务焦点与键盘焦点分离，搜索、输入、临时检视器、浮卡和弹窗不改变业务焦点。保留 `PluginAppState` 及 `app.changed` 的原有含义和字段。
@@ -394,7 +404,9 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 仅声明 `right_panel` 的插件可设置清单顶层整数 `right_panel_width`，范围 280 到 720px，缺省 280px。右侧面板贴齐窗口右缘，和窗口等高。左边缘可拖拽调宽，宿主在运行期间按插件记忆宽度，窗口较窄时限制实际宽度。声明了该槽位的插件的顶栏 `action` 按钮也计入面板触发区。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
-声明 `command_tab` 的插件可调用 `ui.set_command_tab({open, title?, icon?, badge?, badge_tone?, focus?})`。未声明时返回 `forbidden`。每个插件在指挥台会话标签后可打开一个铺满主区的标签页，默认由声明式 UI 呈现；如由同一 WebView 独占标签页和右侧面板，显式切换时会同时收起原槽位，后台标签可再次激活。`open: true` 打开或更新，标题默认插件名，图标用宿主图标名，角标为字符串，颜色沿用 `tab_strip`。`focus` 默认 true，切至指挥台并激活该页，false 只更新标签。`open: false` 或点击关闭按钮移除标签。从插件主视图放大到全宽标签时，桌面内部记住来源。关闭活动标签或从该标签缩回右栏时，自动回到仍已启用的来源主视图。关闭后台标签不改变当前视图，主动选择会话或从指挥台重新聚焦该标签会清除旧来源，`focus: false` 只更新标签信息并保留有效来源。可见性变化沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 `command_tabs` 按打开顺序返回 `{plugin_id,title,active}` 数组。
+声明 `command_tab` 的插件可调用 `ui.set_command_tab({open,title?,icon?,badge?,badge_tone?,focus?,target_view?})`。未声明时返回 `forbidden`。target_view 默认 command，保持指挥台打开与返回来源行为。current 优先使用当前支持辅助标签的视图，否则回退指挥台。open 为 true 打开或更新，标题默认插件名，图标用宿主图标名，角标颜色沿用 tab_strip。focus 默认 true，false 只更新标签。open 为 false 移除目标视图的标签，关闭后台标签不切换视图或活动标签。
+
+指挥台和声明 `entries.rail.context_actions = true` 的插件主视图各自保存标签、顺序和激活状态。宿主升格与 `ui.set_surface({mode:"tab",open:true})` 优先在当前支持的视图打开，modal_full 仍优先原地弹窗。宿主将辅助标签追加在 main_header 首个 tab_strip 后，缺省时在工具区左侧显示紧凑标签条。辅助标签操作不触发插件话题事件，选中原话题先退出辅助页。激活时挂载 command_tab，收起业务浮卡与同插件共享网页右栏。可见性沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 command_tabs 仅返回当前视图的 `{plugin_id,title,active}` 数组，远端各 surface_id 独立。
 
 `diff_editor` 为原生文本对比控件。必填 `path`（非空路径，只用于标识和语言推断）、`original` 和 `modified`（可为空的字符串）。可选 `key`、`language`、`revision`（非负整数）、`mode`（默认 `split`）、`read_only`（默认 false）、`soft_wrap`（默认 false）、`grow`（默认 true）。双栏左侧只读，右侧编辑，空白行用于对齐。`unified` 仅展示可编辑全文，删除处在行号旁提示。只读且修改后为空的删除文件显示标红原文。同一插件在不同槽位使用相同 `key` 时共享编辑器，跨槽位移动和切换模式保留本地编辑、光标、滚动位置及撤销历史。同帧同时展示时，第二个槽位使用独立实例。未指定 `key` 的控件只在当前槽位按节点位置复用。
 
@@ -444,7 +456,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 宽窗首次进入视图或恢复停靠条件时，宿主从满足业务焦点和宽度要求的动作中自动展开一张业务浮卡，并派发一次对应的 `ui.action`。优先恢复当前视图最近打开的动作，其次选择该插件主视图的私有浮卡，同优先级按插件 ID 和清单顺序选择。已有浮卡、右侧面板、插件弹窗或表单可见时暂停自动展开。
 
-指挥台激活任一插件 `command_tab` 时收起业务浮卡。活动插件标签页期间，跨视图返回指挥台或窗口拉宽均不自动恢复、展开或停靠业务浮卡，适用于同插件和其他插件。切回普通会话后恢复原自动停靠策略。系统浮卡仍独立控制。
+支持辅助标签的视图激活任一插件 `command_tab` 时收起业务浮卡。活动插件标签页期间，跨视图返回或窗口拉宽均不自动恢复、展开或停靠业务浮卡，适用于同插件和其他插件。切回普通会话或原主视图后恢复原自动停靠策略。系统浮卡仍独立控制。
 
 指挥台活动标签绑定的浮卡入口显式支持 `card` 时，再次点击同一高亮顶栏图标或调用 `ui.set_surface({open:true,mode:"card",entry_id})` 会退出活动标签并打开该入口的浮卡。由插件主视图升格时沿用原有来源返回规则。标签底部保留该插件匹配入口的状态胶囊和带 `popover_trigger: true` 的自定义胶囊，后者仍由插件响应动作并调用 `ui.set_popover` 或 `ui.set_surface`。
 
@@ -452,7 +464,7 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 
 显式声明 surfaces 的业务浮卡通过底部把手下拉，优先展开 panel，缺少 panel 时直达 tab。panel 上拉回缩到 card。没有对应目标时隐藏把手。松手阈值为 56px，双击也可切换。每次切换都会重新检查入口资格。
 
-支持升格到 tab 的右侧面板左边缘拉过宽度上限 64px 后松手，默认打开指挥台标签并按原规则记录来源。modal_full 入口优先按上述原地全屏规则处理。其余非指挥台视图中的 Inspector 若声明了 `modal` 且 `command_tab` 未由 WebView 独占，松手后保留当前视图，收起 Inspector 并恢复有效的底层持久辅栏，在当前视图打开 `modal(full)`。插件通过 `ui.slot_state` 接收弹窗可见性，沿用原文档与草稿，不会收到新的 tab 升格通知。
+支持升格到 tab 的右侧面板左边缘拉过宽度上限 64px 后松手，优先按 modal_full 规则打开原地全屏弹窗，否则在支持辅助标签的当前视图打开标签。其余视图中的 Inspector 若声明了 `modal` 且 `command_tab` 未由 WebView 独占，松手后保留当前视图，收起 Inspector 并恢复有效的底层持久辅栏，在当前视图打开 `modal(full)`。插件通过 `ui.slot_state` 接收弹窗可见性，沿用原文档与草稿，不会收到新的 tab 升格通知。
 
 顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
 
@@ -502,10 +514,10 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `textarea.completions` 接收触发组数组。每组包含 `trigger`、可选 `title` 和 `items`。候选包含待插入的 `value`、显示用的 `label`，以及可选的 `detail`、`badge` 和 `tone`。输入框聚焦、无选区且输入法未在组字时，光标前以行首或空白字符分隔的触发词可打开候选。候选浮层贴在输入框上方，上方放不下一项时可贴在下方。候选按 `value`、`label`、`detail` 进行不区分大小写的匹配，完整匹配和前缀匹配优先于模糊匹配。
 - 候选打开时，上下方向键移动选中项，Escape 关闭本次补全。Enter、Tab 或点击接受候选，将光标所在词原位替换为 `trigger` 和 `value`，并在文本末尾自动补一个空格。用于接受候选的 Enter 由补全处理，不会提交输入框。输入变化仍遵循 `emit_on_change`。
 - `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都可同步声明值。两者保持相同时保留本地编辑。启用 `emit_on_change` 时只上报已上屏文本。同一 `revision` 内，变化后的声明值如果匹配最近尚未确认的编辑事件，宿主会确认该事件及此前的事件并保留当前编辑、光标和组字。插件主动设置曾上报过的值时应递增 `revision`，以明确覆盖本地编辑。提交后递增 `revision` 并声明 `value: ""` 可清空编辑器，即使上一次声明值也是空字符串。
-- `button.include_input_keys` 接收键名数组。数组非空时，点击会按 `key` 优先读取同插件、同槽位当前渲染的 `input` 或 `textarea`，也可跨槽位读取同插件共享 `diff_editor` 可编辑侧的实时全文。覆盖保存时可用 `include_input_keys: ["workspace-diff-editor"]` 取得冲突后继续编辑的内容。未找到的键会被略过。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
+- `button.include_input_keys` 接收键名数组。数组非空时，点击会按 `key` 优先读取同插件、同槽位当前渲染的 `input` 或 `textarea`，也可跨槽位读取同插件共享 `diff_editor` 可编辑侧的实时全文。覆盖保存时可用 `include_input_keys: ["review-editor"]` 取得冲突后继续编辑的内容。未找到的键会被略过。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
 - `textarea.allow_images` 默认 `false`。启用后，聚焦时可用 Cmd+V 粘贴图片，也可拖入本地图片文件。输入框上方显示可删除的缩略图。每个输入框可附 6 张图片，单张最大 20 MiB。同一输入框带图提交后，保持 `action_id` 并更新 `revision`、回显空值表示确认该批附件，期间新追加的图片会保留。派发失败时撤销该批次的确认标记，草稿保留供重试。无待确认批次时更新 `revision`、切换动作并更新 `revision` 或禁用图片会清空附件。
 - `button.pick_images_for_key: "draft"` 打开系统文件选择器，选中的图片追加到同插件、同槽位中 `key: "draft"` 且允许图片的输入框。此按钮可省略 `action_id`。同时提供两字段时点击由宿主处理。
-- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。宿主输入框的 path 是临时路径，移除或清空草稿后可失效。含 data_base64 时只使用解码内容，按会话托管新副本。旧式路径仅借用，原件由提供方管理，删除会话时保留。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`plugins.dispatch_action`、`ui.render` 和 `ui.render_patch` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。超限请求返回 `payload_too_large`。为使宿主在丢弃超长行时仍能识别请求，发送方应把 id 和 method 放在大载荷之前。
+- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。宿主输入框的 path 是临时路径，移除或清空草稿后可失效。含 data_base64 时只使用解码内容，按会话托管新副本。旧式路径仅借用，原件由提供方管理，删除会话时保留。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`plugins.dispatch_action`、`ui.render`、`ui.render_patch` 和 `webview.grant_html_preview` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。超限请求返回 `payload_too_large`。为使宿主在丢弃超长行时仍能识别请求，发送方应把 id 和 method 放在大载荷之前。
 - Enter 提交有图片时发出 `{"value":"","trigger":"submit","images":[<图片对象>]}`，允许空文本。按钮采集有图片的输入框时发出 `{"inputs":{"draft":""},"input_images":{"draft":[<图片对象>]}}`。宿主只将有附件的键放进 `input_images`，无附件时省略该字段。原载荷中同名的 `input_images` 会被采集值替换，已有的 `images` 字段按原载荷透传。
 - `chat_composer` 复用指挥台输入框和行内控制卡。可选的 `surface` 默认为 `elevated`，设置为 `tinted` 后常驻当前主题重点色淡底，聚焦时边框过渡到重点色。必填 `input_key`、`value` 和 `action_id`，可选 `key` 定位整棵节点。按钮用 `input_key` 采集草稿和图片或打开图片选择器。`placeholder`、`rows`、`max_rows`、`submit_on_enter`、`emit_on_change`、`revision`、`completions`、`allow_images` 及动作载荷沿用 `textarea`。同一插件槽位内为各输入框使用不同的输入键，并在需要保留草稿的刷新中保持该键稳定。
 - `reply_to` 提供 `label`、`cancel_action_id` 和可选 `cancel_payload`。`queue` 提供 `title`、可选的头部 `resume` 动作与 `items`。队列项提供 `id`、`preview`、`remove_action_id`，可选 `target`、无符号 32 位整数 `image_count`、`paused_hint`、`resume` 和 `remove_payload`。`resume` 接收 `{label, action_id, payload?}`。

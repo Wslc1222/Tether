@@ -7,13 +7,17 @@
   <link rel="stylesheet" href="style.css">
   <script defer src="icons.js"></script>
   <script defer src="render.js"></script>
+  <script defer src="sidebar.js"></script>
+  <script defer src="diff.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
   <div class="fp-tree-backdrop" hidden></div>
   <aside hidden>
-    <div class="bar"><strong id="workspace"></strong><button id="hidden"></button><button id="collapse"></button></div>
+    <div id="sections" class="segment"></div>
+    <div class="bar"><strong id="workspace"></strong><button id="refresh"></button><button id="hidden"></button><button id="collapse"></button></div>
     <label id="lookup"><input type="search" id="search" placeholder="搜索工作区文件" aria-label="搜索工作区文件"></label>
+    <div id="index"></div>
     <nav></nav>
     <div id="opened"></div>
     <div id="split" role="separator" aria-label="调整目录宽度" aria-orientation="vertical" tabindex="0"></div>
@@ -22,15 +26,16 @@
     <header class="bar">
       <button id="tree"></button>
       <div id="tabs"></div>
-      <div id="changes" hidden>
-        <span class="dot"></span><span class="unsaved">未保存</span>
-        <button id="discard"></button><button class="primary" id="save">保存 <kbd>⌘S</kbd></button>
-      </div>
+      <div id="primary"></div>
+      <button id="expand"></button>
       <button id="close"></button>
     </header>
     <div class="bar" id="toolbar" hidden>
       <div id="tools"></div>
-      <div id="actions"></div>
+      <div id="changes" hidden>
+        <button id="discard"></button><button class="primary" id="save">保存 <kbd>⌘S</kbd></button>
+      </div>
+      <div id="secondary"><div id="actions"></div></div>
       <button id="more"></button>
     </div>
     <div id="menu" class="popup" hidden></div>

@@ -175,6 +175,7 @@ fn plugin_call(
         .update(visual, |view, window, cx| {
             view.handle_plugin_call(
                 AppCall {
+                    scope: None,
                     plugin: plugin.into(),
                     method: method.into(),
                     params,
@@ -186,6 +187,42 @@ fn plugin_call(
         })
         .unwrap();
     receive
+}
+
+fn review_fixture(root: &Path) {
+    let path = root.join("review-fixture");
+    fs::create_dir(&path).unwrap();
+    fs::write(
+        path.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="review-fixture"
+name="变更测试"
+version="1"
+entry="python3 -B main.py"
+slots=["popover","right_panel","command_tab","modal"]
+panel_header=false
+right_panel_width=480
+[[entries.header_actions]]
+id="toggle_diff"
+scope="context"
+requires=["workspace"]
+surfaces=["card","panel","tab"]
+icon="file-diff"
+label="变更"
+mode="popover"
+"#,
+    )
+    .unwrap();
+    fs::write(path.join("main.py"),r#"
+import json,sys
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown": break
+    if f.get("event")=="host.init":
+        for slot in ["popover","right_panel","command_tab"]:
+            print(json.dumps({"event":"ui.render","params":{"slot":slot,"root":{"kind":"text","value":"变更测试"}}}),flush=True)
+"#).unwrap();
 }
 
 fn start_panel_fixture(
@@ -4467,6 +4504,7 @@ sidebar_mode = "none"
                 view.update(cx, |view, cx| {
                     view.handle_plugin_call(
                         AppCall {
+                            scope: None,
                             plugin: "selectable-ui".into(),
                             method: "ui.set_modal".into(),
                             params: json!({"open": true}),
@@ -8279,9 +8317,13 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
     runtime
         .add_workspace(dir.path(), AccessMode::ReadOnly)
         .unwrap();
+    review_fixture(dir.path());
     let host = PluginHost::discover_in_with_settings(
         runtime.clone(),
-        [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        [
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins"),
+            dir.path().to_path_buf(),
+        ],
         PluginSettingsStore::new(
             dir.path().join("settings.json"),
             Arc::new(MemorySecretStore::default()),
@@ -8292,7 +8334,7 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
     snapshot.enabled = true;
     snapshot.state = PluginState::Running;
     snapshot.manifest.panel_header = false;
-    let mut plain = host.snapshot("workspace-diff").unwrap();
+    let mut plain = host.snapshot("review-fixture").unwrap();
     plain.state = PluginState::Running;
     plain.enabled = true;
     plain.manifest.entries.header_actions.clear();
@@ -8300,7 +8342,7 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
         scan: 1,
         plugins: BTreeMap::from([
             (id.into(), Arc::new(snapshot)),
-            ("workspace-diff".into(), Arc::new(plain.clone())),
+            ("review-fixture".into(), Arc::new(plain.clone())),
         ]),
         ..Default::default()
     };
@@ -8468,7 +8510,7 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
         plugin_call(
             handle,
             &mut visual,
-            "workspace-diff",
+            "review-fixture",
             "ui.set_right_panel",
             json!({"open":true,"role":"inspector"}),
         )
@@ -8681,7 +8723,7 @@ slots=["main_view","command_tab","right_panel"]
                     .has_grant("triple", grant["url"].as_str().unwrap()));
                 assert_eq!(view.plugin_panel_open, slot == PluginSlot::RightPanel);
                 assert_eq!(
-                    view.plugins.active_command_tab.is_some(),
+                    view.plugins.tabs(&view.view).active.is_some(),
                     slot == PluginSlot::CommandTab
                 );
             })
@@ -9158,10 +9200,11 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
             click(&mut visual, "plugin-tab:session:empty");
             handle
                 .read_with(&visual, |v, _| {
-                    assert!(v.plugins.active_command_tab.is_none());
+                    assert!(v.plugins.tabs(&v.view).active.is_none());
                     assert!(v
                         .plugins
-                        .command_tabs
+                        .tabs(&v.view)
+                        .items
                         .iter()
                         .all(|tab| tab.return_view.is_none()));
                 })
@@ -10366,33 +10409,40 @@ for line in sys.stdin:
     draw(&mut visual);
     assert!(visual.debug_bounds("edge-hint").is_some());
     visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
-    wait_for_plugin_text(&mut visual, "mounted:modal");
+    wait_for_plugin_text(&mut visual, "mounted:command_tab");
     let full = state(&mut visual);
     assert_eq!(full["active_view"], "plugin:room");
-    assert_eq!(full["command_tabs"], json!([]));
-    assert_eq!(full["modal"]["plugin_id"], "review");
-    assert_eq!(full["modal"]["size"], "full");
-    assert!(full["popover"].is_null());
+    assert_eq!(full["command_tabs"][0]["plugin_id"], "review");
+    assert_eq!(full["command_tabs"][0]["active"], true);
+    assert!(full["modal"].is_null() && full["popover"].is_null());
     assert_eq!(full["right_panel"]["plugin_id"], "room");
-    visual.simulate_keystrokes("escape");
+    rpc(
+        &mut visual,
+        "legacy",
+        "ui.set_command_tab",
+        json!({"open":true,"target_view":"current","focus":false}),
+    );
     draw(&mut visual);
-    let restored = state(&mut visual);
-    assert!(restored["modal"].is_null() && restored["popover"].is_null());
-    assert_eq!(restored["active_view"], "plugin:room");
-    assert_eq!(restored["right_panel"]["plugin_id"], "room");
-    assert_eq!(restored["right_panel"]["open"], true);
-
-    // 显式 tab 请求仍切到指挥台。此时不能恢复之前保留的同插件业务浮卡。
+    let legacy = visual.debug_bounds("plugin-tab:aux:legacy").unwrap();
+    visual.simulate_mouse_move(legacy.center(), None, Default::default());
+    click(&mut visual, "plugin-tab-close:aux:legacy");
+    assert_eq!(state(&mut visual)["command_tabs"], full["command_tabs"]);
+    // 默认目标仍是指挥台，关闭指挥台标签不影响主视图自己的标签。
     rpc(
         &mut visual,
         "review",
-        "ui.set_surface",
-        json!({"open":true,"mode":"tab"}),
+        "ui.set_command_tab",
+        json!({"open":true}),
     );
     draw(&mut visual);
     assert_eq!(state(&mut visual)["active_view"], "command");
-    assert_eq!(state(&mut visual)["right_surface"]["mode"], "tab");
     assert!(state(&mut visual)["popover"].is_null());
+    click(&mut visual, "plugin-tab-close:review");
+    assert_eq!(state(&mut visual)["active_view"], "plugin:room");
+    assert_eq!(state(&mut visual)["command_tabs"], full["command_tabs"]);
+    click(&mut visual, "plugin-tab-close:aux:review");
+    assert_eq!(state(&mut visual)["command_tabs"], json!([]));
+    switch(&mut visual, View::Command);
     for id in ["legacy", "review"] {
         handle
             .update(&mut visual, |v, w, cx| v.activate_command_tab(None, w, cx))
@@ -10415,10 +10465,6 @@ fn narrow_diff_panel_keeps_dirty_actions_and_line_counts_on_one_row(cx: &mut Tes
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("sample");
     fs::create_dir(&dir).unwrap();
-    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/workspace-diff");
-    for file in ["main.py", "ui.py", "git_backend.py"] {
-        fs::copy(bundled.join(file), dir.join(file)).unwrap();
-    }
     fs::write(
         dir.join("plugin.toml"),
         r#"
@@ -10437,22 +10483,22 @@ right_panel_width=322
         dir.join("fixture.py"),
         r#"
 import json, sys
-from types import SimpleNamespace
-from main import WorkspaceDiff, PANEL, notify
-from git_backend import Change, Preview, RepoGroup
 for line in sys.stdin:
     event=json.loads(line).get("event")
     if event=="host.shutdown": break
     if event=="host.init":
-        p=WorkspaceDiff()
-        p.slot=PANEL
-        p.focus_view="command"
-        p.changes=[Change("long/directory/a.js","M",123,42)]
-        p.repositories={"":RepoGroup("","Review",SimpleNamespace(branch="feature"),p.changes)}
-        p.reset_document(Preview(p.changes[0].path,"before","after"))
-        p.dirty=True
-        p.render()
-        notify("ui.set_right_panel",open=True)
+        editor=dict(kind="diff_editor",key="change",path="long/directory/a.js",revision=1,
+                    original="before",modified="after",mode="unified",grow=True,
+                    save_action_id="save",change_action_id="edit")
+        bar=dict(kind="row",wrap=False,align="center",children=[
+            dict(kind="text",value="+123",tone="success",style="caption",max_lines=1),
+            dict(kind="text",value="−42",tone="danger",style="caption",max_lines=1),
+            dict(kind="spacer",size="flex"),
+            dict(kind="button",label="保存 ⌘S",size="xs",tone="primary",diff_action="save",diff_key="change"),
+            dict(kind="button",label="放弃",size="xs",icon="undo-2",diff_action="discard",diff_key="change")])
+        root=dict(kind="column",grow=True,children=[bar,editor])
+        print(json.dumps(dict(event="ui.render",params=dict(slot="right_panel",root=root))),flush=True)
+        print(json.dumps(dict(event="ui.set_right_panel",params=dict(open=True))),flush=True)
 "#,
     )
     .unwrap();
@@ -10565,9 +10611,11 @@ icon="search"
             serde_json::from_value(json!({"kind":"text","value":s.manifest.id})).unwrap(),
         );
     }
-    for slot in [PluginSlot::HeaderTools, PluginSlot::MainHeader] {
-        room.views.insert(slot,serde_json::from_value(json!({"kind":"row","children":[{"kind":"context_actions"},{"kind":"context_actions"}]})).unwrap());
-    }
+    room.views.insert(PluginSlot::HeaderTools,serde_json::from_value(json!({"kind":"row","children":[{"kind":"context_actions"},{"kind":"context_actions"}]})).unwrap());
+    room.views.insert(PluginSlot::MainHeader,serde_json::from_value(json!({
+        "kind":"tab_strip","key":"topics","items":[{"id":"room","label":"原话题"}],
+        "active_id":"room","select_action_id":"select","close_action_id":"close","reorder_action_id":"move"
+    })).unwrap());
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let handle = cx.open_window(size(px(1250.), px(690.)), |w, cx| {
@@ -10745,7 +10793,7 @@ icon="search"
             draw(&mut visual);
             assert_eq!(state(&mut visual)["right_surface"]["mode"], expected);
         }
-        // 从插件主视图升格，往返顶部会话标签后，两个收回接口和关闭都应返回来源。
+        // 同名话题和辅助标签分别处理，收回与关闭均留在原视图。
         for action in ["ui.set_surface", "ui.set_right_panel", "close"] {
             if action != "ui.set_surface" {
                 rpc(
@@ -10757,12 +10805,13 @@ icon="search"
                 .unwrap();
                 draw(&mut visual);
             }
-            assert_eq!(state(&mut visual)["active_view"], "command");
-            click(&mut visual, "plugin-tab:session:empty");
+            assert_eq!(state(&mut visual)["active_view"], "plugin:room");
             click(&mut visual, "plugin-tab:room");
+            assert_eq!(state(&mut visual)["command_tabs"][0]["active"], false);
+            click(&mut visual, "plugin-tab:aux:room");
             assert_eq!(state(&mut visual)["right_surface"]["mode"], "tab");
             if action == "close" {
-                click(&mut visual, "plugin-tab-close:room");
+                click(&mut visual, "plugin-tab-close:aux:room");
             } else {
                 let params = if action == "ui.set_surface" {
                     json!({"open":true,"mode":"panel"})
@@ -10823,14 +10872,17 @@ fn island_handles_restore_sidebar_and_reorder_equal_tabs_at_minimum_size(cx: &mu
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.bridge = BridgeState::with_test_bots(&bots.each_ref());
         for id in ["one", "two", "three"] {
-            view.plugins.command_tabs.push(super::CommandTab {
-                plugin_id: id.into(),
-                title: format!("标签页 {id}"),
-                return_view: None,
-                icon: None,
-                badge: None,
-                badge_tone: None,
-            });
+            view.plugins
+                .tabs_mut(&view.view)
+                .items
+                .push(super::CommandTab {
+                    plugin_id: id.into(),
+                    title: format!("标签页 {id}"),
+                    return_view: None,
+                    icon: None,
+                    badge: None,
+                    badge_tone: None,
+                });
         }
         view
     });
@@ -10925,23 +10977,21 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
     use tether_plugins::SurfaceMode::{Card, Panel, Tab};
     let root = tempfile::tempdir().unwrap();
     let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    for id in ["file-preview", "workspace-diff"] {
-        let dst = root.path().join(id);
-        fs::create_dir(&dst).unwrap();
-        for entry in fs::read_dir(bundled.join(id)).unwrap() {
-            let path = entry.unwrap().path();
-            if matches!(
-                path.extension().and_then(|ext| ext.to_str()),
-                Some("py" | "toml")
-            ) {
-                fs::copy(&path, dst.join(path.file_name().unwrap())).unwrap();
-            }
+    review_fixture(root.path());
+    let dst = root.path().join("file-preview");
+    fs::create_dir_all(dst.join("web")).unwrap();
+    for entry in fs::read_dir(bundled.join("file-preview")).unwrap() {
+        let path = entry.unwrap().path();
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("py" | "toml")
+        ) {
+            fs::copy(&path, dst.join(path.file_name().unwrap())).unwrap();
         }
     }
-    fs::create_dir(root.path().join("file-preview/web")).unwrap();
     fs::copy(
         bundled.join("file-preview/web/index.html"),
-        root.path().join("file-preview/web/index.html"),
+        dst.join("web/index.html"),
     )
     .unwrap();
     let handle = start_panel_fixture(cx, root.path(), View::Command, px(930.));
@@ -10952,7 +11002,7 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
     wait_for_plugin_element(&mut visual, trigger);
     wait_for_plugin_element(
         &mut visual,
-        "plugin-header-action:workspace-diff:toggle_diff",
+        "plugin-header-action:review-fixture:toggle_diff",
     );
     let open = |v: &mut VisualTestContext, plugin, mode| {
         plugin_call(
@@ -10983,7 +11033,7 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
     for (mode, width) in [(Card, 930.), (Panel, 930.), (Panel, 1600.), (Card, 1600.)] {
         visual.simulate_resize(size(px(width), px(600.)));
         draw(&mut visual);
-        open(&mut visual, "workspace-diff", mode);
+        open(&mut visual, "review-fixture", mode);
         let position = visual.debug_bounds(trigger).unwrap().center();
         visual.simulate_mouse_down(position, MouseButton::Left, Default::default());
         handle
@@ -10991,7 +11041,7 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
                 let surface = view.right_surface().unwrap();
                 assert_eq!(
                     (surface.plugin_id.as_str(), surface.mode),
-                    ("workspace-diff", mode)
+                    ("review-fixture", mode)
                 );
             })
             .unwrap();
@@ -11002,10 +11052,11 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
             draw(&mut visual);
             let switched = handle
                 .read_with(&visual, |view, _| {
-                    assert!(view.plugins.active_command_tab.is_none());
+                    assert!(view.plugins.tabs(&view.view).active.is_none());
                     assert!(view
                         .plugins
-                        .command_tabs
+                        .tabs(&view.view)
+                        .items
                         .iter()
                         .any(|t| t.plugin_id == preview));
                     view.right_surface()
@@ -11028,7 +11079,7 @@ fn preview_header_keeps_foreign_panel_or_card_with_a_background_tab(cx: &mut Tes
                 assert!(!view
                     .plugins
                     .visible
-                    .contains(&("workspace-diff".into(), mode.slot())));
+                    .contains(&("review-fixture".into(), mode.slot())));
             })
             .unwrap();
     }
@@ -11453,7 +11504,7 @@ fn single_card_has_no_grip_and_double_click_jumps_to_command_tab(cx: &mut TestAp
         .read_with(&v, |view, _| {
             assert_eq!(view.view, View::Command);
             assert_eq!(
-                view.plugins.active_command_tab.as_deref(),
+                view.plugins.tabs(&view.view).active.as_deref(),
                 Some("local-tab")
             );
             assert!(view.surface_morph.active());
@@ -11646,7 +11697,7 @@ fn promoted_tab_keeps_identity_beside_restored_panel(cx: &mut TestAppContext) {
                 assert!(view.view == View::Command);
                 assert_eq!(view.persistent_panel_owner(), Some("aux"));
                 assert_eq!(
-                    view.plugins.active_command_tab.as_deref(),
+                    view.plugins.tabs(&view.view).active.as_deref(),
                     Some("local-tab")
                 );
                 let (snapshot, entry, mode) = view.presented_surface().unwrap();
@@ -11805,7 +11856,7 @@ for line in sys.stdin:
             .read_with(&v, |view, _| {
                 assert!(view.shell_drag.is_none());
                 assert_eq!(
-                    view.plugins.active_command_tab.as_deref(),
+                    view.plugins.tabs(&view.view).active.as_deref(),
                     (dy >= 56.).then_some("usage-panel")
                 );
             })
@@ -11823,7 +11874,7 @@ for line in sys.stdin:
         wait_for_plugin_element(&mut v, "surface-grip");
         handle
             .read_with(&v, |view, _| {
-                assert!(view.plugins.active_command_tab.is_none());
+                assert!(view.plugins.tabs(&view.view).active.is_none());
                 assert_eq!(
                     view.plugins.right.popover.as_ref().unwrap().action_id,
                     "usage_summary"
@@ -11844,15 +11895,19 @@ fn group_and_diff_panel_drag_measure_signed_distance_after_leaving_edge(cx: &mut
     runtime
         .add_workspace(root.path(), AccessMode::ReadOnly)
         .unwrap();
+    review_fixture(root.path());
     let host = PluginHost::discover_in_with_settings(
         runtime.clone(),
-        [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        [
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins"),
+            root.path().to_path_buf(),
+        ],
         PluginSettingsStore::new(
             root.path().join("settings.json"),
             Arc::new(MemorySecretStore::default()),
         ),
     );
-    let plugins = ["agent-group", "workspace-diff"]
+    let plugins = ["agent-group", "review-fixture"]
         .into_iter()
         .map(|id| {
             let mut snapshot = host.snapshot(id).unwrap();
@@ -11888,7 +11943,7 @@ fn group_and_diff_panel_drag_measure_signed_distance_after_leaving_edge(cx: &mut
     let mut v = VisualTestContext::from_window(handle.into(), cx);
     for (id, initial, origin) in [
         ("agent-group", 400., View::Plugin("agent-group".into())),
-        ("workspace-diff", 480., View::Command),
+        ("review-fixture", 480., View::Command),
     ] {
         handle
             .update(&mut v, |view, w, cx| view.set_view(origin.clone(), w, cx))
@@ -11959,8 +12014,8 @@ fn group_and_diff_panel_drag_measure_signed_distance_after_leaving_edge(cx: &mut
                         target >= px(664.) && id == "agent-group"
                     );
                     assert_eq!(
-                        view.plugins.active_command_tab.as_deref(),
-                        (target >= px(664.) && id == "workspace-diff").then_some(id)
+                        view.plugins.tabs(&view.view).active.as_deref(),
+                        (target >= px(664.) && id == "review-fixture").then_some(id)
                     );
                 })
                 .unwrap();

@@ -6,6 +6,8 @@ use std::{
     sync::{mpsc, Mutex},
 };
 
+type Scope = Option<std::sync::Weak<()>>;
+
 const MAX_GRANTS: usize = 256;
 pub(super) const FILE_CSP: &str =
     "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox";
@@ -16,6 +18,19 @@ pub(super) struct Grant {
     file: Rc<fs::File>,
     mime: &'static str,
     size: u64,
+    html: Option<HtmlPreview>,
+    scope: Scope,
+}
+
+struct HtmlPreview {
+    base: Option<PathBuf>,
+    draft: Option<Rc<str>>,
+}
+
+impl Grant {
+    fn live(&self) -> bool {
+        self.scope.as_ref().is_none_or(|s| s.strong_count() > 0)
+    }
 }
 
 impl PluginWebViewHost {
@@ -25,7 +40,49 @@ impl PluginWebViewHost {
             .is_some_and(|route| self.file_response(plugin, route, None).is_ok())
     }
 
+    #[cfg(test)]
     pub(crate) fn grant_file(&mut self, plugin: &str, path: &Path) -> Result<Value, RpcError> {
+        self.grant_scoped_file(plugin, path, None)
+    }
+    pub(crate) fn grant_scoped_file(
+        &mut self,
+        plugin: &str,
+        path: &Path,
+        scope: Scope,
+    ) -> Result<Value, RpcError> {
+        self.grant(plugin, path, None, scope)
+    }
+
+    pub(crate) fn grant_html(
+        &mut self,
+        plugin: &str,
+        path: &Path,
+        draft: Option<&str>,
+        workspace: bool,
+        scope: Scope,
+    ) -> Result<Value, RpcError> {
+        if !mime_type(path).starts_with("text/html") {
+            return Err(RpcError::invalid_params("需要 HTML 文件"));
+        }
+        self.grant(
+            plugin,
+            path,
+            Some(HtmlPreview {
+                // 上游已按规范路径判定工作区。文档所在目录是工作区的子集。
+                base: path.parent().filter(|_| workspace).map(Path::to_owned),
+                draft: draft.map(Rc::from),
+            }),
+            scope,
+        )
+    }
+
+    fn grant(
+        &mut self,
+        plugin: &str,
+        path: &Path,
+        html: Option<HtmlPreview>,
+        scope: Scope,
+    ) -> Result<Value, RpcError> {
         // 公共 RPC 分发器已经根据工作区和 ui.open_file 的交付记录授权真实路径。
         if !path.is_absolute()
             || !path.is_file()
@@ -40,16 +97,29 @@ impl PluginWebViewHost {
         if !meta.is_file() {
             return Err(RpcError::invalid_params("只能预览常规文件"));
         }
-        let route = format!("/_file/{}", uuid::Uuid::new_v4());
-        let mime = match mime_type(path) {
-            "text/javascript; charset=utf-8"
-            | "text/html; charset=utf-8"
-            | "text/css; charset=utf-8" => "text/plain; charset=utf-8",
-            mime => mime,
+        let token = uuid::Uuid::new_v4();
+        let route = if html.is_some() {
+            format!("/_html/{token}/index.html")
+        } else {
+            format!("/_file/{token}")
         };
-        let size = meta.len();
+        let mime = if html.is_some() {
+            mime_type(path)
+        } else {
+            match mime_type(path) {
+                "text/javascript; charset=utf-8"
+                | "text/html; charset=utf-8"
+                | "text/css; charset=utf-8" => "text/plain; charset=utf-8",
+                mime => mime,
+            }
+        };
+        let size = html
+            .as_ref()
+            .and_then(|h| h.draft.as_ref())
+            .map_or(meta.len(), |s| s.len() as u64);
         let url = format!("{SCHEME}://{plugin}{route}");
         let entries = &mut self.files;
+        entries.retain(Grant::live);
         if entries.iter().filter(|g| g.plugin == plugin).count() >= MAX_GRANTS {
             if let Some(i) = entries.iter().position(|g| g.plugin == plugin) {
                 entries.remove(i);
@@ -61,6 +131,8 @@ impl PluginWebViewHost {
             file: Rc::new(file),
             mime,
             size,
+            html,
+            scope,
         });
         Ok(json!({"url":url,"mime_type":mime,"size":size}))
     }
@@ -72,6 +144,75 @@ impl PluginWebViewHost {
         });
     }
 
+    pub(super) fn html_document(&self, plugin: &str, route: &str) -> bool {
+        self.files
+            .iter()
+            .any(|g| g.live() && g.plugin == plugin && g.html.is_some() && g.route == route)
+    }
+
+    pub(super) fn html_response(&self, plugin: &str, route: &str) -> Result<FileResponse, i32> {
+        let (grant, html, prefix) = self
+            .files
+            .iter()
+            .find_map(|g| {
+                let html = g.html.as_ref()?;
+                let prefix = g.route.strip_suffix("index.html")?;
+                (g.live() && g.plugin == plugin && route.starts_with(prefix))
+                    .then_some((g, html, prefix))
+            })
+            .ok_or(404)?;
+        let mut response = FileResponse {
+            status: 200,
+            region: 0..grant.size,
+            content_range: None,
+            mime: grant.mime,
+            file: Rc::downgrade(&grant.file),
+            scope: grant.scope.clone(),
+            asset: None,
+            draft: None,
+            header: Vec::new(),
+            csp: None,
+        };
+        if route == grant.route {
+            let source = format!("{SCHEME}://{plugin}{prefix}");
+            let mut csp = crate::embed_webview::CSP.replace(
+                "script-src ",
+                &format!("script-src {source} https://cdn.tailwindcss.com "),
+            );
+            for directive in ["style-src", "font-src", "img-src"] {
+                csp = csp.replace(&format!("{directive} "), &format!("{directive} {source} "));
+            }
+            response.header=format!(r#"<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{csp}">"#).into_bytes();
+            response.csp = Some(format!("{csp}; sandbox allow-scripts"));
+            response.region.end += response.header.len() as u64;
+            response.draft = html.draft.clone();
+        } else {
+            let base = html.base.as_ref().ok_or(403)?;
+            let relative = &route[prefix.len()..];
+            if relative.contains(['\\', '\0'])
+                || relative.split('/').any(|s| matches!(s, "" | "." | ".."))
+            {
+                return Err(403);
+            }
+            let path = base.join(relative).canonicalize().map_err(|_| 404)?;
+            if !path.starts_with(base) || !path.is_file() {
+                return Err(403);
+            }
+            let mime = mime_type(&path);
+            if !["text/javascript", "text/css", "image/", "font/"]
+                .iter()
+                .any(|kind| mime.starts_with(kind))
+            {
+                return Err(403);
+            }
+            let file = fs::File::open(path).map_err(|_| 404)?;
+            response.region.end = file.metadata().map_err(|_| 404)?.len();
+            response.mime = mime;
+            response.asset = Some(file);
+        }
+        Ok(response)
+    }
+
     pub(super) fn file_response(
         &self,
         plugin: &str,
@@ -81,7 +222,7 @@ impl PluginWebViewHost {
         let grant = self
             .files
             .iter()
-            .find(|g| g.plugin == plugin && g.route == route)
+            .find(|g| g.live() && g.plugin == plugin && g.html.is_none() && g.route == route)
             .ok_or(404)?;
         let size = grant.size;
         let (status, region, content_range) = match range {
@@ -101,6 +242,11 @@ impl PluginWebViewHost {
             content_range,
             mime: grant.mime,
             file: Rc::downgrade(&grant.file),
+            scope: grant.scope.clone(),
+            asset: None,
+            draft: None,
+            header: Vec::new(),
+            csp: None,
         })
     }
 }
@@ -133,13 +279,33 @@ pub(super) struct FileResponse {
     pub content_range: Option<String>,
     pub mime: &'static str,
     pub(super) file: Weak<fs::File>,
+    scope: Scope,
+    asset: Option<fs::File>,
+    draft: Option<Rc<str>>,
+    header: Vec<u8>,
+    pub csp: Option<String>,
 }
 
 impl FileResponse {
     pub fn chunk(&self, position: u64) -> std::io::Result<Vec<u8>> {
+        if self.scope.as_ref().is_some_and(|s| s.strong_count() == 0) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let file = self.file.upgrade().ok_or(std::io::ErrorKind::NotFound)?;
-        let mut bytes = vec![0; (self.region.end - position).min(256 * 1024) as usize];
-        file.read_exact_at(&mut bytes, position)?;
+        let length = (self.region.end - position).min(256 * 1024) as usize;
+        if position < self.header.len() as u64 {
+            return Ok(self.header[position as usize..].to_vec());
+        }
+        let offset = position - self.header.len() as u64;
+        if let Some(draft) = &self.draft {
+            let start = offset as usize;
+            return Ok(draft.as_bytes()[start..start + length].to_vec());
+        }
+        let mut bytes = vec![0; length];
+        self.asset
+            .as_ref()
+            .unwrap_or(&file)
+            .read_exact_at(&mut bytes, offset)?;
         Ok(bytes)
     }
 }
@@ -322,6 +488,7 @@ impl Delegate {
         response: &FileResponse,
         page: usize,
     ) {
+        let scope = response.scope.clone();
         let source = response.file.clone();
         let file = source.upgrade().and_then(|f| f.try_clone().ok());
         let (send, recv) = mpsc::channel();
@@ -345,7 +512,12 @@ impl Delegate {
                 }
                 let result = match recv.try_recv() {
                     Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                    Ok(Some(result)) if source.upgrade().is_some() => Some(result),
+                    Ok(Some(result))
+                        if source.upgrade().is_some()
+                            && scope.as_ref().is_none_or(|s| s.strong_count() > 0) =>
+                    {
+                        Some(result)
+                    }
                     _ => None,
                 };
                 timer.as_ref().invalidate();
@@ -457,6 +629,45 @@ mod tests {
             events.recv_timeout(Duration::from_secs(2)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn scope_expiry_stops_open_streams_and_drafts() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("page.html");
+        fs::write(&path, "disk").unwrap();
+        let scope = Arc::new(());
+        let mut host = PluginWebViewHost::default();
+        let plain = host
+            .grant_scoped_file("preview", &path, Some(Arc::downgrade(&scope)))
+            .unwrap();
+        let html = host
+            .grant_html(
+                "preview",
+                &path,
+                Some("draft"),
+                false,
+                Some(Arc::downgrade(&scope)),
+            )
+            .unwrap();
+        let plain = plain["url"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("tether-plugin://preview");
+        let html = html["url"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("tether-plugin://preview");
+        let stream = host.file_response("preview", plain, None).unwrap();
+        let draft = host.html_response("preview", html).unwrap();
+        assert_eq!(stream.chunk(0).unwrap(), b"disk");
+        assert_eq!(draft.chunk(draft.header.len() as u64).unwrap(), b"draft");
+        drop(scope);
+        assert!(stream.chunk(0).is_err() && draft.chunk(0).is_err());
+        assert!(!host.html_document("preview", html));
+        assert!(host.html_response("preview", html).is_err());
+        assert!(host.file_response("preview", plain, None).is_err());
     }
 
     #[test]

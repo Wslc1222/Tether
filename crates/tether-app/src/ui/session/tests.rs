@@ -4722,7 +4722,8 @@ fn command_tab_return_clears_only_unread_and_restores_composer(cx: &mut TestAppC
         view.draft("many", window, cx)
             .update(cx, |input, cx| input.set_value("保留的草稿", window, cx));
         view.plugins
-            .command_tabs
+            .tabs_mut(&view.view)
+            .items
             .push(crate::ui::plugin::CommandTab {
                 return_view: None,
                 plugin_id: "review".into(),

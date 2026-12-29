@@ -1303,29 +1303,15 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.plugins.active_command_tab.as_deref() != id;
+        let changed = self.plugins.tabs(&self.view).active.as_deref() != id;
         if let Some(id) = id {
-            if matches!(self.view, View::Plugin(_)) {
-                if let Some(tab) = self
-                    .plugins
-                    .command_tabs
-                    .iter_mut()
-                    .find(|tab| tab.plugin_id == id)
-                {
-                    tab.return_view = Some(self.view.clone());
-                }
-            }
-            self.plugins.active_command_tab = Some(id.into());
+            self.plugins.tabs_mut(&self.view).active = Some(id.into());
             self.select_webview_slot(id, tether_plugins::PluginSlot::CommandTab, cx);
-            // set_view 同步原生页面前，目标标签必须已经可见。
-            if self.view != View::Command {
-                self.set_view(View::Command, window, cx);
-            } else {
-                // 临时让位给活动标签，保留普通会话的自动停靠偏好。
-                self.close_plugin_popover(cx);
-            }
-        } else {
+            self.close_plugin_popover(cx);
+        } else if self.view == View::Command {
             self.plugins.select_session_tab();
+        } else {
+            self.plugins.tabs_mut(&self.view).active = None;
         }
         if changed {
             if let Some(id) = id {
@@ -1348,12 +1334,15 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         let destination = self.take_tab_return_view(id);
-        self.plugins.right.tab_entries.remove(id);
-        self.plugins.command_tabs.retain(|tab| tab.plugin_id != id);
+        self.plugins.tabs_mut(&self.view).entries.remove(id);
+        self.plugins
+            .tabs_mut(&self.view)
+            .items
+            .retain(|tab| tab.plugin_id != id);
         if let Some(destination) = destination {
-            self.plugins.active_command_tab = None;
+            self.plugins.tabs_mut(&self.view).active = None;
             self.set_view(destination, window, cx);
-        } else if self.plugins.active_command_tab.as_deref() == Some(id) {
+        } else if self.plugins.tabs(&self.view).active.as_deref() == Some(id) {
             self.activate_command_tab(None, window, cx);
         }
         cx.notify();
@@ -1423,9 +1412,14 @@ impl TetherWindow {
                 close: None,
             }
         };
-        let active_id = self.plugins.active_command_tab.as_deref().unwrap_or(tab.id);
+        let active_id = self
+            .plugins
+            .tabs(&self.view)
+            .active
+            .as_deref()
+            .unwrap_or(tab.id);
         let mut items = vec![tab];
-        items.extend(self.plugins.command_tabs.iter().map(|item| Tab {
+        items.extend(self.plugins.tabs(&self.view).items.iter().map(|item| Tab {
             id: &item.plugin_id,
             label: &item.title,
             tooltip: item.title.clone(),
@@ -1456,7 +1450,7 @@ impl TetherWindow {
                 let id = match event {
                     TabAction::Reorder { from, to } => {
                         super::tab_strip::reorder(
-                            &mut view.plugins.command_tabs,
+                            &mut view.plugins.tabs_mut(&view.view).items,
                             from,
                             to,
                             |tab| &tab.plugin_id,
@@ -1471,7 +1465,8 @@ impl TetherWindow {
                     TabAction::Select(id) => {
                         let plugin = view
                             .plugins
-                            .command_tabs
+                            .tabs(&view.view)
+                            .items
                             .iter()
                             .any(|tab| tab.plugin_id == id);
                         view.activate_command_tab(plugin.then_some(id), window, cx);
@@ -1480,7 +1475,8 @@ impl TetherWindow {
                     TabAction::Close(id)
                         if view
                             .plugins
-                            .command_tabs
+                            .tabs(&view.view)
+                            .items
                             .iter()
                             .any(|tab| tab.plugin_id == id) =>
                     {
@@ -1554,7 +1550,7 @@ impl TetherWindow {
     }
 
     pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let backdrop = self.plugins.active_command_tab.is_some();
+        let backdrop = self.plugins.tabs(&self.view).active.is_some();
         if !backdrop {
             self.prepare_question_draft(window, cx);
             self.refresh_slash_composer(window, cx);

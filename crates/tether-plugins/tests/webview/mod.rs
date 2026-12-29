@@ -856,6 +856,8 @@ async fn file_rpc_requires_process_and_authorized_paths() {
     fs::write(external.join("img.png"), "png").unwrap();
     fs::write(root.join("secret.txt"), "private").unwrap();
     fs::write(workspace.join("ok.txt"), "ok").unwrap();
+    fs::write(workspace.join("doc.html"), "ok").unwrap();
+    fs::write(external.join("denied.html"), "no").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("secret.txt"), workspace.join("unsafe")).unwrap();
     let path = write_plugin(
@@ -871,6 +873,13 @@ for line in sys.stdin:
     if f.get("method")!="ui.open_file": continue
     doc=pathlib.Path(f["params"]["path"])
     root=doc.parent.parent
+    assert rpc("webview.grant_html_preview",path=str(doc.parent/"denied.html"))["error"]["code"]=="forbidden"
+    page=str(root/"workspace"/"doc.html")
+    html=rpc("webview.grant_html_preview",path=page,draft_content="draft")
+    assert html["result"][3]["workspace"] and html["result"][3]["draft_content"]=="draft"
+    for extra in [dict(draft_content=None),dict(workspace=True)]:
+        assert rpc("webview.grant_html_preview",path=page,**extra)["error"]["code"]=="invalid_params"
+    assert rpc("webview.revoke_file_url",url="tether-plugin://files/_html/test/index.html")["ok"]
     for path in [doc,doc.parent/"img.png",root/"workspace"/"ok.txt"]:
         assert rpc("webview.grant_file_url",path=str(path))["ok"]
         assert rpc("app.quick_look",path=str(path))["ok"]
@@ -922,7 +931,11 @@ extensions=["*"]"#
         ),
         Arc::new(TestBridge::default()),
     );
-    for method in ["webview.grant_file_url", "webview.revoke_file_url"] {
+    for method in [
+        "webview.grant_file_url",
+        "webview.revoke_file_url",
+        "webview.grant_html_preview",
+    ] {
         assert_eq!(
             host.call_webview_rpc("files", method, json!({"path":file}))
                 .await
@@ -1075,6 +1088,14 @@ for line in sys.stdin:
         json!({"view":"command","session_id":session.id,"workspace_id":workspace.id,"runner_ids":available})
     );
     assert_eq!(get().await.unwrap(), event.params);
+    let projected = host
+        .call_webview_rpc("watch", "app.get_view_scope", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        projected,
+        json!({"view":"command","workspace_id":workspace.id,"scope_id":session.id,"session_ids":[session.id],"artifact_paths":[]})
+    );
     for invalid in [
         json!({"workspace_id":"gone"}),
         json!({"session_id":"gone"}),
@@ -1195,4 +1216,123 @@ async fn focus_forgets_deleted_session_and_workspace() {
         assert!(focus["workspace_id"].is_null() && focus["session_id"].is_null());
     }
     host.stop_all().await;
+}
+
+#[tokio::test]
+async fn scope_filters_artifacts_and_expires_on_context_and_source_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    write_frontend(&root, "owner");
+    write_frontend(&root, "watch");
+    let db = root.join("test.sqlite");
+    let rt = Arc::new(
+        tether_core::TetherRuntime::with_default_runners(
+            tether_core::SqliteStore::open(&db).unwrap(),
+        )
+        .unwrap(),
+    );
+    let w = rt
+        .add_workspace(root.join("watch"), tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let session = rt
+        .create_session(
+            &w.id,
+            "codex",
+            tether_core::SessionOrigin::Local,
+            "测试",
+            None,
+            None,
+        )
+        .unwrap();
+    let workspace = w.path.join("dist/index.HTmL");
+    let data = root.join("plugin-data/owner");
+    fs::create_dir_all(&data).unwrap();
+    let own = data.join("own.html");
+    let image = root.join("image.png");
+    let secret = root.join("secret.txt");
+    for p in [&own, &image, &secret] {
+        fs::write(p, "test").unwrap();
+    }
+    tether_core::SqliteStore::open(&db)
+        .unwrap()
+        .append_event(&tether_core::SessionEvent {
+            id: "attachment".into(),
+            session_id: session.id.clone(),
+            timestamp_ms: 1,
+            request_id: None,
+            kind: tether_core::SessionEventKind::Prompt {
+                sender: "user".into(),
+                text: secret.display().to_string(),
+                images: vec![tether_core::ImageAttachment {
+                    path: image.clone(),
+                    mime_type: "image/png".into(),
+                    name: None,
+                }],
+            },
+        })
+        .unwrap();
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        rt.clone(),
+        [&root],
+        PluginSettingsStore::new(
+            root.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(TestBridge::default()),
+    );
+    let get = || host.call_webview_rpc("watch", "app.get_view_scope", json!({}));
+    let set = |params| host.call_webview_rpc("owner", "app.set_view_scope", params);
+    let quick =
+        |path: &Path| host.call_webview_rpc("watch", "app.quick_look", json!({"path":path}));
+    host.set_active_webview(Some("watch")).unwrap();
+    let app = PluginAppState {
+        active_view: Some("plugin:owner".into()),
+        ..Default::default()
+    };
+    host.push_app_state(app.clone());
+    let mut events = host.subscribe_webview_events();
+    host.call_webview_rpc("watch", "events.subscribe", json!({"topics":["*"]}))
+        .await
+        .unwrap();
+    assert!(set(json!({"view":"command"})).await.is_err());
+    set(json!({"scope_id":"topic:a","workspace_id":w.id,"session_ids":[session.id,session.id,"gone"],"artifact_paths":[secret,workspace,own,image,image,"relative",root]})).await.unwrap();
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(
+        get().await.unwrap(),
+        json!({"view":"plugin:owner","scope_id":"topic:a","workspace_id":w.id,"session_ids":[session.id],"artifact_paths":[workspace,own,image]})
+    );
+    assert!(host.snapshot("owner").unwrap().view_context.is_none());
+    set(json!({"scope_id":"topic:a","workspace_id":w.id,"session_ids":[session.id],"artifact_paths":[workspace,own]})).await.unwrap();
+    quick(&image).await.unwrap();
+    quick(&own).await.unwrap();
+    assert_eq!(quick(&secret).await.unwrap_err().code, "forbidden");
+    host.push_app_state(PluginAppState::default());
+    assert_eq!(quick(&own).await.unwrap_err().code, "forbidden");
+    host.push_app_state(app);
+    host.call_webview_rpc(
+        "watch",
+        "events.subscribe",
+        json!({"topics":["view_scope"]}),
+    )
+    .await
+    .unwrap();
+    let mut events = host.subscribe_webview_events();
+    let changes = rt.subscribe();
+    rt.delete_session(&session.id).unwrap();
+    host.push_runtime_event(changes.recv_timeout(WAIT).unwrap());
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event, "app.view_scope_changed");
+    assert_eq!(event.params["artifact_paths"], json!([workspace, own]));
+    assert_eq!(quick(&image).await.unwrap_err().code, "forbidden");
+    set(json!({"scope_id":"topic:b"})).await.unwrap();
+    assert_eq!(quick(&own).await.unwrap_err().code, "forbidden");
+    set(json!({"workspace_id":w.id,"artifact_paths":[own]}))
+        .await
+        .unwrap();
+    rt.remove_workspace(&w.id).unwrap();
+    host.push_runtime_event(changes.recv_timeout(WAIT).unwrap());
+    assert_eq!(quick(&own).await.unwrap_err().code, "forbidden");
+    set(json!({"artifact_paths":[own]})).await.unwrap();
+    host.set_plugin_enabled("owner", false).unwrap();
+    assert_eq!(quick(&own).await.unwrap_err().code, "forbidden");
 }

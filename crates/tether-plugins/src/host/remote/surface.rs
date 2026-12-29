@@ -266,6 +266,10 @@ impl RpcDispatcher {
         f(&mut remote, targets, remote_only, origin)
     }
 
+    pub(in crate::host) fn remote_only(&self) -> bool {
+        self.route(|_, _, remote_only, _| remote_only)
+    }
+
     pub(in crate::host) async fn app_state(&self, params: Value) -> Result<Value, RpcError> {
         let base = self
             .bridge

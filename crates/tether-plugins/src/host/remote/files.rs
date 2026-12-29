@@ -76,6 +76,8 @@ impl PluginHost {
             if !roots
                 .iter()
                 .any(|root| file != *root && file.starts_with(root))
+                && !(requested == file
+                    && self.scope.lock().unwrap().allows_file(&self.runtime, &file))
             {
                 // 显式引用只授权绝对文件。规范化后已在目录外，若上级路径曾经过授权根，
                 // 就是通过父目录或链接越界，不能再借视图树获得授权。

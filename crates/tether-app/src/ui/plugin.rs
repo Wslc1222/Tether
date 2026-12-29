@@ -96,8 +96,7 @@ pub(super) struct PluginsState {
     system_triggers: OverlayTriggers,
     card_widths: HashMap<String, Pixels>,
     pub(super) panel_widths: HashMap<String, Pixels>,
-    pub(super) command_tabs: Vec<CommandTab>,
-    pub(super) active_command_tab: Option<String>,
+    tabs_by_view: HashMap<View, ViewTabs>,
     pub(super) exiting_panel: Option<String>,
     pub(super) right_panel_triggers: OverlayTriggers,
     visible: std::collections::BTreeSet<(String, PluginSlot)>,
@@ -119,8 +118,7 @@ struct WebNavigation {
     view: View,
     right: RightSurfaceState,
     panel_open: bool,
-    active_tab: Option<String>,
-    tabs: Vec<CommandTab>,
+    tabs: HashMap<View, ViewTabs>,
     sessions: bool,
 }
 
@@ -131,8 +129,7 @@ impl WebNavigation {
             view: window.view.clone(),
             right: window.plugins.right.clone(),
             panel_open: window.plugin_panel_open,
-            active_tab: window.plugins.active_command_tab.clone(),
-            tabs: window.plugins.command_tabs.clone(),
+            tabs: window.plugins.tabs_by_view.clone(),
             sessions: window.show_sessions_in_sidebar,
         }
     }
@@ -141,8 +138,7 @@ impl WebNavigation {
         window.view = self.view;
         window.plugin_panel_open = self.panel_open;
         window.plugins.right = self.right;
-        window.plugins.active_command_tab = self.active_tab;
-        window.plugins.command_tabs = self.tabs;
+        window.plugins.tabs_by_view = self.tabs;
         window.plugins.exiting_panel = None;
         window.show_sessions_in_sidebar = self.sessions;
         window.set_overlay_open(
@@ -170,7 +166,6 @@ pub(super) struct RightSurfaceState {
     pub(super) system_popover: Option<PluginPopoverState>,
     pub(super) popover: Option<PluginPopoverState>,
     pub(super) panel_plugin: Option<String>,
-    pub(super) tab_entries: HashMap<String, String>,
     was_dockable: Option<bool>,
 }
 
@@ -193,6 +188,13 @@ struct SurfaceSelection {
     plugin_id: String,
     entry_id: Option<String>,
     mode: tether_plugins::SurfaceMode,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ViewTabs {
+    pub(super) items: Vec<CommandTab>,
+    pub(super) active: Option<String>,
+    pub(super) entries: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -911,18 +913,40 @@ impl TetherWindow {
                     .as_ref()
                     .is_none_or(|(id, _)| available(id))
         });
-        self.plugins.right.tab_entries.retain(|id, _| available(id));
+
         self.plugins
             .card_widths
             .retain(|id, _| self.plugins.cards.contains_key(id));
         self.plugins
             .panel_widths
             .retain(|id, _| self.plugins.cards.contains_key(id));
-        for tab in &mut self.plugins.command_tabs {
-            if matches!(&tab.return_view,Some(View::Plugin(id)) if !available(id)) {
-                tab.return_view = None;
+        let cards = &self.plugins.cards;
+        self.plugins.tabs_by_view.retain(|owner, tabs| {
+            if let View::Plugin(id) = owner {
+                if !cards.get(id).is_some_and(PluginCard::accepts_tabs) {
+                    return false;
+                }
             }
-        }
+            tabs.items.retain_mut(|tab| {
+                if matches!(&tab.return_view, Some(View::Plugin(id)) if !available(id)) {
+                    tab.return_view = None;
+                }
+                cards.get(&tab.plugin_id).is_some_and(|card| {
+                    card.snapshot.enabled
+                        && card.running()
+                        && card
+                            .snapshot
+                            .manifest
+                            .slots
+                            .contains(&PluginSlot::CommandTab)
+                })
+            });
+            tabs.entries
+                .retain(|id, _| tabs.items.iter().any(|t| &t.plugin_id == id));
+            tabs.active
+                .take_if(|id| !tabs.items.iter().any(|t| &t.plugin_id == id));
+            !tabs.items.is_empty()
+        });
         if self.plugins.right.inspector.as_ref().is_some_and(|state| {
             !self.plugins.cards.get(&state.plugin_id).is_some_and(|c| {
                 c.snapshot.enabled
@@ -943,26 +967,6 @@ impl TetherWindow {
         {
             self.set_plugin_panel_open(false, cx);
             self.plugins.right.panel_plugin = None;
-        }
-        self.plugins.command_tabs.retain(|tab| {
-            self.plugins.cards.get(&tab.plugin_id).is_some_and(|card| {
-                card.snapshot.enabled
-                    && card.running()
-                    && card
-                        .snapshot
-                        .manifest
-                        .slots
-                        .contains(&PluginSlot::CommandTab)
-            })
-        });
-        if self.plugins.active_command_tab.as_ref().is_some_and(|id| {
-            !self
-                .plugins
-                .command_tabs
-                .iter()
-                .any(|tab| &tab.plugin_id == id)
-        }) {
-            self.activate_command_tab(None, window, cx);
         }
         if self.plugins.modal.as_ref().is_some_and(|modal| {
             rescanned
@@ -1037,12 +1041,14 @@ slots = ["right_panel"]
 
     // 只有前台标签能消费来源。后台关闭和标题更新都不能打断当前导航。
     pub(super) fn take_tab_return_view(&mut self, id: &str) -> Option<View> {
-        if self.view != View::Command || self.plugins.active_command_tab.as_deref() != Some(id) {
+        if self.view != View::Command || self.plugins.tabs(&self.view).active.as_deref() != Some(id)
+        {
             return None;
         }
         let tab = self
             .plugins
-            .command_tabs
+            .tabs_mut(&self.view)
+            .items
             .iter_mut()
             .find(|t| t.plugin_id == id)?;
         let View::Plugin(owner) = tab.return_view.take()? else {
@@ -1173,6 +1179,7 @@ slots = ["right_panel"]
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    None,
                     &mut None,
                     window,
                     cx,
@@ -1355,6 +1362,7 @@ slots = ["right_panel"]
             console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
             popover_triggers: &self.plugins.popover_triggers,
+            header_tabs: None,
             context_actions: &mut None,
             shared_diffs: None,
             widgets: card.widgets.entry(surface).or_default(),
@@ -1524,6 +1532,17 @@ impl PluginCard {
         manifest.entry.is_none() && manifest.webview.is_none() && !manifest.bots.is_empty()
     }
 
+    fn accepts_tabs(&self) -> bool {
+        self.snapshot.enabled
+            && self
+                .snapshot
+                .manifest
+                .entries
+                .rail
+                .as_ref()
+                .is_some_and(|rail| rail.context_actions)
+    }
+
     fn rail_enabled(&self) -> bool {
         self.snapshot.enabled
     }
@@ -1554,6 +1573,7 @@ impl PluginCard {
         thumbnails: &Rc<RefCell<attachments::ThumbnailCache>>,
         right_panel_triggers: &OverlayTriggers,
         popover_triggers: &OverlayTriggers,
+        header_tabs: Option<&ViewTabs>,
         context_actions: &mut Option<Div>,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
@@ -1574,6 +1594,7 @@ impl PluginCard {
                 console,
                 right_panel_triggers,
                 popover_triggers,
+                header_tabs,
                 context_actions,
                 shared_diffs: Some(&mut self.shared_diffs),
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
@@ -1618,11 +1639,29 @@ impl PluginsState {
         Some(surface_preview(root, cx))
     }
 
+    pub(super) fn accepts_tabs(&self, view: &View) -> bool {
+        match view {
+            View::Command => true,
+            View::Plugin(id) => self.cards.get(id).is_some_and(PluginCard::accepts_tabs),
+            _ => false,
+        }
+    }
+
+    pub(super) fn tabs(&self, view: &View) -> &ViewTabs {
+        static EMPTY: std::sync::LazyLock<ViewTabs> = std::sync::LazyLock::new(ViewTabs::default);
+        self.tabs_by_view.get(view).unwrap_or(&EMPTY)
+    }
+
+    pub(super) fn tabs_mut(&mut self, view: &View) -> &mut ViewTabs {
+        self.tabs_by_view.entry(view.clone()).or_default()
+    }
+
     pub(super) fn select_session_tab(&mut self) {
-        self.active_command_tab = None;
+        let tabs = self.tabs_mut(&View::Command);
+        tabs.active = None;
         // 普通辅助标签随会话切换清除来源。渐进表面的入口仍归原视图所有。
-        for tab in &mut self.command_tabs {
-            if !self.right.tab_entries.contains_key(&tab.plugin_id) {
+        for tab in &mut tabs.items {
+            if !tabs.entries.contains_key(&tab.plugin_id) {
                 tab.return_view = None;
             }
         }
@@ -1897,6 +1936,7 @@ struct PluginRenderer<'a, 'cx> {
     console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
     popover_triggers: &'a OverlayTriggers,
+    header_tabs: Option<&'a ViewTabs>,
     context_actions: &'a mut Option<Div>,
     shared_diffs: Option<&'a mut SharedDiffs>,
     widgets: &'a mut PluginWidgets,
@@ -5663,6 +5703,7 @@ mod header_tests {
                         console: &view.state,
                         right_panel_triggers: &view.plugins.right_panel_triggers,
                         popover_triggers: &view.plugins.popover_triggers,
+                        header_tabs: None,
                         context_actions: &mut None,
                         shared_diffs: None,
                         widgets: &mut PluginWidgets::default(),

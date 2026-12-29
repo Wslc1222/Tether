@@ -14,6 +14,17 @@ pub trait HostBridge: Send + Sync {
         Box::pin(async move { Err(RpcError::unavailable(format!("当前宿主未实现 {method}"))) })
     }
 
+    /// 文件授权仅在对应视图作用域存活期间有效。弱引用不经插件 JSON 传输。
+    fn call_scoped_file(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        _scope: Option<std::sync::Weak<()>>,
+    ) -> BridgeFuture {
+        self.call_app(plugin_id, method, params)
+    }
+
     fn call_bots(&self, _plugin_id: &str, method: &str, _params: Value) -> BridgeFuture {
         let method = method.to_owned();
         Box::pin(async move {

@@ -34,6 +34,7 @@ use bridge::DesktopBridge;
 use tether_bots::BotManager;
 
 pub(crate) struct AppCall {
+    pub scope: Option<std::sync::Weak<()>>,
     pub plugin: String,
     pub method: String,
     pub params: Value,

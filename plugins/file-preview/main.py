@@ -2,18 +2,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import base64
+import codecs
 import json
 import os
-import re
 import select
 from pathlib import Path
 import sys
 from time import monotonic
-from urllib.parse import unquote
 
+from card import button, flexible, overview, row, text
+from git_backend import checked_path, discover_repositories
+from outputs import SessionOutputs, collect
 from containers import archive, database
-from fs_tree import TEXT_LIMIT, browse, digest, inside, parse_anchor, recent_files, save
-from previewers import IMAGES, dimensions, parse_source, preview
+from fs_tree import TEXT_LIMIT, browse, digest, inside, parse_anchor, save
+from previewers import IMAGES, parse_source, preview
 
 PANEL, TAB, POPOVER = "right_panel", "command_tab", "popover"
 
@@ -33,7 +35,7 @@ def file_kind_meta(path):
         return "file-text", label, "accent"
     if suffix in IMAGES or suffix in ("svg", "ico", "bmp"):
         return "image", label, "info"
-    if suffix in ("zip", "tar", "gz", "tgz", "bz2", "xz", "7z"):
+    if suffix in ("zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "dmg", "pkg", "apk", "ipa", "iso"):
         return "archive", label, "warning"
     if suffix in ("csv", "tsv", "xlsx", "sqlite", "db"):
         return "layers", label, "info"
@@ -46,8 +48,9 @@ def file_kind_meta(path):
 def scope_for(context):
     view = context.get("view", "command")
     if view != "command":
-        return "view:" + view
-    session = context.get("session_id")
+        logical = context.get("scope_id") or "ws:" + (context.get("workspace_id") or "")
+        return f"view:{view}:{logical}"
+    session = context.get("session_id") or context.get("scope_id")
     return "command:" + session if session else "command_draft:" + (context.get("workspace_id") or "")
 
 
@@ -56,6 +59,11 @@ class Bucket:
     tabs: dict = field(default_factory=dict)
     path_watermarks: dict = field(default_factory=dict)
     card_page: int = 0
+    card_mode: str = "outputs"
+    category: str = "all"
+    expanded: dict = field(default_factory=dict)
+    sessions: dict = field(default_factory=dict)
+    owner_workspace: str | None = None
     current: Path | None = None
     tree_workspace_id: str | None = None
 
@@ -96,7 +104,7 @@ class FrameTooLarge(ValueError):
 
 def emit(frame):
     line = json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    if len(line.encode()) >= 2 << 20:
+    if frame.get("method") != "webview.grant_html_preview" and len(line.encode()) >= 2 << 20:
         raise FrameTooLarge("预览内容超过宿主消息上限")
     print(line, flush=True)
 
@@ -135,10 +143,13 @@ class Plugin:
         self.generation = 0
         self.hidden = False
         self.document = None
-        self.delivered = {}
-        self.card_context = None
-        self.mentioned = []
-        self.modified = []
+        self.scoped = self.index_requested = False
+        self.awaiting_scope = False
+        self.early_files = []
+        self.git_root = self.peek = self.index_due = None
+        self.git_dirty = True
+        self.changes, self.repositories = {}, {}
+        self.git_error = ""
         self.card_hint = ""
         self.popover_visible = False
         self.surface_mode = None
@@ -150,7 +161,7 @@ class Plugin:
     def bucket_for(self, scope, workspace_id):
         bucket = self.scopes.pop(scope, None)
         if bucket is None:
-            bucket = Bucket(tree_workspace_id=workspace_id)
+            bucket = Bucket(tree_workspace_id=workspace_id, owner_workspace=workspace_id)
         self.scopes[scope] = bucket
         return bucket
 
@@ -190,8 +201,6 @@ class Plugin:
             for path, tab in self.bucket.tabs.items():
                 if tab.pop("awaiting_focus", False):
                     tab["workspace_id"] = workspace
-                    if path in self.delivered:
-                        self.delivered[path] = (scope, workspace)
             if waiting or not self.bucket.current:
                 self.bucket.tree_workspace_id = workspace
             if command or waiting or not self.bucket.current:
@@ -250,244 +259,189 @@ class Plugin:
         self.trim()
         self.sync_popover()
 
-    def _display_path(self, path, workspace_id):
-        root = self.roots.get(workspace_id)
-        if root:
-            try:
-                return str(path.relative_to(root))
-            except ValueError:
-                pass
-        return str(path)
+    def apply_scope(self, scope):
+        self.scoped = True
+        self.awaiting_scope = False
+        view = scope["view"]
+        focus = dict(scope, session_id=scope.get("scope_id") if view == "command" else None)
+        previous = self.active_scope
+        key = scope_for(focus)
+        # 同一主视图切话题不会再次挂载槽位。先清画布，保留旧桶的草稿，再发送新文档。
+        mounted = self.focus_initialized and self.focus.get("view") == view and previous != key and self.slot
+        if mounted:
+            if self.ready:
+                self.post(type="scope.leave", scope=previous)
+            self.focus = focus
+            self.active_scope = self.visible_scope = key
+            self.bucket = self.bucket_for(key, focus.get("workspace_id"))
+            self.slot_op_id += 1
+            self.visible_op_id = self.slot_op_id
+            self.desired_slot_intent = None
+            self.trim()
+            if view == "command":
+                self.last_command_scope = key
+                if self.slot == TAB:
+                    self.command_tab_scope = key
+        else:
+            self.apply_focus(focus)
+        self.bucket.owner_workspace = scope.get("workspace_id")
+        # 清除已撤回的单文件产出，不影响工作区中独立打开的普通文件。
+        available = {Path(p) for p in scope.get("artifact_paths", [])}
+        for sid in scope.get("session_ids", []):
+            if sid in self.bucket.sessions:
+                available.update(self.bucket.sessions[sid].images)
+        removed = [path for path, tab in self.bucket.tabs.items() if tab.get("output")
+                   and path not in available and not inside(self.roots.get(tab["workspace_id"]), path)]
+        for path in removed:
+            del self.bucket.tabs[path]
+        if removed:
+            if self.bucket.current in removed:
+                self.bucket.current = next(reversed(self.bucket.tabs), None)
+        if mounted or removed:
+            self.git_dirty = True
+            self.refresh()
+        if self.slot or self.popover_visible:
+            self.load_candidates()
+            self.sync_popover()
+        self.open_waiting_files()
 
-    def _file_size(self, path):
+    def open_waiting_files(self):
+        pending, self.early_files = self.early_files, []
+        for params in pending:
+            self.open_file(params)
+
+    def git_index(self, refresh=False):
+        root = self.roots.get(self.focus.get("workspace_id"))
+        if not refresh and not self.git_dirty and self.git_root == root:
+            return
+        self.git_dirty = False
+        self.git_root = root
+        self.git_error = ""
+        self.peek = None
         try:
-            return file_size_label(path.stat().st_size)
-        except OSError:
-            return "不可用"
+            self.repositories = discover_repositories(root) if root else {}
+        except (OSError, ValueError) as error:
+            self.git_error = str(error)[:160]
+            self.repositories = {}
+        self.changes = {group.repo.workspace / change.path: (group, change)
+                        for group in self.repositories.values() for change in group.changes}
 
-    def card_allowed(self, path):
-        return ((self.tree_root and path.is_relative_to(self.tree_root))
-                or self.delivered.get(path) == (self.active_scope, self.bucket.tree_workspace_id))
-
-    def load_candidates(self):
-        root = self.tree_root
-        session = self.focus.get("session_id")
-        context = (self.active_scope, self.bucket.tree_workspace_id, root, session, self.hidden)
-        if self.card_context == context:
-            return
-        self.card_context = context
-        self.bucket.card_page = 0
-        self.modified = recent_files(root, self.hidden) if root else []
-        self.mentioned = []
+    def load_candidates(self, refresh=False):
+        self.git_index(refresh)
+        bucket = self.bucket
+        ids = self.focus.get("session_ids", [])
         self.card_hint = ""
-        if not session or session not in self.session_workspaces or self.session_workspaces[session] != self.bucket.tree_workspace_id:
+        bucket.sessions = {sid: bucket.sessions.get(sid) or SessionOutputs() for sid in ids}
+
+        def done(error):
+            if self.bucket is bucket:
+                self.card_hint = error
+                self.publish_index()
+                self.sync_popover()
+
+        for sid, session in bucket.sessions.items():
+            if refresh:
+                session.stale = True
+            session.scan(sid, self.git_root, self.call, done)
+        self.publish_index()
+
+    def outputs(self):
+        return collect(self.focus, self.bucket.sessions.values(), self.git_root, self.changes)
+
+    def publish_index(self):
+        if not self.ready or not self.slot or not self.index_requested:
             return
+        rows = [dict(path=str(path), name=path.name, size=size) for path, size in self.outputs().items()]
+        rows.extend(dict(path=str(path), name=path.name, relative=item.path, old=item.old_path,
+                         status=item.status, plus=item.additions, minus=item.deletions, omitted=item.lines_omitted,
+                         repo=group.label, branch=group.repo.branch, repoId=group.repo_id)
+                    for path, (group, item) in self.changes.items())
+        # 每批限制条数与字节数，长路径的超大仓库也不会占满单条 NDJSON。
+        batch, used, part = [], 0, 0
+        for row in rows:
+            length = len(json.dumps(row))
+            if used + length > 1024 * 1024:
+                self.post(type="index", scope=self.active_scope, part=part, rows=batch, more=True)
+                batch, used, part = [], 0, part + 1
+            used += length
+            batch.append(row)
+        self.post(type="index", scope=self.active_scope, part=part, rows=batch, more=False,
+                  hint=self.card_hint, gitError=self.git_error, repositories=len(self.repositories))
 
-        # 只读取 Tether 的近期事件，按新到旧聚合。重新打开或切换上下文后丢弃旧页。
-        pages = 0
-        deltas = []
-
-        def received(reply):
-            nonlocal pages
-            if context is not self.card_context or self.bucket.current or not self.popover_visible:
-                return
-            if not reply.get("ok"):
-                self.card_hint = "暂时无法读取会话文件，重新打开可重试"
-                self.render_popover()
-                return
-            page = reply["result"]
-            pages += 1
-            more = page["events"] and page["has_older"] and pages < 4
-            kinds = []
-            for event in reversed(page["events"]):
-                if event["session_id"] != session:
-                    continue
-                kind = event["kind"]
-                if kind["type"] == "assistant_delta":
-                    deltas.append(kind["text"])
-                    continue
-                if deltas:
-                    kinds.append(dict(type="assistant_delta", text="".join(reversed(deltas))))
-                    deltas.clear()
-                kinds.append(kind)
-            if deltas and not more:
-                kinds.append(dict(type="assistant_delta", text="".join(reversed(deltas))))
-            for kind in kinds:
-                paths = list(kind.get("changed_files", []))
-                for field in ("locations", "images", "content"):
-                    paths.extend(item["path"] for item in kind.get(field, []) if item.get("path"))
-                if kind["type"] in ("prompt", "assistant_delta", "completed", "tool_call"):
-                    text = kind.get("text", kind.get("summary", ""))
-                    for match in re.finditer(r"`([^`\n]+)`|\]\(([^)\n]+)\)|[^\s`'\",()<>\[\]，。、：；]+", text):
-                        raw = match[1] or match[2] or match[0]
-                        if "." in raw or "/" in raw or match[1] or match[2]:
-                            paths.append(re.sub(r"(?:#L|:)\d+(?:[-:]L?\d+)?$", "", raw.rstrip(".")))
-                for raw in paths[:64]:
-                    if not raw or "://" in raw and not raw.startswith("file://"):
-                        continue
-                    path = Path(unquote(raw.removeprefix("file://")))
-                    if not path.is_absolute():
-                        if not root:
-                            continue
-                        path = root / path
-                    try:
-                        path = path.resolve()
-                        if self.card_allowed(path) and path.is_file() and path not in self.mentioned:
-                            self.mentioned.append(path)
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    if len(self.mentioned) >= 6:
-                        break
-                if len(self.mentioned) >= 6:
-                    break
-            if more and len(self.mentioned) < 6:
-                self.call("core.list_session_events", received, session_id=session,
-                          before_id=page["events"][0]["id"], limit=12)
-            else:
-                self.render_popover()
-
-        self.call("core.list_session_events", received, session_id=session, limit=12)
+    def open_index(self, target, diff, card=False):
+        self.git_index()
+        if diff:
+            if target not in self.changes:
+                raise ValueError("变更已失效，请刷新")
+            group, change = self.changes[target]
+            checked_path(group.repo.workspace, change.path)
+        elif target not in self.outputs():
+            raise ValueError("产出已移除或话题已切换，请刷新")
+        workspace = self.focus.get("workspace_id")
+        self.bucket.select(target, workspace)
+        self.bucket.tabs[target].update(mode="diff" if diff else "preview", output=not diff)
+        if card:
+            self.show(PANEL, inspector=self.focus.get("view") != "command")
+        else:
+            self.refresh()
 
     def build_popover_card(self):
-        current = self.bucket.current
-        others = [p for p in reversed(self.bucket.tabs) if p != current]
-        modified = [path for path in self.modified if path not in self.mentioned]
-        groups = [("近期已打开", others)]
-        if not current and self.card_context:
-            groups = [("当前会话提及文件", self.mentioned), ("工作区近期改动", modified)]
-        pages = max(1, (max(len(paths) for _, paths in groups) + 2) // 3)
-        page = self.bucket.card_page = max(0, min(self.bucket.card_page, pages - 1))
-
-        def button(action, icon, label, disabled=False):
-            return dict(kind="button", action_id=action, label=label, icon=icon, icon_only=True,
-                        tone="ghost", size="xs", disabled=disabled, popover_trigger=True)
-
-        def line(value, style="mono", tone="muted"):
-            return dict(kind="text", value=value, style=style, tone=tone, truncate=True, max_lines=1,
-                        node_style=dict(min_width=0, flex_grow=1))
-
-        ceramic = dict(radius=14, elevation="card", bg="$surface.elevated", border_width=1,
-                       border_color="$border.hairline", inner_highlight=True, padding=[8, 10])
-        well = dict(ceramic, radius=10, width=30, height=30, padding=0)
-        heading = [dict(kind="box", direction="row", align="center", justify="center", node_style=well,
-                        children=[dict(kind="icon", name="file-text", size=15, tone="accent")]),
-                   dict(kind="text", value="文件预览", style="strong", max_lines=1),
-                   dict(kind="box", direction="row", node_style=dict(min_width=0, flex_grow=1),
-                        children=[dict(kind="box", direction="row", node_style=dict(
-                            radius=12, bg="$tint.soft", padding=[1, 6], min_width=0),
-                            children=[line(self.tree_root.name if self.tree_root else "无工作区", "caption")])])]
-        if pages > 1:
-            heading.extend([button("card_prev", "arrow-left", "上一页", page == 0),
-                            dict(kind="text", value=f"{page+1}/{pages}", style="caption"),
-                            button("card_next", "arrow-right", "下一页", page == pages-1)])
-        heading.append(button("card_close", "close", "关闭文件预览"))
-        children = [dict(kind="row", wrap=False, key="fp-card-head", gap="xs", align="center", children=heading)]
-
-        # 当前文件立体摘要卡
-        if current and current in self.bucket.tabs:
-            tab = self.bucket.tabs[current]
-            icon_name, type_label, tone = file_kind_meta(current)
-            try:
-                size = current.stat().st_size if current.resolve() == current and self.card_allowed(current) else None
-            except (OSError, RuntimeError):
-                size = None
-            size_text = file_size_label(size) if size is not None else "不可用"
-            rel_path = self._display_path(current, tab.get("workspace_id"))
-            meta = tab.get("meta", {})
-            detail = ""
-            source = tab.get("draft")
-            if source is not None:
-                detail = "{} 行".format(source.count("\n") + 1)
-                source = source[:4096]
-            elif meta.get("width"):
-                detail = f'{meta["width"]} × {meta["height"]}'
-            elif meta.get("pages"):
-                detail = f'{meta["pages"]} 页'
-            elif meta.get("lines") and not meta.get("truncated"):
-                detail = f'{meta["lines"]} 行'
-
-            # 摘要不调用完整预览器，尤其不打开数据库、解压 Office 或渲染 PDF。
-            summary = meta.get("summary") if size_text != "不可用" else "文件已移除或无访问权限"
-            if source is None and not summary:
-                try:
-                    with current.open("rb") as stream:
-                        head = stream.read(4097)
-                    if type_label.lower() in IMAGES - {"svg"}:
-                        w, h = dimensions(head)
-                        if w:
-                            detail = f"{w} × {h}"
-                        summary = f"图片 · {detail or type_label}"
-                    elif type_label in ("PDF", "DB", "SQLITE", "SQLITE3"):
-                        summary = f"{type_label} · {detail or size_text}"
-                    elif b"\0" in head or meta.get("kind") == "binary":
-                        summary = "非文本文件 · 可使用系统快速查看"
-                    elif size > TEXT_LIMIT:
-                        summary = "文件较大 · 仅预览前 512 KiB"
-                    else:
-                        source = head[:4096].decode("utf-8-sig", errors="replace")
-                        if not detail and len(head) <= 4096:
-                            detail = "{} 行".format(source.count("\n") + 1)
-                except OSError:
-                    summary = "文件不可用"
-            rows = (source if source is not None else summary).splitlines()[:2]
-            badges = [dict(kind="badge", label=type_label[:10], tone=tone),
-                      dict(kind="badge", label=size_text, tone="muted")]
-            if detail:
-                badges.append(dict(kind="badge", label=detail, tone="muted"))
-            if "draft" in tab:
-                badges.append(dict(kind="badge", label="未保存", tone="warning", pulse=True))
-            elif tab.get("read_only"):
-                badges.append(dict(kind="badge", label="只读", tone="muted"))
-            hero_children = [
-                dict(kind="row", wrap=False, gap="sm", align="center", children=[
-                    dict(kind="box", direction="row", align="center", justify="center",
-                         node_style=dict(well, bg="$tint.soft", width=26, height=26, radius=8),
-                         children=[dict(kind="icon", name=icon_name, tone=tone, size=14)]),
-                    dict(kind="column", gap="none", node_style=dict(flex_grow=1, min_width=0),
-                         children=[line(current.name, "strong", "neutral"), line(rel_path)])]),
-                dict(kind="row", wrap=False, gap="xs", align="center", children=badges),
-                dict(kind="box", direction="column", gap="none", key="fp-micro-preview",
-                     node_style=dict(bg="$surface.soft", padding=[6, 9], radius=10),
-                     children=[line(value[:120] or " ") for value in (rows or ["空文件"])]),
-            ]
-            children.append(dict(kind="box", key="fp-card-hero", direction="column", gap="xs",
-                                 node_style=ceramic, children=hero_children))
-
-        for title, paths in groups:
-            visible = paths[page*3:page*3+3]
-            if not visible:
-                continue
-            rows = [dict(kind="row", wrap=False, align="center", justify="between", children=[
-                line(title, "caption"), dict(kind="badge", label=str(len(paths)), tone="muted")])]
-            for path in visible:
-                tab = self.bucket.tabs.get(path, {})
-                icon, label, tone = file_kind_meta(path)
-                rows.append(dict(kind="box", direction="row", align="center", gap="xs",
-                                 action_id="card_select_file", popover_trigger=True, tooltip=str(path),
-                                 payload=dict(path=str(path), scope=self.active_scope,
-                                              workspace_id=self.bucket.tree_workspace_id,
-                                              session_id=self.focus.get("session_id")),
-                                 node_style=dict(padding=[4, 5], radius=8, hover=dict(bg="$tint.soft")),
-                                 children=[dict(kind="icon", name=icon, tone=tone, size=13),
-                                           line(path.name, "body", "neutral"),
-                                           dict(kind="text", style="caption", max_lines=1,
-                                                tone="warning" if "draft" in tab else "muted",
-                                                value=f"● {label}" if "draft" in tab else self._file_size(path))]))
-            children.append(dict(kind="box", key="fp-card-mentioned" if paths is self.mentioned else "fp-card-recent",
-                                 direction="column", gap="none", node_style=ceramic, children=rows))
-        if len(children) == 1:
-            children.append(dict(kind="box", direction="column", gap="xs", node_style=ceramic,
-                                 children=[line("暂无可预览文件" if self.tree_root else "未选择工作区", "strong", "neutral"),
-                                           line("从会话或工作区目录选择文件，已移除和未授权的文件会隐藏", "caption")]))
-        if self.card_hint and self.popover_visible:
-            children.append(line(self.card_hint, "caption", "warning"))
-        return dict(kind="column", key="file-preview-card-root", gap="sm", children=children)
+        mode = self.bucket.card_mode
+        segments = []
+        for key, label in (("outputs", "本会话产出"), ("changes", "代码变更")):
+            content = [text(label, "neutral" if key == mode else "muted")]
+            if key == "changes":
+                content.append(dict(kind="badge", label=str(len(self.changes)), tone="accent"))
+            style = dict(radius=6, gap=4, hover=dict(bg="$tint.soft"))
+            if key == mode:
+                style.update(bg="$surface.elevated", elevation="card")
+            segments.append(dict(kind="box", direction="row", align="center", justify="center",
+                                 height=26, grow=True, action_id="card.section", payload=dict(value=key),
+                                 node_style=style, children=content))
+        header = row(segments, key="fp-sections", height=32, padding=3,
+                     node_style=dict(bg="$surface.soft", radius=9))
+        if mode == "changes":
+            rid, path = self.peek or (None, None)
+            group = self.repositories.get(rid)
+            change = next((c for c in group.changes if c.path == path), None) if group else None
+            body, self.bucket.card_page = overview(
+                self.repositories, self.bucket.expanded, "工作区干净" if self.repositories else "没有 Git 仓库",
+                category=self.bucket.category, hint=self.git_error, page=self.bucket.card_page,
+                peek_target=self.peek, peek_diff=group.repo.micro_preview(change) if change else None)
+            stack = [body]
+            while stack:
+                node = stack.pop()
+                stack.extend(node.get("children", []))
+                if node.get("action_id") in ("overview.select", "overview.peek"):
+                    node["payload"]["scope"] = self.active_scope
+        else:
+            outputs = list(self.outputs().items())
+            pages = max(1, (len(outputs)+7)//8)
+            page = self.bucket.card_page = max(0, min(self.bucket.card_page, pages-1))
+            title = [flexible(self.git_root.name if self.git_root else "本会话", "muted")]
+            if pages > 1:
+                title.extend([button("card_prev", "chevron-left", "上一页", disabled=not page),
+                              text(f"{page+1}/{pages}"), button("card_next", "chevron-right", "下一页",
+                                                           disabled=page+1 == pages)])
+            title.append(button("overview.refresh", "refresh-cw", "刷新产出"))
+            children = [row(title, height=30)]
+            for path, size in outputs[page*8:page*8+8]:
+                icon, _, tone = file_kind_meta(path)
+                children.append(dict(kind="box", direction="row", align="center", height=33,
+                                     action_id="card_select_file", tooltip=str(path),
+                                     payload=dict(path=str(path), scope=self.active_scope),
+                                     node_style=dict(gap=7, radius=7, padding=[0, 6], hover=dict(bg="$tint.soft")),
+                                     children=[dict(kind="icon", name=icon, size=16, tone=tone),
+                                               flexible(path.name, tooltip=str(path)), text(file_size_label(size), "muted")]))
+            if not outputs:
+                children.append(row([flexible(self.card_hint or "本会话暂无新增产出", "muted")], height=60))
+            body = dict(kind="column", gap="none", children=children)
+        return dict(kind="column", key="file-preview-card-root", gap="xs",
+                    children=[row([dict(kind="box", grow=True, children=[header]),
+                                   button("card_close", "close", "关闭文件预览")], height=34), body])
 
     def render_popover(self):
-        if self.bucket.current:
-            self.card_context = None
-        elif self.popover_visible:
-            self.load_candidates()
+        self.git_index()
         self.call("ui.render", slot=POPOVER, root=self.build_popover_card())
 
     def sync_popover(self):
@@ -555,12 +509,21 @@ class Plugin:
                 del self.callbacks[key]
                 callback(dict(ok=False, error=dict(code="timeout", message="宿主响应超时")))
         deadlines = []
+        if self.index_due:
+            if now >= self.index_due:
+                self.index_due = None
+                if self.slot or self.popover_visible:
+                    self.load_candidates()
+                    self.sync_popover()
+            else:
+                deadlines.append(self.index_due)
         if self.pending_hide:
             deadline, _, _, scope, operation = self.pending_hide
             if deadline <= now:
                 self.pending_hide = None
                 if operation == self.slot_op_id and scope == self.active_scope:
                     self.release()
+                    self.git_dirty = True
             else:
                 deadlines.append(deadline)
         for sync_id, sync in list(self.pending_sync.items()):
@@ -629,7 +592,8 @@ class Plugin:
                     self.document["warning"] = "宿主未提供文件地址，可使用系统快速查看"
                 self.publish()
 
-        self.call("webview.grant_file_url", received, path=str(path))
+        method = "webview.grant_html_preview" if image_id is None and self.document["kind"] == "html" else "webview.grant_file_url"
+        self.call(method, received, path=str(path))
 
     def queue_slot(self, slot, opening, inspector=False, header=False, moving=False, panel_only=False):
         self.desired_slot_intent = SlotIntent(self.slot_op_id, self.active_scope, slot, opening,
@@ -648,16 +612,24 @@ class Plugin:
         if not intent or self.slot_in_flight:
             return
         self.desired_slot_intent = None
-        self.slot_in_flight = intent
         slot = intent.slot
         params = dict(open=intent.opening)
+        if slot == TAB and self.scoped:
+            params["target_view"] = "current"
         if intent.opening and slot == TAB:
             params.update(focus=not intent.header, icon="file-text",
-                          title=intent.path.name if intent.path else "文件预览",
+                          title=f"文件预览 · {intent.path.name}" if intent.path else "文件预览",
                           badge=str(len(self.bucket.tabs)) if self.bucket.tabs else "")
-            self.command_tab_scope = intent.scope
+            if not self.scoped or not intent.scope.startswith("view:"):
+                self.command_tab_scope = intent.scope
         elif intent.opening and intent.inspector:
             params["role"] = "inspector"
+
+        # focus=false 只更新标签元数据，不占用导航回执，避免挡住宿主紧接着的缩回通知。
+        if intent.header:
+            self.call("ui.set_command_tab", **params)
+            return
+        self.slot_in_flight = intent
 
         def response(frame):
             self.slot_in_flight = None
@@ -666,7 +638,7 @@ class Plugin:
                 self.visible_op_id = None
                 self.visible_slot = self.visible_scope = None
                 self.visible_inspector = False
-            elif frame.get("ok") and not intent.header:
+            elif frame.get("ok"):
                 if intent.opening:
                     self.confirm_open(intent)
                 elif self.visible_slot == slot:
@@ -681,7 +653,7 @@ class Plugin:
                 if (slot == PANEL and not intent.panel_only and self.command_tab_scope
                         and self.focus.get("view") == "command"):
                     self.queue_slot(TAB, False)
-            elif not intent.header:
+            else:
                 if frame.get("ok") or (not timeout and self.visible_op_id == intent.op_id):
                     foreign_tab = self.command_tab_scope not in (None, self.active_scope)
                     if slot == PANEL and frame.get("ok") and (self.pinned_tab_scope or
@@ -712,7 +684,7 @@ class Plugin:
         self.slot_op_id += 1
         self.pending_hide = None
         self.slot = slot
-        if slot == TAB and self.active_scope.startswith("view:plugin:"):
+        if not self.scoped and slot == TAB and self.active_scope.startswith("view:plugin:"):
             self.pinned_tab_scope = self.active_scope
         inspector = inspector or self.active_scope.startswith("view:") or (moving and self.visible_inspector)
         self.queue_slot(slot, True, inspector, moving=moving)
@@ -728,7 +700,8 @@ class Plugin:
                                                       workspace_id=t["workspace_id"])
                                                  for p, t in self.bucket.tabs.items()],
                        # 锚点只随本次打开下发，后续保存、刷新沿用页面选区。
-                       document=self.document, anchor=tab.pop("anchor", None), draft=tab.get("draft"),
+                       mode=tab.get("mode"), diffLayout=tab.get("diffLayout"), document=self.document,
+                       anchor=tab.pop("anchor", None), draft=tab.get("draft"),
                        syncedSeq=tab.get("syncedSeq", 0))
         try:
             self.post(**payload)
@@ -738,13 +711,13 @@ class Plugin:
                 raise
             if "source" not in doc:
                 summary = {k: doc[k] for k in ("path", "name", "size", "revision", "extension")}
-                summary.update(kind="binary", read_only=True, dump="", warning="内容超过消息上限，请用系统快速查看")
+                summary.update(kind="binary", read_only=True, warning="内容超过消息上限，请用系统快速查看")
                 payload["document"] = summary
                 self.post(**payload)
                 return
             # 派生字段可以丢弃，源码、草稿和保存基线必须保留。
             compact = {k: v for k, v in doc.items() if k not in ("pretty", "data", "rows", "headers", "cells")}
-            compact.update(kind="text", warning=doc["warning"] if doc.get("conflict") else "文件较大，已关闭结构树预览")
+            compact.update(kind="html" if doc["kind"] == "html" else "text", warning=doc["warning"] if doc.get("conflict") else "文件较大，已关闭结构树预览")
             payload["document"] = compact
             try:
                 self.post(**payload)
@@ -756,12 +729,19 @@ class Plugin:
                 self.post(**payload)
 
     def read_document(self, path, tab):
-        if path.is_file():
+        self.git_index()
+        change = self.changes.get(path)
+        if change and change[1].status == "D" and not path.exists():
+            doc = dict(kind="deleted", name=path.name, path=str(path), size=0, source="",
+                       read_only=True, extension=path.suffix[1:], language=path.suffix[1:])
+        elif path.is_file() and path.resolve() == path:
             doc = preview(path, self.roots.get(tab["workspace_id"]),
                           self.settings.get("allow_edit", True), tab["revision"])
         else:
             doc = dict(kind="binary", name=path.name, path=str(path), size=0,
-                       read_only=True, warning="文件已移除", dump="")
+                       read_only=True, extension=path.suffix[1:], warning="文件已移除")
+        if change:
+            doc["change"] = change[1].status
         current_digest = doc.get("digest")
         if "disk_digest" in tab and tab["disk_digest"] != current_digest:
             tab["revision"] += 1
@@ -801,9 +781,20 @@ class Plugin:
     def message(self, m):
         action = m["type"]
         path = self.bucket.current
+        if action == "tab.view":
+            # 切换话题前发出的偏好可能稍后到达，只能写回仍然打开的原标签。
+            bucket = self.scopes.get(m["scope"])
+            tab = bucket.tabs.get(Path(m["path"])) if bucket else None
+            if tab and m["mode"] in ("preview", "diff", "edit", "pretty"):
+                tab["mode"] = m["mode"]
+                if m.get("diffLayout") in ("split", "unified"):
+                    tab["diffLayout"] = m["diffLayout"]
+            return
         if (action not in ("ready", "draft", "save", "sync_draft.ack")
                 and m.get("scope", self.active_scope) != self.active_scope):
             return
+        if "content64" in m:
+            m["content"] = base64.b64decode(m.pop("content64"), validate=True).decode()
         if action == "ready":
             self.ready = True
             # 只有重挂载后的首次握手可接收提前签发的授权。再次握手时宿主可能已回收旧句柄。
@@ -815,6 +806,54 @@ class Plugin:
                 self.publish()
             else:
                 self.refresh()
+        elif action == "index":
+            self.index_requested = True
+            self.load_candidates(refresh=bool(m.get("refresh")))
+            if m.get("refresh") and path:
+                self.refresh(update_header=False)
+        elif action in ("output", "change"):
+            self.open_index(Path(m["path"]), action == "change")
+        elif action == "diff.base" and path and str(path) == m["path"]:
+            pair = self.changes.get(path)
+            if not pair:
+                self.post(type="diff.base", id=m["id"], warning="变更已失效，请刷新")
+                return
+            group, change = pair
+            base = group.repo.preview(change)
+            # HEAD 独立发送，避免基线、工作副本、未提交草稿三份文本挤在同一帧。
+            self.post(type="diff.base", id=m["id"], scope=self.active_scope, path=str(path),
+                      warning=base.warning, original64=base64.b64encode(base.original.removeprefix("\ufeff").encode()).decode())
+        elif action == "html.source" and path and str(path) == m["path"] and self.document and self.document.get("large"):
+            reply = dict(type="html.source", id=m["id"], scope=self.active_scope, path=str(path))
+            try:
+                if path.resolve() != path or not path.is_file():
+                    raise ValueError("文件已移除或路径已变化")
+                with path.open("rb") as stream:
+                    data = stream.read(TEXT_LIMIT)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.post(**reply, error=str(error))
+                return
+            # 不补齐边界处的不完整 UTF-8 字符，Base64 避免大量转义字符撑破帧预算。
+            source = codecs.getincrementaldecoder("utf-8-sig")(errors="replace").decode(data, final=False)
+            self.post(**reply, source64=base64.b64encode(source.encode()).decode())
+        elif action == "html.draft" and path and str(path) == m["path"] and self.document["kind"] == "html":
+            generation = self.generation
+            def received(reply):
+                url = reply.get("result", {}).get("url")
+                if generation != self.generation:
+                    if url:
+                        self.call("webview.revoke_file_url", url=url)
+                    return
+                if url:
+                    self.urls.add(url)
+                self.post(type="html.draft", id=m["id"], scope=self.active_scope, url=url)
+            params = {"path": str(path)}
+            if "content" in m:
+                params["draft_content"] = m["content"]
+            self.call("webview.grant_html_preview", received, **params)
+        elif action == "html.release" and m.get("url") in self.urls:
+            self.urls.remove(m["url"])
+            self.call("webview.revoke_file_url", url=m["url"])
         elif action == "tree.width":
             self.tree_width = max(128, min(480, int(m["width"])))
             if self.width_file:
@@ -854,6 +893,11 @@ class Plugin:
                 watermark = max(tab["saved_seq"], tab["syncedSeq"], m.get("editSeq", 0))
                 if watermark:
                     self.bucket.path_watermarks[target] = watermark
+                if target != path:
+                    self.post(type="tab.closed", scope=self.active_scope, path=str(target))
+                    if self.slot == TAB:
+                        self.queue_slot(TAB, True, header=True)
+                    return
                 if target == path:
                     self.bucket.current = next(reversed(self.bucket.tabs), None)
                     self.bucket.tree_workspace_id = (self.bucket.tabs[self.bucket.current]["workspace_id"]
@@ -884,6 +928,8 @@ class Plugin:
                 entries = m["entries"] if action == "sync_draft.ack" else [m]
                 current_changed = False
                 for entry in entries:
+                    if "content64" in entry:
+                        entry["content"] = base64.b64decode(entry["content64"], validate=True).decode()
                     target = Path(entry["path"])
                     tab = bucket.tabs.get(target) if bucket else None
                     if not tab:
@@ -958,9 +1004,19 @@ class Plugin:
             if tab["syncedSeq"] <= seq:
                 tab.pop("draft", None)
             self.post(**reply, ok=True, revision=tab["revision"])
+            self.git_dirty = True
+            for other in self.scopes.values():
+                if other is bucket or target not in other.tabs:
+                    continue
+                peer = other.tabs[target]
+                if "draft" in peer:
+                    peer["conflict"] = True
+                    if other is self.bucket and target == path:
+                        self.refresh(update_header=False)
             self.call("app.toast", tone="success", message=f"已保存 {target.name}")
             if active:
                 self.refresh()
+                self.publish_index()
         elif path and m.get("path") == str(path):
             if action == "pdf.pages":
                 self.bucket.tabs[path]["meta"]["pages"] = m["pages"]
@@ -989,6 +1045,52 @@ class Plugin:
             elif action == "page" and self.document["kind"] == "sqlite":
                 self.post(type="page", path=str(path), **database(path, m["table"], max(0, int(m["page"]))))
 
+    def open_file(self, p):
+        path = Path(p["path"])
+        # 仅旧宿主省略 context 时沿用焦点，显式空来源必须按只读单文件打开。
+        context = p.get("context", self.focus) or {}
+        view = context.get("view", "command")
+        workspace = context.get("workspace_id")
+        session = context.get("session_id") or context.get("scope_id")
+        scope = scope_for(context)
+        if view == self.focus.get("view") and view != "command":
+            scope = self.active_scope
+        if self.focus_initialized and view == "command":
+            if session and session not in self.session_workspaces:
+                return
+            if not session and workspace and workspace not in self.roots:
+                return
+            if not session and workspace is None and self.focus.get("view") == view:
+                scope = scope_for(self.focus)
+                if scope not in self.scopes:
+                    return
+        bucket = self.bucket_for(scope, workspace)
+        path = path.resolve()
+        bucket.select(path, workspace, parse_anchor(p.get("anchor")))
+        bucket.tabs[bucket.current].pop("output", None)
+        bucket.tabs[bucket.current]["awaiting_focus"] = "context" not in p and not self.focus_initialized
+        if self.focus_initialized and (view != self.focus["view"] or scope != self.active_scope):
+            self.trim()
+            return
+        self.active_scope, self.bucket = scope, bucket
+        self.trim()
+        presentation = p.get("presentation")
+        inspector = (presentation == "inspector"
+                     or context.get("view", "command") != "command"
+                     or self.focus.get("view", "command") != "command")
+        if presentation == "tab" or (self.scoped and view != "command" and self.slot == TAB):
+            slot = TAB
+        elif inspector:
+            slot = PANEL
+        else:
+            # 普通指挥台的 panel 是建议，已有槽位和用户设置优先。
+            slot = self.slot or self.settings.get("default_open_slot", PANEL)
+        if self.slot == slot and self.visible_op_id == self.slot_op_id:
+            self.refresh()
+        else:
+            self.show(slot, inspector=inspector)
+        self.sync_popover()
+
     def handle(self, frame):
         event = frame.get("event") or frame.get("method")
         p = frame.get("params", {})
@@ -1004,58 +1106,28 @@ class Plugin:
             handled = path.is_absolute() and path.is_file()
             emit(dict(id=frame["id"], ok=True, result=dict(handled=handled)))
             if handled:
-                # 仅旧宿主省略 context 时沿用焦点，显式空来源必须按只读单文件打开。
-                context = p.get("context", self.focus) or {}
-                view = context.get("view", "command")
-                workspace = context.get("workspace_id")
-                session = context.get("session_id")
-                scope = scope_for(context)
-                if self.focus_initialized and view == "command":
-                    if session and session not in self.session_workspaces:
-                        return
-                    if not session and workspace and workspace not in self.roots:
-                        return
-                    if not session and workspace is None and self.focus.get("view") == view:
-                        scope = scope_for(self.focus)
-                        if scope not in self.scopes:
-                            return
-                bucket = self.bucket_for(scope, workspace)
-                path = path.resolve()
-                self.delivered.pop(path, None)
-                self.delivered[path] = (scope, workspace)
-                if len(self.delivered) > 256:
-                    self.delivered.pop(next(iter(self.delivered)))
-                bucket.select(path, workspace, parse_anchor(p.get("anchor")))
-                bucket.tabs[bucket.current]["awaiting_focus"] = "context" not in p and not self.focus_initialized
-                if self.focus_initialized and (view != self.focus["view"] or scope != self.active_scope):
-                    self.trim()
-                    return
-                self.active_scope, self.bucket = scope, bucket
-                self.trim()
-                presentation = p.get("presentation")
-                inspector = (presentation == "inspector"
-                             or context.get("view", "command") != "command"
-                             or self.focus.get("view", "command") != "command")
-                if presentation == "tab":
-                    slot = TAB
-                elif inspector:
-                    slot = PANEL
+                if self.awaiting_scope:
+                    self.early_files.append(p)
                 else:
-                    # 普通指挥台的 panel 是建议，已有槽位和用户设置优先。
-                    slot = self.slot or self.settings.get("default_open_slot", PANEL)
-                if self.slot == slot and self.visible_op_id == self.slot_op_id:
-                    self.refresh()
-                else:
-                    self.show(slot, inspector=inspector)
-                self.sync_popover()
-        elif event == "app.focus_changed":
+                    self.open_file(p)
+        elif event == "app.view_scope_changed":
+            self.apply_scope(p)
+        elif event == "app.focus_changed" and not self.scoped:
             self.apply_focus(p)
         elif event == "core.session_updated":
             session = p["session"]
             self.session_workspaces[session["id"]] = session["workspace_id"]
+            for bucket in self.scopes.values():
+                if session["id"] in bucket.sessions:
+                    bucket.sessions[session["id"]].stale = True
+            if session["id"] in self.focus.get("session_ids", []):
+                self.git_dirty = True
+                self.index_due = self.index_due or monotonic() + 0.5
         elif event == "core.session_deleted":
             self.session_workspaces.pop(p["session_id"], None)
             self.evict("command:" + p["session_id"])
+            for bucket in self.scopes.values():
+                bucket.sessions.pop(p["session_id"], None)
         elif event in ("host.init", "core.workspace_changed", "settings.updated"):
             if event == "host.init":
                 if p.get("data_dir"):
@@ -1064,8 +1136,20 @@ class Plugin:
                         width = self.width_file.read_text()
                         if width.isdecimal() and len(width) <= 3:
                             self.tree_width = int(width)
-                self.call("app.get_focus_context", lambda reply: self.apply_focus(reply["result"])
-                          if reply.get("ok") and not self.focus_initialized else None)
+                self.awaiting_scope = True
+                def initial(reply):
+                    if self.scoped:
+                        return
+                    if reply.get("ok"):
+                        self.apply_scope(reply["result"])
+                    else:
+                        def legacy(result):
+                            self.awaiting_scope = False
+                            if result.get("ok") and not self.focus_initialized:
+                                self.apply_focus(result["result"])
+                            self.open_waiting_files()
+                        self.call("app.get_focus_context", legacy)
+                self.call("app.get_view_scope", initial)
             bound_id = self.bucket.tabs.get(self.bucket.current, {}).get("workspace_id")
             previous = self.tree_root, self.roots.get(bound_id)
             if "settings" in p:
@@ -1078,6 +1162,9 @@ class Plugin:
                 old_roots = self.roots
                 self.roots = {w["id"]: Path(w["path"]).resolve() for w in snapshot["workspaces"]}
                 removed = old_roots.keys() - self.roots.keys()
+                for key, bucket in list(self.scopes.items()):
+                    if self.scoped and bucket.owner_workspace in removed:
+                        self.evict(key)
                 for workspace in removed:
                     self.evict("command_draft:" + workspace)
                 for session, workspace in list(self.session_workspaces.items()):
@@ -1095,9 +1182,9 @@ class Plugin:
                     self.popover_visible = visible
                     if visible:
                         self.surface_mode = "card"
+                        self.load_candidates(refresh=True)
                         self.render_popover()
                     else:
-                        self.card_context = None
                         if self.surface_mode == "card":
                             self.surface_mode = None
                 elif mode in ("panel", "tab"):
@@ -1108,9 +1195,8 @@ class Plugin:
         elif event == "ui.slot_state" and p["slot"] == POPOVER:
             self.popover_visible = bool(p.get("visible"))
             if self.popover_visible:
+                self.load_candidates(refresh=True)
                 self.render_popover()
-            else:
-                self.card_context = None
         elif event == "ui.slot_state" and p["slot"] in (TAB, PANEL):
             slot = p["slot"]
             flight = self.slot_in_flight
@@ -1136,9 +1222,9 @@ class Plugin:
                 self.slot = self.visible_slot = slot
                 self.visible_scope = self.active_scope
                 self.visible_op_id = self.slot_op_id
-                if slot == TAB:
+                if slot == TAB and (not self.scoped or not self.active_scope.startswith("view:")):
                     self.command_tab_scope = self.active_scope
-                if self.slot_in_flight and not self.slot_in_flight.header:
+                if self.slot_in_flight:
                     self.visible_inspector = self.slot_in_flight.inspector
                 if confirmed:
                     return
@@ -1149,10 +1235,12 @@ class Plugin:
                 if migrating:
                     self.awaiting_mount_ready = False
                     self.post(type="layout", slot=slot)
+                    if slot == TAB:
+                        self.queue_slot(TAB, True, header=True)
                 else:
                     self.refresh()
             elif self.slot == slot:
-                if (self.slot_in_flight and self.slot_in_flight.opening and not self.slot_in_flight.header
+                if (self.slot_in_flight and self.slot_in_flight.opening
                         and self.visible_op_id != self.slot_op_id):
                     # 关闭回执先于隐藏通知时，新打开请求还没有可见确认。
                     return
@@ -1176,31 +1264,40 @@ class Plugin:
         elif event == "ui.action" and p["action_id"] in ("card_prev", "card_next"):
             self.bucket.card_page += 1 if p["action_id"] == "card_next" else -1
             self.render_popover()
-        elif event == "ui.action" and p["action_id"] == "card_select_file":
+        elif event == "ui.action":
+            action = p["action_id"]
             payload = p.get("payload") or {}
-            target = Path(payload.get("path") or "")
-            workspace = self.bucket.tree_workspace_id
-            known = target in self.bucket.tabs or (not self.bucket.current and self.card_context
-                                                    and (target in self.modified or target in self.mentioned))
-            self.card_hint = "文件不在当前会话的授权范围内"
-            if (known and payload.get("scope") == self.active_scope and payload.get("workspace_id") == workspace
-                    and payload.get("session_id") == self.focus.get("session_id") and self.card_allowed(target)):
-                try:
-                    if target.resolve() != target:
-                        self.card_hint = "文件路径已变化，请重新打开浮卡"
-                    elif not target.is_file():
-                        self.card_hint = "文件已移除，请选择其他文件"
-                    elif not os.access(target, os.R_OK):
-                        self.card_hint = "没有读取此文件的权限"
-                    else:
-                        self.card_hint = ""
-                        self.bucket.select(target, workspace)
-                        self.bucket.card_page = 0
-                        self.refresh()
-                        return
-                except (OSError, RuntimeError):
-                    self.card_hint = "无法读取文件，请检查权限"
-            self.sync_popover()
+            if payload.get("scope", self.active_scope) != self.active_scope:
+                return
+            rid = payload.get("repo_id", "")
+            if action == "card.section":
+                self.bucket.card_mode = payload["value"]
+                self.bucket.card_page = 0
+                self.peek = None
+            elif action == "overview.category":
+                self.bucket.category = payload["value"]
+                self.bucket.card_page = 0
+                self.peek = None
+            elif action == "overview.page":
+                self.bucket.card_page += payload["delta"]
+                self.peek = None
+            elif action == "overview.toggle":
+                self.bucket.expanded[rid] = not self.bucket.expanded.get(rid, True)
+            elif action == "overview.refresh":
+                self.load_candidates(refresh=True)
+            elif action == "overview.peek":
+                target = (rid, payload["path"])
+                self.peek = None if target == self.peek else target
+            elif action in ("overview.select", "card_select_file"):
+                diff = action == "overview.select"
+                target = Path(payload["path"])
+                if diff:
+                    target = self.repositories[rid].repo.workspace / target
+                self.open_index(target, diff, card=True)
+                return
+            else:
+                return
+            self.render_popover()
         elif event == "webview.message":
             self.message(p["payload"])
         elif event == "host.shutdown":

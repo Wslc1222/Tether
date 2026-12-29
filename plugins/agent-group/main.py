@@ -82,6 +82,7 @@ class AgentGroupPlugin:
         self.workspaces = {}
         self.runners = {}
         self.view_context = None
+        self.view_scope = None
         self.context_dirty = False
         self.bots = {}
         self.active_workspace_id = None
@@ -219,6 +220,15 @@ class AgentGroupPlugin:
         if context != self.view_context:
             self.view_context = context
             self.rpc("app.set_view_context", context)
+        topic_id = self.topic_id if group else None
+        sessions, paths = self.store.topic_scope(group["id"], topic_id) if topic_id else ([], [])
+        scope = {
+            "scope_id": f"topic:{topic_id}" if topic_id else None,
+            "workspace_id": workspace_id, "session_ids": sessions, "artifact_paths": paths,
+        }
+        if scope != self.view_scope:
+            self.view_scope = scope
+            self.rpc("app.set_view_scope", scope)
 
     def update_settings(self, values):
         self.settings.update((key, values[key]) for key in DEFAULT_SETTINGS.keys() & values.keys())
@@ -313,6 +323,7 @@ class AgentGroupPlugin:
 
     def session_tags_changed(self):
         self.session_tags_dirty = True
+        self.context_dirty = True
 
     def generate_topic_title(self, group_id, topic_id, text):
         # 宿主异步生成，回包和手动重命名在同一事件循环中串行处理。

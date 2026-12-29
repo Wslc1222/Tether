@@ -177,13 +177,14 @@ impl TetherWindow {
         if !manifest.webview_owns(slot) {
             return;
         }
+        let owns_right = manifest.webview_owns(PluginSlot::RightPanel);
         if slot != PluginSlot::CommandTab
-            && self.plugins.active_command_tab.as_deref() == Some(id)
+            && self.plugins.tabs(&self.view).active.as_deref() == Some(id)
             && manifest.webview_owns(PluginSlot::CommandTab)
         {
-            self.plugins.active_command_tab = None;
+            self.plugins.tabs_mut(&self.view).active = None;
         }
-        if slot != PluginSlot::RightPanel && manifest.webview_owns(PluginSlot::RightPanel) {
+        if slot != PluginSlot::RightPanel && owns_right {
             if self.persistent_panel_owner() == Some(id) {
                 self.set_plugin_panel_open(false, cx);
                 self.plugins.right.panel_plugin = None;
@@ -222,6 +223,15 @@ impl TetherWindow {
         };
         if let Some(id) = self
             .plugins
+            .tabs(&self.view)
+            .active
+            .as_deref()
+            .filter(|id| owns(id, PluginSlot::CommandTab))
+        {
+            return Some((id, PluginSlot::CommandTab));
+        }
+        if let Some(id) = self
+            .plugins
             .right
             .inspector
             .as_ref()
@@ -236,15 +246,12 @@ impl TetherWindow {
         {
             return Some((id, PluginSlot::RightPanel));
         }
-        let (id, slot) = match &self.view {
-            View::Plugin(id) => (id.as_str(), PluginSlot::MainView),
-            View::Command => (
-                self.plugins.active_command_tab.as_deref()?,
-                PluginSlot::CommandTab,
-            ),
-            _ => return None,
-        };
-        owns(id, slot).then_some((id, slot))
+        if self.plugins.tabs(&self.view).active.is_none() {
+            if let View::Plugin(id) = &self.view {
+                return owns(id, PluginSlot::MainView).then_some((id, PluginSlot::MainView));
+            }
+        }
+        None
     }
 
     #[cfg(target_os = "macos")]
@@ -412,11 +419,8 @@ impl TetherWindow {
     }
 
     fn active_tab_card_entry(&self) -> Option<(&str, &str)> {
-        if self.view != View::Command {
-            return None;
-        }
-        let id = self.plugins.active_command_tab.as_deref()?;
-        let entry = self.plugins.right.tab_entries.get(id)?;
+        let id = self.plugins.tabs(&self.view).active.as_deref()?;
+        let entry = self.plugins.tabs(&self.view).entries.get(id)?;
         let card = self.plugins.cards.get(id)?;
         let action = card
             .snapshot
@@ -615,7 +619,7 @@ impl TetherWindow {
     ) -> Option<Stateful<Div>> {
         let palette = Palette::current(cx);
         // 标签占用会话区时，仅保留该入口已有的浮卡胶囊，不显示发送提示。
-        let tab = if self.plugins.active_command_tab.is_some() {
+        let tab = if self.plugins.tabs(&self.view).active.is_some() {
             Some(self.active_tab_card_entry()?)
         } else {
             None
@@ -1053,6 +1057,7 @@ impl TetherWindow {
             &self.thumbnails,
             &self.plugins.right_panel_triggers,
             &self.plugins.popover_triggers,
+            None,
             &mut None,
             window,
             cx,
@@ -1202,21 +1207,21 @@ impl TetherWindow {
     )> {
         // 回到指挥台时可能同时恢复另一个持久右栏。只让刚升格的前台标签
         // 接续其来源动画，不改变 right_surface 对右栏、Inspector 的优先级。
-        if self.view == View::Command
-            && self.plugins.right.inspector.is_none()
+        if self.plugins.right.inspector.is_none()
             && self.plugin_panel_open
             && self.shell_drag.is_none()
         {
             if let Some(id) = self
                 .plugins
-                .active_command_tab
+                .tabs(&self.view)
+                .active
                 .as_ref()
                 .filter(|id| self.persistent_panel_owner() != Some(id.as_str()))
             {
                 if let Some(entry) = self
                     .plugins
-                    .right
-                    .tab_entries
+                    .tabs(&self.view)
+                    .entries
                     .get(id)
                     .filter(|entry| self.surface_morph.tracks_tab(id, entry))
                 {
@@ -1272,12 +1277,12 @@ impl TetherWindow {
             });
         }
         self.plugins
-            .active_command_tab
+            .tabs(&self.view)
+            .active
             .as_ref()
-            .filter(|_| self.view == View::Command)
             .map(|id| SurfaceSelection {
                 plugin_id: id.clone(),
-                entry_id: right.tab_entries.get(id).cloned(),
+                entry_id: self.plugins.tabs(&self.view).entries.get(id).cloned(),
                 mode: SurfaceMode::Tab,
             })
     }
@@ -1329,7 +1334,7 @@ impl TetherWindow {
             }
             if active.mode == SurfaceMode::Card
                 && entry.explicit()
-                && !(*view == View::Command && self.plugins.active_command_tab.is_some())
+                && self.plugins.tabs(view).active.is_none()
             {
                 self.plugins.right.popover = Some(PluginPopoverState {
                     plugin_id: id.clone(),
@@ -1340,8 +1345,7 @@ impl TetherWindow {
         }
         if active.mode == SurfaceMode::Panel
             && self.plugins.right_panel_allowed(id, view)
-            && !(*view == View::Command
-                && self.plugins.active_command_tab.as_ref() == Some(id)
+            && !(self.plugins.tabs(view).active.as_ref() == Some(id)
                 && self.plugins.cards[id]
                     .snapshot
                     .manifest
@@ -1446,15 +1450,12 @@ impl TetherWindow {
                     .is_some_and(|id| {
                         let card = &self.plugins.cards[id];
                         let manifest = &card.snapshot.manifest;
-                        let conflict = match &self.view {
-                            View::Command => {
-                                self.plugins.active_command_tab.as_deref() == Some(id)
-                                    && manifest.webview_owns(PluginSlot::CommandTab)
+                        let conflict = match self.plugins.tabs(&self.view).active.as_deref() {
+                            Some(tab) => tab == id && manifest.webview_owns(PluginSlot::CommandTab),
+                            None => {
+                                matches!(&self.view,View::Plugin(owner) if owner==id)
+                                    && manifest.webview_owns(PluginSlot::MainView)
                             }
-                            View::Plugin(owner) => {
-                                owner == id && manifest.webview_owns(PluginSlot::MainView)
-                            }
-                            _ => false,
                         };
                         card.snapshot.enabled
                             && !(conflict && manifest.webview_owns(PluginSlot::RightPanel))
@@ -1560,6 +1561,7 @@ impl TetherWindow {
                 state.auto_open_suppressed = false;
             }
         }
+        let tab_active = self.plugins.tabs(&self.view).active.is_some();
         let state = self
             .plugins
             .right
@@ -1569,7 +1571,7 @@ impl TetherWindow {
         if !dockable
             || self.plugins.right.popover.is_some()
             || state.auto_open_suppressed
-            || (self.view == View::Command && self.plugins.active_command_tab.is_some())
+            || tab_active
             || panel_visible
             || self.plugins.dialog.is_some()
             || self.plugins.modal.is_some()
@@ -1623,7 +1625,7 @@ impl TetherWindow {
     }
 
     pub(in crate::ui) fn inspector_expands_in_modal(&self, plugin: &str) -> bool {
-        self.view != View::Command
+        !self.plugins.accepts_tabs(&self.view)
             && self
                 .plugins
                 .right
@@ -1886,6 +1888,7 @@ impl TetherWindow {
             } else {
                 &self.plugins.popover_triggers
             },
+            None,
             &mut None,
             window,
             cx,
@@ -2170,6 +2173,36 @@ impl TetherWindow {
         let card = self.plugins.cards.get_mut(id)?;
         let manifest = &card.snapshot.manifest;
         let has_main_header = manifest.slots.contains(&PluginSlot::MainHeader);
+        let header_tabs = self
+            .plugins
+            .tabs_by_view
+            .get(&self.view)
+            .filter(|tabs| !tabs.items.is_empty());
+        let mut has_strip = false;
+        if header_tabs.is_some() {
+            if let Some(root) = card.snapshot.views.get(&PluginSlot::MainHeader) {
+                root.visit(&mut |node| {
+                    has_strip |= matches!(node, tether_plugins::UiNode::TabStrip(_))
+                });
+            }
+        }
+        let compact = header_tabs.filter(|_| !has_strip).map(|tabs| {
+            super::tab_strip::render_with_aux(
+                crate::ui::tab_strip::TabStrip {
+                    items: vec![],
+                    active_id: None,
+                    add_tooltip: None,
+                    grow: false,
+                    max_width: 150.,
+                    reorder_from: None,
+                },
+                Some(tabs),
+                format!("aux-tabs:{id}").into(),
+                window,
+                cx,
+                |_, _, _, _| {},
+            )
+        });
         let hide_header = manifest
             .entries
             .rail
@@ -2189,6 +2222,7 @@ impl TetherWindow {
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    None,
                     &mut tools,
                     window,
                     cx,
@@ -2202,6 +2236,7 @@ impl TetherWindow {
                 .h(px(CHROME_TOP))
                 .gap_2()
                 .justify_end()
+                .children(compact)
                 .children(header_tools)
                 .children(tools.take()),
         );
@@ -2215,6 +2250,7 @@ impl TetherWindow {
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    header_tabs,
                     &mut tools,
                     window,
                     cx,
@@ -2389,6 +2425,7 @@ impl TetherWindow {
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    None,
                     &mut None,
                     window,
                     cx,
@@ -2475,8 +2512,7 @@ impl TetherWindow {
             for &slot in &card.snapshot.manifest.slots {
                 let show = match slot {
                     PluginSlot::CommandTab => {
-                        self.view == View::Command
-                            && self.plugins.active_command_tab.as_ref() == Some(id)
+                        self.plugins.tabs(&self.view).active.as_ref() == Some(id)
                     }
                     PluginSlot::RightPanel => {
                         panel
@@ -2502,6 +2538,7 @@ impl TetherWindow {
                         .modal
                         .as_ref()
                         .is_some_and(|modal| &modal.plugin_id == id),
+                    PluginSlot::MainView if self.plugins.tabs(&self.view).active.is_some() => false,
                     PluginSlot::MainView | PluginSlot::MainHeader | PluginSlot::HeaderTools => {
                         matches!(&self.view, View::Plugin(selected) if selected == id)
                     }
@@ -2594,13 +2631,13 @@ impl TetherWindow {
             self.state.prepare_referenced_timelines(runtime, sessions);
         }
         let mut entries: Vec<_> = self.right_surface().into_iter().collect();
-        if let Some(id) = &self.plugins.active_command_tab {
+        if let Some(id) = &self.plugins.tabs(&self.view).active {
             if visible.contains(&(id.clone(), PluginSlot::CommandTab))
                 && !entries.iter().any(|s| s.mode == SurfaceMode::Tab)
             {
                 entries.push(SurfaceSelection {
                     plugin_id: id.clone(),
-                    entry_id: self.plugins.right.tab_entries.get(id).cloned(),
+                    entry_id: self.plugins.tabs(&self.view).entries.get(id).cloned(),
                     mode: SurfaceMode::Tab,
                 });
             }

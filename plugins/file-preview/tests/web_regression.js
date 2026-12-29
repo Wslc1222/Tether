@@ -59,7 +59,7 @@ const sent=[];
 let message, sequence=0;
 const context=vm.createContext({
   undoFrames:process.argv.includes("--undo-refresh") ? JSON.parse(fs.readFileSync(0,"utf8")) : null,
-  assert, sent, Blob, URL, resolveObjectURL, setTimeout,clearTimeout, innerWidth:880, NodeFilter:{SHOW_TEXT:4},
+  assert, sent, Blob, URL, atob, btoa, TextEncoder, TextDecoder, resolveObjectURL, setTimeout,clearTimeout, innerWidth:880, NodeFilter:{SHOW_TEXT:4},
   requestAnimationFrame:fn=>fn(),
   ResizeObserver:class {
     constructor(callback) { this.callback=callback; }
@@ -93,7 +93,7 @@ const context=vm.createContext({
   },
   deliver:payload=>message({payload:{scope:"command:a",stateSeq:++sequence,...payload}})
 });
-for(const file of ["web/icons.js","web/render.js","web/app.js"]) {
+for(const file of ["web/icons.js","web/render.js","web/sidebar.js","web/diff.js","web/app.js"]) {
   vm.runInContext(fs.readFileSync(path.resolve(__dirname,"..",file),"utf8"),context,{filename:file});
 }
 vm.runInContext(`
@@ -152,7 +152,7 @@ paint("edit");
 editor.value="unsaved B"; editor.oninput();
 const groupEditor=editor;
 aside.hidden=false;
-search.value="group";
+section="files";search.value="group";
 browse();
 const oldRequest=sent.at(-1);
 deliver({type:"workspace",root:"/command-A"});
@@ -258,7 +258,12 @@ assert.equal($("#changes").hidden,false);
 deliver(stateFor("a.html","saved",1,"html"));
 paint("edit");
 editor.value="<p>draft</p>"; editor.oninput(); flush(); paint("preview");
-assert.match(canvas.childNodes[0].srcdoc,/draft/);
+const draftRequest=sent.at(-1);
+assert.equal(draftRequest.type,"html.draft");
+assert.match(draftRequest.content,/draft/);
+deliver({type:"html.draft",id:draftRequest.id,url:"tether-plugin://file-preview/_html/test/index.html"});
+assert.equal(canvas.childNodes[0].src,"tether-plugin://file-preview/_html/test/index.html");
+assert.equal(canvas.childNodes[0].srcdoc,undefined);
 assert.equal(canvas.childNodes[0].sandbox,"allow-scripts");
 const jsonFile=stateFor("pretty.json",'{"x":1}',1,"json");
 jsonFile.document.data={x:1};
@@ -410,8 +415,8 @@ const png=stateFor("fit.png",null,1,"image");
 png.document.file_url="tether-plugin://file-preview/_file/picture";
 deliver(png);
 const stage=canvas.childNodes[0], pictureNode=stage.childNodes[0];
-const zoom=tools.childNodes.find(n=>n.tag==="small");
-const control=label=>tools.childNodes.find(n=>n.title===label);
+const zoom=canvas.lastChild.childNodes.find(n=>n.tag==="small");
+const control=label=>[...tools.childNodes,...canvas.lastChild.childNodes].find(n=>n.title===label);
 pictureNode.onerror();
 assert.match($("#notice").textContent,/图片无法载入/);
 Object.assign(stage,{clientWidth:24,clientHeight:16});
@@ -488,7 +493,7 @@ vm.runInContext(`
   assert.equal(search.value,"");
   assert.ok(find.hidden);
   assert.equal(query.value,"");
-  assert.equal(sent.at(-1).type,"browse");
+  assert.equal(sent.at(-1).type,"index");
   assert.equal(sent.at(-1).scope,b);
   deliver({type:"tree",id:stale.id,items:[{name:"stale",path:"/root/stale"}]});
   assert.doesNotMatch(nav.textContent,/stale/);
@@ -555,7 +560,7 @@ vm.runInContext(`
   const originalEditor=editor;
   readingScale.lastChild.onclick();
   assert.equal(canvas.style["--scale"],1.1);
-  assert.equal(findAction.parentNode,menu);
+  assert.equal(findAction.parentNode,actions);
   assert.ok(document.body.classes.has("is-panel"));
   deliver({type:"layout",scope:fresh.scope,slot:"command_tab",slot_op_id:10});
   assert.ok(document.body.classes.has("is-tab") && !aside.hidden);
@@ -571,13 +576,97 @@ vm.runInContext(`
   toolbar();
   assert.equal(filter.parentNode,menu);
   assert.equal(pager.parentNode,tools);
-  assert.equal(findAction.parentNode,menu);
+  assert.equal(findAction.parentNode,actions);
   bar.clientWidth=720;
   arrange();
   assert.equal(filter.parentNode,tools);
   assert.equal(filter.value,"active");
   assert.equal(findAction.parentNode,actions);
 
+}
+`,context);
+
+vm.runInContext(`
+{
+  const review=stateFor("work.js","let a = 2;\\nkeep\\nnew");
+  review.mode="diff";review.document.change="M";
+  review.document.original="let a = 1;\\nkeep\\nold";
+  deliver(review);
+  assert.equal(hunks.length,2);
+  assert.equal(diffStats.textContent,"+2−2");
+  assert.equal(diffCounter.textContent,"1/2");
+  jumpHunk(1);assert.equal(diffCounter.textContent,"2/2");
+  const changed=canvas.firstChild.children.find(e=>e.className==="diff-cell add").lastChild;
+  assert.equal(changed.contentEditable,"plaintext-only");
+  assert.ok(changed.children.some(child=>child.tag==="mark"));
+  changed.innerText="let a = 3;";
+  changed.oninput();flush();
+  assert.equal(sent.at(-1).content,"let a = 3;\\nkeep\\nnew");
+  paint("edit");assert.equal(editor.value,sent.at(-1).content);
+  editor.value+="!";editor.oninput();flush();paint("diff");
+  assert.match(canvas.textContent,/new!/);
+  const originalGrid=canvas.firstChild;
+  deliver({type:"layout",slot:"command_tab"});
+  assert.equal(canvas.firstChild,originalGrid);
+  assert.ok(canvas.firstChild.className.includes("dual"));
+  save();
+  const job=sent.at(-1);
+  assert.equal(job.content,"let a = 3;\\nkeep\\nnew!");
+  deliver({type:"save.result",scope:job.scope,path:job.path,savingSeq:job.savingSeq,
+           baseRevision:job.revision,revision:2,ok:true});
+  assert.equal(dirty,false);
+  const gone=stateFor("gone.txt","",1,"deleted");
+  Object.assign(gone.document,{original:"old",change:"D",read_only:true});
+  deliver(gone);
+  assert.equal(diffStats.textContent,"+0−1");
+  assert.equal(canvas.firstChild.lastChild.lastChild.contentEditable,undefined);
+  const pkg=stateFor("sample.dmg",null,1,"binary");
+  deliver(pkg);
+  assert.match(canvas.textContent,/macOS 磁盘映像/);
+  assert.doesNotMatch(canvas.textContent,/十六进制/);
+  assert.equal($("#toolbar").hidden,true);
+  assert.equal(actions.children.length,5);
+  assert.equal(actions.parentNode,$("#primary"));
+}
+`,context);
+
+vm.runInContext(`
+{
+  const topic = id => "view:plugin:room:topic:"+id;
+  const demo = id => {
+    const data=stateFor("demo.js","const first = 3");
+    data.scope=topic(id);
+    Object.assign(data.document,{original:"const sample = 3",change:"M"});
+    return data;
+  };
+  deliver(demo("A"));
+  tools.firstChild.firstChild.onclick();
+  tools.children.find(node=>node.className==="segment layouts").lastChild.onclick();
+  assert.equal(sent.at(-1).type,"tab.view");
+  assert.equal(sent.at(-1).diffLayout,"split");
+  deliver({type:"scope.leave",scope:topic("A")});
+  deliver(demo("B"));
+  assert.equal(activeView,"edit");
+  deliver(demo("A"));
+  assert.equal(activeView,"diff");
+  assert.ok(canvas.firstChild.className.includes("dual"));
+  deliver({type:"scope.evict",scope:topic("A")});
+  deliver(demo("A"));
+  assert.equal(activeView,"edit");
+  const large=stateFor("large.html",null,1,"html");
+  Object.assign(large.document,{large:true,read_only:true,change:"M",file_url:"tether-plugin://file-preview/_html/test/index.html"});
+  deliver(large);
+  assert.equal(canvas.firstChild.src,large.document.file_url);
+  assert.doesNotMatch(tools.firstChild.textContent,/对比/);
+  tools.firstChild.lastChild.onclick();
+  const msg=sent.at(-1);
+  assert.equal(msg.type,"html.source");
+  deliver({...msg,source64:btoa("<!doctype html>")});
+  assert.equal(canvas.firstChild.tag,"pre");
+  assert.match(canvas.textContent,/doctype/);
+  assert.match($("#warning").textContent,/512 KiB/);
+  tools.firstChild.firstChild.onclick();
+  assert.equal(canvas.firstChild.src,large.document.file_url);
 }
 `,context);
 
@@ -635,7 +724,7 @@ const markup=fs.readFileSync(path.resolve(__dirname,"../web/index.html"),"utf8")
 const shell=markup.indexOf('class="fp-canvas-shell"');
 assert.ok(markup.indexOf('id="warning"')<shell && shell<markup.indexOf('id="find"'));
 assert.ok(markup.indexOf('id="find"')<markup.indexOf('id="canvas"'));
-assert.doesNotMatch(fs.readFileSync(path.resolve(__dirname,"../web/index.html"),"utf8"),/id="slot"/);
+assert.match(markup,/id="expand"/);
 const css=fs.readFileSync(path.resolve(__dirname,"../web/style.css"),"utf8");
 for(const token of [
   "--tether-accent","--tether-accent-fg","--tether-accent-text",

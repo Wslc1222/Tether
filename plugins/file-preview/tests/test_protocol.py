@@ -30,6 +30,8 @@ class ProtocolTests(unittest.TestCase):
                    snapshot={"sessions":[dict(id="a",workspace_id="one"),dict(id="b",workspace_id="two")],
                              "workspaces":[dict(id="one",path=str(self.root)),
                                            dict(id="two",path=str(self.other))]})
+        scope = self.read("app.get_view_scope")
+        self.send(id=scope["id"], ok=False, error={"code":"not_found"})
         request = self.read("app.get_focus_context")
         self.assertEqual(request["params"], {})
         self.send(id=request["id"], ok=True, result=dict(view="command", workspace_id="one",
@@ -71,115 +73,55 @@ class ProtocolTests(unittest.TestCase):
         self.send(id="open",method="ui.open_file",params=dict(path=str(path),anchor="L2-L4",**params))
         self.assertEqual(self.read(),dict(id="open",ok=True,result=dict(handled=handled)))
 
-    def test_candidates_merge_events_with_recent_and_open_through_host(self):
-        outside = self.other / "secret.md"
-        outside.write_text("private")
-        (self.root / "escape.md").symlink_to(outside)
-        photo = self.root / "a photo.png"
-        photo.write_bytes(b"png")
-        self.event("ui.slot_state", slot="popover", visible=True)
-        request = self.read("core.list_session_events")
-        self.assertEqual(request["params"]["session_id"], "a")
-        self.read("ui.render")
-        self.send(id=request["id"], ok=True, result=dict(has_older=True, events=[
-            dict(id="latest", session_id="a", kind=dict(type="assistant_delta",
-                 text="photo.png) 和 `./a.py#L3`，`escape.md`")),
-            dict(id="tool", session_id="a", kind=dict(type="tool_call", locations=[
-                dict(path=str(outside)), dict(path="missing.txt")]))]))
-        older = self.read("core.list_session_events")
-        self.assertEqual(older["params"]["before_id"], "latest")
-        self.send(id=older["id"], ok=True, result=dict(has_older=False, events=[
-            dict(id="earlier", session_id="a", kind=dict(type="completed", changed_files=["a.py"])),
-            dict(id="first", session_id="a", kind=dict(type="assistant_delta", text="查看 [图](a%20"))]))
-        _, mentions, modified = self.read("ui.render")["params"]["root"]["children"]
-        rows = [r["payload"] for r in mentions["children"][1:]]
-        self.assertEqual([r["path"] for r in rows], [str(photo), str(self.a)])
-        self.assertEqual([r["payload"]["path"] for r in modified["children"][1:]], [str(self.b)])
-        self.event("ui.action", action_id="card_select_file", payload=dict(rows[0], path=str(outside)))
-        self.assertIn("授权范围", json.dumps(self.read("ui.render"), ensure_ascii=False))
-        self.event("ui.action", action_id="card_select_file", payload=rows[0])
-        hero = self.read("ui.render")["params"]["root"]["children"][1]
-        self.assertEqual(hero["key"], "fp-card-hero")
-        self.event("ui.slot_state", slot="popover", visible=False)
-        self.event("ui.slot_state", slot="right_panel", visible=True)
-        self.web("ready")
-        grant = self.read("webview.grant_file_url")
-        self.assertEqual(grant["params"]["path"], str(photo))
-        self.send(id=grant["id"], ok=False, error=dict(code="forbidden"))
-        doc = self.payload()["document"]
-        self.assertIsNone(doc["file_url"])
-        self.assertIn("快速查看", doc["warning"])
-
-    def test_recent_delivery_allows_only_the_exact_external_file(self):
-        external = self.root.parent / "shared.txt"
-        external.write_text("shared")
-        sibling = external.with_name("private.txt")
-        sibling.write_text("private")
-        self.start_panel(external)
-        self.assertTrue(self.payload()["document"]["read_only"])
-        self.web("close", path=str(external))
-        self.assertEqual(self.payload()["tabs"], [])
-        self.event("ui.slot_state", slot="popover", visible=True)
-        request = self.read("core.list_session_events")
-        self.read("ui.render")
-        self.send(id=request["id"], ok=True, result=dict(has_older=False, events=[
-            dict(id="1", session_id="a", kind=dict(type="prompt", text=f"`{external}` `{sibling}`"))]))
-        mentions = self.read("ui.render")["params"]["root"]["children"][1]
-        self.assertEqual(len(mentions["children"]), 2)
-        row = mentions["children"][1]["payload"]
-        self.assertEqual(row["path"], str(external))
-        self.event("ui.action", action_id="card_select_file", payload=row)
-        self.read("ui.render")
-        doc = self.payload()["document"]
-        self.assertEqual(doc["source"], "shared")
-        self.assertTrue(doc["read_only"])
-
-    def test_switch_session_ignores_old_candidates_and_outstanding_page(self):
-        (self.other / "other.py").write_text("new")
-        self.event("ui.slot_state", slot="popover", visible=True)
-        old = self.read("core.list_session_events")
-        row = self.read("ui.render")["params"]["root"]["children"][1]["children"][1]
-        self.event("app.focus_changed", view="command", session_id="b", workspace_id="two")
-        new = self.read("core.list_session_events")
-        self.assertEqual(new["params"]["session_id"], "b")
-        self.assertIn("other.py", json.dumps(self.read("ui.render")))
-        self.send(id=old["id"], ok=True, result=dict(has_older=False, events=[
-            dict(id="old", session_id="a", kind=dict(type="prompt", text="a.py"))]))
-        self.event("ui.action", action_id="card_select_file", payload=row["payload"])
-        reply = json.dumps(self.read("ui.render"), ensure_ascii=False)
-        self.assertNotIn("a.py", reply)
-        self.assertIn("授权范围", reply)
-
-    def test_surface_changed_card_renders_and_switches_recent_file(self):
-        self.opening(self.a, presentation="panel")
+    def test_topic_switch_replaces_visible_panel_without_remount(self):
+        def switch(topic):
+            self.event("app.view_scope_changed", view="plugin:room", workspace_id="one",
+                       scope_id="topic:"+topic, session_ids=[], artifact_paths=[])
+        switch("A")
+        self.opening(self.a, context=dict(view="plugin:room", workspace_id="one"))
         self.read("ui.set_right_panel")
-        self.event("ui.slot_state", slot="right_panel", visible=True)
         self.web("ready")
-        self.payload()
-        self.web("open", path=str(self.b))
-        self.payload()
-        self.event("ui.surface_changed", entry_id="toggle_preview", mode="card", visible=True)
-        render = self.read("ui.render")
-        self.assertEqual(render["params"]["slot"], "popover")
-        root = render["params"]["root"]
-        self.assertEqual(root["key"], "file-preview-card-root")
-        self.assertIn("b.md", json.dumps(root["children"][1]))
-        recent = root["children"][2]["children"][1]
-        self.assertEqual(recent["action_id"], "card_select_file")
-        self.assertEqual(recent["payload"]["path"], str(self.a))
-        self.assertNotIn("card_open_panel", json.dumps(root))
-        self.send(id=render["id"], ok=True, result={})
+        self.assertEqual(self.payload()["scope"],"view:plugin:room:topic:A")
+        self.web("draft",path=str(self.a),revision=1,editSeq=1,content="keep A")
+        switch("B")
+        self.payload("scope.leave")
+        self.assertEqual(self.payload()["tabs"],[])
+        self.opening(self.b,context=dict(view="plugin:room",workspace_id="one"))
+        self.assertEqual(self.payload()["document"]["name"], "b.md")
+        switch("A")
+        self.payload("scope.leave")
+        restored=self.payload()
+        self.assertEqual(restored["draft"], "keep A")
+        self.assertEqual(len(restored["tabs"]),1)
+        self.web("slot",slot="command_tab")
+        title = self.read("ui.set_command_tab")["params"]
+        self.assertEqual(title["target_view"],"current")
+        self.assertEqual(title["title"], "文件预览 · a.py")
+        self.assertEqual(self.payload("layout")["scope"],restored["scope"])
 
-        self.event("ui.action", action_id="card_select_file", payload=recent["payload"])
-        # 切换近期文件后刷新 popover 卡片并同步当前文档
-        switched_render = self.read("ui.render")
-        self.assertEqual(switched_render["params"]["slot"], "popover")
-        self.assertIn("a.py", json.dumps(switched_render["params"]["root"]["children"][1]))
-        self.send(id=switched_render["id"], ok=True, result={})
-        self.assertEqual(self.payload()["document"]["name"], "a.py")
-
-        self.event("ui.action", action_id="card_close", slot="popover")
-        self.assertEqual(self.read("ui.set_popover")["params"], {"open": False})
+    def test_paged_outputs_ignore_prose_and_stop_at_last_seen_event(self):
+        self.event("app.view_scope_changed", view="command", workspace_id="one",
+                   scope_id="a", session_ids=["a"], artifact_paths=[])
+        self.event("ui.slot_state", slot="popover", visible=True)
+        request=self.read("core.list_session_events")
+        self.read("ui.render")
+        latest=dict(id="2",session_id="a",kind=dict(type="assistant_delta",text=str(self.b)))
+        self.send(id=request["id"], ok=True, result=dict(has_older=True,events=[latest]))
+        older=self.read("core.list_session_events")
+        self.assertEqual(older["params"]["before_id"],"2")
+        self.send(id=older["id"],ok=True,result=dict(events=[dict(id="1",session_id="a",
+                  kind=dict(type="tool_call",content=[dict(type="diff",path="a.py",old_text="",new_text="old")]))]))
+        card=self.read("ui.render")["params"]["root"]
+        self.assertNotIn(str(self.b),json.dumps(card))
+        row=card["children"][1]["children"][1]
+        self.assertEqual(row["payload"]["path"],str(self.a))
+        self.event("ui.action",action_id="overview.refresh")
+        req=self.read("core.list_session_events")
+        self.read("ui.render")
+        self.send(id=req["id"],ok=True,result=dict(events=[latest],has_older=True))
+        self.read("ui.render")
+        self.event("ui.action",action_id="card_select_file",payload=row["payload"])
+        self.assertTrue(self.read("ui.set_right_panel")["params"]["open"])
 
     def test_host_owns_header_auto_open_and_repeated_actions(self):
         for slot in ("popover", None, "popover"):
@@ -228,7 +170,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(restored["draft"], "立即关闭前的输入")
         self.assertEqual(len(restored["tabs"]), 2)
         self.web("close", path=str(self.b))
-        self.assertEqual(len(self.payload()["tabs"]), 1)
+        self.assertEqual(self.payload("tab.closed")["path"],str(self.b))
 
     def test_stale_close_and_ack_cannot_close_tab_or_clear_conflict(self):
         self.start_panel(self.a)
@@ -308,17 +250,19 @@ class ProtocolTests(unittest.TestCase):
         self.web("browse", id=1, query="a")
         self.assertEqual([i["path"] for i in self.payload("tree")["items"]], [str(other)])
         self.web("draft", path=str(other), revision=1, content="draft B")
-        self.event("app.focus_changed", view=group["view"], workspace_id="one", session_id="a")
-        self.assertEqual(self.payload("workspace")["root"], str(self.root))
+        self.event("app.view_scope_changed", view=group["view"], workspace_id="one", session_ids=[])
+        self.payload("scope.leave")
+        self.assertEqual(self.payload()["root"], str(self.root))
         self.web("open", path=str(self.a))
         state = self.payload()
-        self.assertEqual([t["workspace_id"] for t in state["tabs"]], ["two", "one"])
-        self.web("select", path=str(other))
+        self.assertEqual([t["workspace_id"] for t in state["tabs"]], ["one"])
+        self.event("app.view_scope_changed", view=group["view"], workspace_id="two", session_ids=[])
+        self.payload("scope.leave")
         restored = self.payload()
         self.assertEqual(restored["draft"], "draft B")
         self.assertEqual(restored["root"], str(self.other))
         self.assertFalse(restored["document"]["read_only"])
-        self.event("app.focus_changed", view="settings", workspace_id=None)
+        self.event("app.view_scope_changed", view="settings", workspace_id=None)
         self.web("save", path=str(other), revision=1, content="draft B")
         self.assertTrue(self.payload("save.result")["ok"])
         self.read("app.toast")
@@ -568,6 +512,9 @@ class ProtocolTests(unittest.TestCase):
         html = self.root/"a.html"
         html.write_text("<b>hello</b>")
         self.start_panel(html)
+        grant=self.read("webview.grant_html_preview")
+        self.assertEqual(grant["params"],{"path":str(html)})
+        self.send(id=grant["id"],ok=True,result=dict(url="tether-plugin://file-preview/_html/test/index.html"))
         self.assertEqual(self.payload()["document"]["source"],html.read_text())
         self.web("browse",directory="gone",id=37)
         error = self.payload("tree")
@@ -767,8 +714,15 @@ class ProtocolTests(unittest.TestCase):
         self.event("ui.slot_state",slot="right_panel",visible=False)
         self.event("ui.slot_state",slot="command_tab",visible=True)
         self.assertEqual(self.payload("layout")["slot"],"command_tab")
-        self.assertFalse(select.select([self.proc.stdout],[],[],0.3)[0])
+        header = self.read("ui.set_command_tab", ack=False)
+        self.assertEqual(header["params"]["title"], "文件预览 · pages.pdf")
+        self.assertFalse(header["params"]["focus"])
         self.event("ui.slot_state",slot="command_tab",visible=False)
+        self.event("ui.slot_state",slot="right_panel",visible=True)
+        self.assertEqual(self.payload("layout")["slot"],"right_panel")
+        self.send(id=header["id"],ok=True,result={})
+        self.assertFalse(select.select([self.proc.stdout],[],[],0.3)[0])
+        self.event("ui.slot_state",slot="right_panel",visible=False)
         self.assertFalse(select.select([self.proc.stdout],[],[],0.05)[0])
         self.assertTrue(select.select([self.proc.stdout],[],[],1)[0])
         self.assertEqual(self.read("webview.revoke_file_url")["params"]["url"],url)
@@ -1038,10 +992,10 @@ class ProtocolTests(unittest.TestCase):
         self.web("draft", path=str(self.a), revision=1, editSeq=11, content="B later")
         self.web("save", scope="command:a", path=str(self.a), revision=1, savingSeq=1, content="A")
         self.assertTrue(self.payload("save.result")["ok"])
+        state=self.payload()
         self.read("app.toast")
         self.web("save", path=str(self.a), revision=1, savingSeq=10, content="B early")
         self.assertTrue(self.payload("save.result")["conflict"])
-        state = self.payload()
         self.assertEqual(state["scope"], "command:b")
         self.assertEqual(state["draft"], "B later")
         self.assertTrue(state["document"]["conflict"])
@@ -1075,7 +1029,7 @@ class ProtocolTests(unittest.TestCase):
         self.read("ui.set_command_tab")
         self.web("ready")
         self.read("ui.set_command_tab")
-        self.assertEqual(self.payload()["scope"], "view:plugin:owner")
+        self.assertEqual(self.payload()["scope"], "view:plugin:owner:ws:")
         self.focus("a")
         self.event("ui.slot_state", slot="command_tab", visible=False)
         self.assertFalse(self.read("ui.set_command_tab")["params"]["open"])
@@ -1120,6 +1074,145 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual({self.payload("scope.evict")["scope"] for _ in range(2)},
                          {"command_draft:one", "command:a"})
         state = self.payload()
-        self.assertEqual(state["scope"], "view:plugin:owner")
+        self.assertEqual(state["scope"], "view:plugin:owner:ws:one")
         self.assertTrue(state["document"]["read_only"])
         self.assertIsNone(state["root"])
+
+    def test_same_topic_adds_only_new_sessions_and_revokes_removed_artifact(self):
+        image = self.root.parent / "group.png"
+        image.write_bytes(b"png")
+        owner = dict(view="plugin:room", workspace_id="one", scope_id="topic:A")
+        self.event("app.view_scope_changed", **owner, session_ids=["a"], artifact_paths=[str(image)])
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.web("ready")
+        self.assertEqual(self.payload()["tabs"], [])
+        self.web("index")
+        first = self.read("core.list_session_events")
+        self.assertEqual(first["params"]["session_id"], "a")
+        self.payload("index")
+        self.send(id=first["id"], ok=True, result={"events":[]})
+        self.payload("index")
+        self.event("app.view_scope_changed", **owner, session_ids=["a","b"], artifact_paths=[str(image)])
+        second = self.read("core.list_session_events")
+        self.assertEqual(second["params"]["session_id"], "b")
+        self.payload("index")
+        self.send(id=second["id"], ok=True, result={"events":[]})
+        self.payload("index")
+        self.web("output", path=str(image))
+        grant = self.read("webview.grant_file_url")
+        self.send(id=grant["id"], ok=True, result={"url":"tether-plugin://file-preview/_file/test"})
+        self.assertEqual(self.payload()["document"]["name"], "group.png")
+        self.event("app.view_scope_changed", **owner, session_ids=["a","b"], artifact_paths=[])
+        self.read("webview.revoke_file_url")
+        self.assertEqual(self.payload()["tabs"], [])
+        self.assertFalse(any(not row.get("status") for row in self.payload("index")["rows"]))
+
+    def test_large_git_sides_and_draft_use_independent_frames(self):
+        import base64
+        def git(*args):
+            subprocess.run(["git","-c","user.name=Test","-c","user.email=test@example.com",
+                            "-c","commit.gpgsign=false",*args], cwd=self.root, check=True)
+        git("init","-q")
+        size = 510 * 1024
+        self.a.write_text("\x01" * size)
+        git("add","a.py")
+        git("commit","-qm","baseline")
+        self.a.write_text("\x02" * size)
+        self.event("ui.slot_state", slot="right_panel",visible=True)
+        self.web("ready")
+        self.payload()
+        self.web("change",path=str(self.a))
+        state = self.payload()
+        self.assertEqual(state["mode"],"diff")
+        self.assertEqual(base64.b64decode(state["document"]["source64"]),b"\x02"*size)
+        self.web("diff.base",path=str(self.a),id=12)
+        base=self.payload("diff.base")
+        self.assertEqual(base64.b64decode(base["original64"]),b"\x01"*size)
+        self.web("draft",path=str(self.a),revision=1,editSeq=3,
+                 content64=base64.b64encode(b"\x03"*size).decode())
+        self.web("ready")
+        draft=self.payload()
+        self.assertEqual(base64.b64decode(draft["draft64"]),b"\x03"*size)
+        for frame in (state,base,draft):
+            self.assertLess(len(json.dumps(frame).encode()),2<<20)
+
+    def test_edited_tracked_source_stays_out_of_outputs(self):
+        def git(*args):
+            subprocess.run(["git","-c","user.name=Test","-c","user.email=test@example.com",
+                            "-c","commit.gpgsign=false",*args], cwd=self.root, check=True)
+        git("init","-q")
+        git("add","a.py")
+        git("commit","-qm","baseline")
+        self.a.write_text("edited")
+        self.event("app.view_scope_changed",view="command",workspace_id="one",scope_id="a",
+                   session_ids=["a"],artifact_paths=[])
+        self.event("ui.slot_state",slot="popover",visible=True)
+        scan=self.read("core.list_session_events")
+        self.read("ui.render")
+        self.send(id=scan["id"],ok=True,result=dict(events=[
+            dict(id="edit",session_id="a",kind=dict(type="tool_call",kind="edit",
+                 locations=[dict(path=str(self.b))],content=[
+                     dict(type="diff",path=str(self.a),old_text="old",new_text="edited")]))]))
+        card=self.read("ui.render")["params"]["root"]
+        self.assertNotIn("a.py",json.dumps(card))
+        self.assertIn("b.md",json.dumps(card))
+        self.event("ui.action",action_id="card.section",payload={"value":"changes"})
+        changes=self.read("ui.render")["params"]["root"]
+        self.assertIn("a.py",json.dumps(changes))
+        self.event("ui.action",action_id="overview.select",payload={"path":"a.py","repo_id":"","scope":"command:a"})
+        self.assertTrue(self.read("ui.set_right_panel")["params"]["open"])
+        self.read("ui.render")
+        self.event("ui.slot_state",slot="popover",visible=False)
+        self.web("ready")
+        state=self.payload()
+        self.assertEqual(state["mode"],"diff")
+        self.assertEqual(state["document"]["change"],"M")
+
+    def test_view_preferences_survive_topic_and_remount_until_close(self):
+        demo = self.root / "demo.js"
+        demo.write_text("const x=1;")
+        def switch(topic):
+            self.event("app.view_scope_changed", view="plugin:room", workspace_id="one",
+                       scope_id="topic:"+topic, session_ids=[], artifact_paths=[])
+        switch("A")
+        self.start_panel(demo)
+        scope_a = self.payload()["scope"]
+        self.web("tab.view", path=str(demo), mode="diff", diffLayout="split")
+        switch("B")
+        self.payload("scope.leave")
+        self.assertEqual(self.payload()["tabs"], [])
+        self.opening(demo,context=dict(view="plugin:room",workspace_id="one"))
+        self.assertIsNone(self.payload()["diffLayout"])
+        self.web("tab.view", path=str(demo), mode="edit", diffLayout="unified")
+        switch("A")
+        self.payload("scope.leave")
+        restored = self.payload()
+        self.assertEqual((restored["scope"],restored["mode"],restored["diffLayout"]), (scope_a,"diff","split"))
+        self.web("ready")
+        replay = self.payload()
+        self.assertEqual((replay["mode"], replay["diffLayout"]), ("diff","split"))
+        self.web("close",path=str(demo))
+        self.assertEqual(self.payload()["tabs"],[])
+        self.web("open",path=str(demo))
+        reopened = self.payload()
+        self.assertIsNone(reopened["mode"])
+        self.assertIsNone(reopened["diffLayout"])
+
+    def test_large_html_source_limits_bytes_without_cutting_utf8_or_revoking_url(self):
+        import base64
+        path = self.root / "large.htm"
+        prefix = "a" * (512*1024 - 1)
+        path.write_text(prefix + "末尾")
+        self.start_panel(path)
+        grant = self.read("webview.grant_html_preview")
+        url = "tether-plugin://file-preview/_html/test/index.html"
+        self.send(id=grant["id"],ok=True,result=dict(url=url))
+        doc = self.payload()["document"]
+        self.assertTrue(doc["read_only"] and doc["large"])
+        self.assertEqual(doc["file_url"],url)
+        self.web("html.source",path=str(path),id=3)
+        src = self.payload("html.source")
+        self.assertEqual(base64.b64decode(src["source64"]).decode(),prefix)
+        self.web("save",path=str(path),revision=doc["revision"],content="replace")
+        self.assertFalse(self.payload("save.result")["ok"])
+        self.assertEqual(path.read_text(),prefix+"末尾")

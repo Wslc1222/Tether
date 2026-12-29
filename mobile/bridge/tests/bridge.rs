@@ -1363,21 +1363,42 @@ async fn surface_event(relay: &mut Relay, events: &mut Vec<Value>, kind: &str) -
 async fn real_header_action_toggles_before_mount_and_task_dialog_round_trips() {
     use std::{fs, path::Path};
     let tmp = tempfile::tempdir().unwrap();
-    for (plugin, files) in [
-        (
-            "workspace-diff",
-            &["plugin.toml", "main.py", "ui.py", "git_backend.py"][..],
-        ),
-        ("task-board", &["plugin.toml", "main.py"][..]),
-    ] {
-        let dst = tmp.path().join("plugins").join(plugin);
-        fs::create_dir_all(&dst).unwrap();
-        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins")
-            .join(plugin);
-        for file in files {
-            fs::copy(src.join(file), dst.join(file)).unwrap();
-        }
+    let fixture = tmp.path().join("plugins/review-fixture");
+    fs::create_dir_all(&fixture).unwrap();
+    fs::write(
+        fixture.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="review-fixture"
+name="变更测试"
+version="1"
+entry="python3 -B main.py"
+slots=["right_panel"]
+[[entries.header_actions]]
+id="toggle_diff"
+label="变更"
+icon="file-diff"
+mode="action"
+"#,
+    )
+    .unwrap();
+    fs::write(fixture.join("main.py"),r#"
+import json,sys
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown": break
+    if f.get("event")=="ui.action":
+        print(json.dumps(dict(id=1,method="app.get_state",params={})),flush=True)
+    if f.get("id")==1:
+        panel=f["result"]["right_panel"]
+        opened=panel.get("open") and panel.get("plugin_id")=="review-fixture"
+        print(json.dumps(dict(id=2,method="ui.set_right_panel",params=dict(open=not opened))),flush=True)
+"#).unwrap();
+    let dst = tmp.path().join("plugins/task-board");
+    fs::create_dir_all(&dst).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/task-board");
+    for file in ["plugin.toml", "main.py"] {
+        fs::copy(src.join(file), dst.join(file)).unwrap();
     }
     let (host, mut relay, workspace_id) = start_remote_host(tmp.path()).await;
     host.push_app_state(tether_plugins::PluginAppState {
@@ -1400,7 +1421,7 @@ async fn real_header_action_toggles_before_mount_and_task_dialog_round_trips() {
     let mut events = vec![];
     for open in [true, false] {
         let result=plugin_rpc(&mut relay,"a","plugins.dispatch_action",json!({
-            "plugin_id":"workspace-diff","action_id":"toggle_diff","source":"header_action","surface_id":"b:1"
+            "plugin_id":"review-fixture","action_id":"toggle_diff","source":"header_action","surface_id":"b:1"
         }),&mut events).await;
         assert_eq!(result["ok"], true, "{result}");
         let panel = surface_event(&mut relay, &mut events, "right_panel").await;

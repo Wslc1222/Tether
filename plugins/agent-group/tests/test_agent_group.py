@@ -4220,7 +4220,7 @@ class ProtocolTests(unittest.TestCase):
         self.action("switch_panel_tab", slot="right_panel", value="members")
         header = self.render()["header_tools"]
 
-        # 外部插件（如 workspace-diff）接管右侧 Panel，群聊自身 right_panel 卸载。
+        # 外部插件（如 review-fixture）接管右侧 Panel，群聊自身 right_panel 卸载。
         self.slot_visible("right_panel", False)
         self.surface("view_options", "panel", False)
         self.render()
@@ -4230,7 +4230,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state_request["method"], "app.get_state")
         self.reply(state_request, {
             "right_surface": {
-                "plugin_id": "workspace-diff", "entry_id": "diff",
+                "plugin_id": "review-fixture", "entry_id": "diff",
                 "mode": "panel", "visible": True,
             },
         })
@@ -4242,8 +4242,8 @@ class ProtocolTests(unittest.TestCase):
         # 对方是浮卡或已关闭，默认使用花名册。
         for surface in (
             None,
-            {"plugin_id": "workspace-diff", "entry_id": "diff", "mode": "card", "visible": True},
-            {"plugin_id": "workspace-diff", "entry_id": "diff", "mode": "panel", "visible": False},
+            {"plugin_id": "review-fixture", "entry_id": "diff", "mode": "card", "visible": True},
+            {"plugin_id": "review-fixture", "entry_id": "diff", "mode": "panel", "visible": False},
         ):
             self.click(header, "view_options", slot="header_tools")
             state_request, = self.frames()
@@ -4549,6 +4549,41 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.take_context(), [dict(empty, runner_ids=["runner"])])
         self.plugin.select_group(None)
         self.assertEqual(self.take_context(), [empty])
+
+    def test_view_scope_isolated_by_topic_tracks_history_execution_and_images(self):
+        store = self.plugin.store
+        group = store.create_group("话题", "ws")
+        gid = group["id"]
+        worker = store.add_member(gid, "开发", "runner")
+        store.update_execution(worker, session_id="active")
+        store.append_message(gid, "user", "用户", "/tmp/ignored", session_id="history")
+        other = store.create_topic(gid)
+        store.append_message(gid, "user", "用户", session_id="other", topic_id=other["id"])
+
+        def take_scope():
+            self.plugin.flush_render()
+            frame, = [f for f in self.frames() if f.get("method") == "app.set_view_scope"]
+            return frame["params"]
+
+        self.plugin.select_group(gid, group["topic_id"])
+        self.assertEqual(take_scope(), {
+            "workspace_id": "ws", "scope_id": "topic:" + group["topic_id"],
+            "session_ids": ["active", "history"], "artifact_paths": [],
+        })
+        paths = []
+        for _ in range(2):
+            msg = store.append_message(gid, "user", "用户", images=[{"media_type": "image/png", "data_base64": "YQ=="}])
+            paths.insert(0, str(Path(msg["images"][0]["path"]).resolve()))
+        self.plugin.received(gid, group["topic_id"])
+        self.assertEqual(take_scope()["artifact_paths"], paths)
+        store.update_execution(store.get_member(worker["id"]), session_id="new")
+        self.plugin.session_tags_changed()
+        self.assertEqual(take_scope()["session_ids"], ["history", "new"])
+        self.plugin.select_group(gid, other["id"])
+        self.assertEqual(take_scope(), {
+            "workspace_id": "ws", "scope_id": "topic:" + other["id"],
+            "session_ids": ["other"], "artifact_paths": [],
+        })
 
     def test_view_context_uses_only_explicit_single_session_in_this_topic(self):
         store = self.plugin.store
@@ -5674,7 +5709,9 @@ class ProtocolTests(unittest.TestCase):
         }}
         self.plugin.handle_frame(frame)
         self.assertEqual(self.plugin.group_id, group_id)
-        focus, navigate = self.frames()
+        focus, scope, navigate = self.frames()
+        self.assertEqual(scope["method"], "app.set_view_scope")
+        self.assertEqual(scope["params"]["scope_id"], "topic:" + self.plugin.topic_id)
         self.assertEqual(focus["method"], "app.set_view_context")
         self.assertEqual(focus["params"], {"workspace_id": "ws", "session_id": None, "runner_ids": ["runner"]})
         self.assertEqual((navigate["method"], navigate["params"]), ("app.navigate", {"view": "plugin:agent-group"}))
@@ -5980,7 +6017,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.plugin.group_id, group_id)
         self.assertEqual(self.plugin.topic_id, archived_topic)
         self.assertEqual(store.get_topic(archived_topic)["status"], "active")
-        focus, navigate = self.frames()
+        focus, scope, navigate = self.frames()
+        self.assertEqual(scope["method"], "app.set_view_scope")
+        self.assertEqual(scope["params"]["scope_id"], "topic:" + self.plugin.topic_id)
         self.assertEqual(focus["method"], "app.set_view_context")
         self.assertEqual(focus["params"], {"workspace_id": "ws2", "session_id": None, "runner_ids": ["runner"]})
         self.assertEqual((navigate["method"], navigate["params"]), ("app.navigate", {"view": "plugin:agent-group"}))

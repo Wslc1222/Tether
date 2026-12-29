@@ -91,6 +91,22 @@
       "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/ViewContext"}}}
     },
     {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.set_view_scope"}}},
+      "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/SetViewScope"}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.get_view_scope"}}},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "additionalProperties": false}}}
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "app.view_scope_changed"}}},
+      "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/ViewScope"}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "webview.grant_html_preview"}}},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {"path": {"type": "string", "pattern": "^/"}, "draft_content": {"type": "string"}}, "required": ["path"], "additionalProperties": false}}}
+    },
+    {
       "if": {"required": ["method"], "properties": {"method": {"const": "app.get_focus_context"}}},
       "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}}}
     },
@@ -294,7 +310,7 @@
     },
     {
       "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "webview.revoke_file_url"}}}, {"required": ["event"], "properties": {"event": {"const": "webview.revoke_file_url"}}}]},
-      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {"url": {"type": "string", "description": "省略时撤销该插件所有授权，显式 null 无效。", "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/_file/[^/]+$"}}, "additionalProperties": false}}}
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {"url": {"type": "string", "description": "省略时撤销该插件所有授权，显式 null 无效。", "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/(_file/[^/]+|_html/[^/]+/index[.]html)$"}}, "additionalProperties": false}}}
     },
     {
       "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "webview.grant_file_url"}}}, {"required": ["event"], "properties": {"event": {"const": "webview.grant_file_url"}}}]},
@@ -506,7 +522,8 @@
               "icon": {"type": ["string", "null"]},
               "badge": {"type": ["string", "null"]},
               "badge_tone": {"$ref": "#/$defs/TabStripTone"},
-              "focus": {"type": ["boolean", "null"], "default": true}
+              "focus": {"type": ["boolean", "null"], "default": true},
+              "target_view": {"enum": ["command", "current"], "default": "command"}
             }
           }
         }
@@ -3941,6 +3958,8 @@
     },
     "FileContext": {"type": "object", "properties": {"view": {"type": "string", "minLength": 1}, "workspace_id": {"type": ["string", "null"]}, "session_id": {"type": ["string", "null"]}}, "required": ["view"], "additionalProperties": false},
     "FocusContext": {"type": "object", "properties": {"view": {"type": "string", "minLength": 1}, "workspace_id": {"type": ["string", "null"]}, "session_id": {"type": ["string", "null"]}, "runner_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["view", "workspace_id", "session_id", "runner_ids"], "additionalProperties": false},
+    "SetViewScope": {"type": "object", "properties": {"scope_id": {"type": ["string", "null"]}, "workspace_id": {"type": ["string", "null"]}, "session_ids": {"type": "array", "items": {"type": "string"}}, "artifact_paths": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": false},
+    "ViewScope": {"type": "object", "properties": {"view": {"type": "string"}, "scope_id": {"type": ["string", "null"]}, "workspace_id": {"type": ["string", "null"]}, "session_ids": {"type": "array", "items": {"type": "string"}}, "artifact_paths": {"type": "array", "items": {"type": "string"}}}, "required": ["view", "scope_id", "workspace_id", "session_ids", "artifact_paths"], "additionalProperties": false},
     "ViewContext": {"type": "object", "properties": {"workspace_id": {"type": ["string", "null"]}, "session_id": {"type": ["string", "null"]}, "runner_ids": {"type": "array", "items": {"type": "string"}}}, "required": [], "additionalProperties": false},
     "AppState": {
       "type": "object",
@@ -4507,6 +4526,16 @@
       "type": "object",
       "properties": {
         "url": {"type": "string", "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/_file/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "mime_type": {"type": "string", "minLength": 1},
+        "size": {"type": "integer", "minimum": 0}
+      },
+      "required": ["url", "mime_type", "size"],
+      "additionalProperties": false
+    },
+    "GrantHtmlPreviewResult": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string", "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/_html/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/index[.]html$"},
         "mime_type": {"type": "string", "minLength": 1},
         "size": {"type": "integer", "minimum": 0}
       },

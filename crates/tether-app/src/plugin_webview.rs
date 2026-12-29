@@ -598,7 +598,13 @@ define_class!(
                     if !matches!(method.as_str(), "GET" | "HEAD") {
                         return Err(405);
                     }
-                    let route = url.path().ok_or(400)?.to_string();
+                    let route = decoded_route(&url)?;
+                    if route.starts_with("/_html/") || route == "/_html" {
+                        let response = state.html_response(&page.id, &route)?;
+                        let mime = response.mime;
+                        stream = Some(response);
+                        return Ok((mime, Vec::new()));
+                    }
                     if route.starts_with("/_file/") {
                         let range = if method == "GET" {
                             request
@@ -632,8 +638,8 @@ define_class!(
                     ("Content-Type", mime.to_owned()),
                     (
                         "Content-Security-Policy",
-                        if stream.is_some() {
-                            files::FILE_CSP
+                        if let Some(response) = &stream {
+                            response.csp.as_deref().unwrap_or(files::FILE_CSP)
                         } else {
                             CSP
                         }
@@ -644,7 +650,9 @@ define_class!(
                     ("X-Content-Type-Options", "nosniff".into()),
                 ];
                 if let Some(r) = &stream {
-                    fields.push(("Accept-Ranges", "bytes".into()));
+                    if r.csp.is_none() {
+                        fields.push(("Accept-Ranges", "bytes".into()));
+                    }
                     fields.push((
                         "Content-Length",
                         (r.region.end - r.region.start).to_string(),
@@ -746,9 +754,21 @@ define_class!(
             let url = unsafe { action.request().URL() };
             let allowed = unsafe { action.targetFrame() }.is_some_and(|frame| {
                 url.as_ref().is_some_and(|url| {
-                    let resource = url
-                        .path()
-                        .is_some_and(|p| p.to_string().starts_with("/_file/"));
+                    let Ok(route) = decoded_route(url) else {
+                        return false;
+                    };
+                    if route.starts_with("/_html/") || route == "/_html" {
+                        return !unsafe { frame.isMainFrame() }
+                            && self.owns(url)
+                            && self.ivars().host.upgrade().is_some_and(|host| {
+                                let state = host.borrow();
+                                state
+                                    .page
+                                    .as_ref()
+                                    .is_some_and(|page| state.html_document(&page.id, &route))
+                            });
+                    }
+                    let resource = route.starts_with("/_file/");
                     if unsafe { frame.isMainFrame() } {
                         self.owns(url) && !resource
                     } else {
@@ -867,10 +887,9 @@ define_class!(
                 return;
             };
             let mut state = host.borrow_mut();
-            if url
-                .path()
-                .is_some_and(|path| path.to_string().starts_with("/_file/"))
-            {
+            if decoded_route(&url).map_or(true, |path| {
+                path.starts_with("/_file/") || path.starts_with("/_html/")
+            }) {
                 return;
             }
             let Some(page) = state.page.as_ref().filter(|page| page.owns(&url)) else {
@@ -1018,7 +1037,7 @@ impl Delegate {
     }
 }
 
-fn local_resource(root: &Path, url: &NSURL) -> Result<(&'static str, Vec<u8>), i32> {
+fn decoded_route(url: &NSURL) -> Result<String, i32> {
     let parts =
         NSURLComponents::componentsWithURL_resolvingAgainstBaseURL(url, false).ok_or(400)?;
     let decoded = parts
@@ -1026,6 +1045,11 @@ fn local_resource(root: &Path, url: &NSURL) -> Result<(&'static str, Vec<u8>), i
         .and_then(|path| path.stringByRemovingPercentEncoding())
         .ok_or(400)?
         .to_string();
+    Ok(decoded)
+}
+
+fn local_resource(root: &Path, url: &NSURL) -> Result<(&'static str, Vec<u8>), i32> {
+    let decoded = decoded_route(url)?;
     let relative = decoded.strip_prefix('/').ok_or(400)?;
     if relative.is_empty()
         || relative.starts_with('/')
@@ -1239,6 +1263,23 @@ entry = "index.html"
         let (window, gpui) = test_window();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let large = root.join("large.html");
+        fs::write(
+            &large,
+            format!(
+                "<!doctype html><!--{}--><script>parent.postMessage('end-of-html','*')</script>",
+                "x".repeat(675000)
+            ),
+        )
+        .unwrap();
+        let demo = root.join("demo.js");
+        fs::write(&demo, "a").unwrap();
         let markdown = root.join("readme.md");
         fs::write(&markdown, "# 本地文件\n![图](pixel.svg)").unwrap();
         fs::write(root.join("pixel.svg"),r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8"/></svg>"#).unwrap();
@@ -1324,6 +1365,13 @@ entry = "index.html"
                 executor.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
                 while let Ok((method, params, reply)) = calls.try_recv() {
                     let result = match method.as_str() {
+                        "webview.grant_html_preview" => host.borrow_mut().grant_html(
+                            id,
+                            Path::new(params["path"].as_str().unwrap()),
+                            params["draft_content"].as_str(),
+                            params["workspace"] == true,
+                            None,
+                        ),
                         "webview.grant_file_url" => {
                             let path = Path::new(params["path"].as_str().unwrap());
                             let grant = host.borrow_mut().grant_file(id, path);
@@ -1341,7 +1389,9 @@ entry = "index.html"
                             host.borrow_mut().revoke_files(id, params["url"].as_str());
                             Ok(json!({"ok":true}))
                         }
-                        "ui.set_right_panel" | "ui.set_command_tab" => Ok(json!({"ok":true})),
+                        "app.toast" | "ui.set_right_panel" | "ui.set_command_tab" => {
+                            Ok(json!({"ok":true}))
+                        }
                         _ => panic!("未预期的桌面操作 {method} {params}"),
                     };
                     reply.send(result).unwrap();
@@ -1428,6 +1478,60 @@ entry = "index.html"
         );
         assert!(executor.block_on(plugins_host.open_file(&html, None)));
         wait("window.childBridge==='undefined' && document.querySelector('iframe')?.sandbox.value==='allow-scripts'");
+        evaluate_editor_script(
+            &view,
+            r#"
+            window.selectMode=label=>Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent===label).click();
+            selectMode('对比');'ok'
+        "#,
+        );
+        wait("document.querySelector('.comparison.dual .add .diff-code')");
+        evaluate_editor_script(
+            &view,
+            r#"
+            const line=document.querySelector('.add .diff-code');
+            line.innerText="<script>parent.postMessage('draft-ok','*')</script>";
+            line.dispatchEvent(new Event('input'));
+            'ok'
+        "#,
+        );
+        plugins_host
+            .set_slot_visible(id, CommandTab, false)
+            .unwrap();
+        plugins_host.set_slot_visible(id, RightPanel, true).unwrap();
+        wait("document.body.classList.contains('is-panel') && document.querySelector('.comparison:not(.dual) .add')");
+        for width in [420, 500] {
+            assert_eq!(
+                evaluate_editor_script(
+                    &view,
+                    &format!(
+                        r#"
+                document.body.style.width='{width}px';
+                String(document.querySelectorAll('#primary #actions button').length===5 &&
+                    ['header','#toolbar'].every(k=>{{
+                        const row=document.querySelector(k);
+                        return row.clientWidth>=row.scrollWidth && Array.from(row.querySelectorAll('button'))
+                            .every(b=>b.hidden || b.getBoundingClientRect().right<=row.getBoundingClientRect().right+1);
+                    }}))
+            "#
+                    )
+                ),
+                "true",
+                "面板宽度 {width}"
+            );
+        }
+        evaluate_editor_script(
+            &view,
+            "document.body.style.width='';selectMode('源码');'ok'",
+        );
+        wait("document.querySelector('textarea')?.value.includes('draft-ok')");
+        evaluate_editor_script(&view, "selectMode('预览');'ok'");
+        wait("window.childBridge==='draft-ok' && document.querySelector('iframe')?.src.includes('/_html/')");
+        plugins_host
+            .set_slot_visible(id, RightPanel, false)
+            .unwrap();
+        plugins_host.set_slot_visible(id, CommandTab, true).unwrap();
+        wait("document.body.classList.contains('is-tab')");
         evaluate_editor_script(
             &view,
             r#"
@@ -1560,6 +1664,105 @@ entry = "index.html"
                 "true"
             );
         }
+        // 从宿主视图开始，经 NSWindow 命中实际控件，键盘事件沿 AppKit 响应链进入 WebKit。
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::{NSPoint, NSProcessInfo, NSSize};
+        window.setContentSize(NSSize::new(520., 360.));
+        window.orderFront(None);
+        let now = || NSProcessInfo::processInfo().systemUptime();
+        let click = |selector: &str| {
+            assert!(window.makeFirstResponder(Some(&gpui)));
+            let rect = evaluate_editor_script(
+                &view,
+                &format!(
+                    r#"(()=>{{
+                const r=document.querySelector('{selector}').getBoundingClientRect();
+                return JSON.stringify([r.left+r.width/2,r.top+r.height/2]);
+            }})()"#
+                ),
+            );
+            let [x, y]: [f64; 2] = serde_json::from_str(&rect).unwrap();
+            let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                let event=NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind,point,NSEventModifierFlags::empty(),now(),window.windowNumber(),None,1,1,1.).unwrap();
+                window.sendEvent(&event);
+            }
+            wait_on_main_run_loop(selector, || {
+                (window
+                    .firstResponder()?
+                    .downcast::<NSView>()
+                    .ok()?
+                    .isDescendantOf(&view)
+                    && evaluate_editor_script(
+                        &view,
+                        &format!(
+                            "String(document.activeElement===document.querySelector('{selector}'))"
+                        ),
+                    ) == "true")
+                    .then_some(())
+            });
+        };
+        let key = |chars: &str, code, modifiers| {
+            let text = NSString::from_str(chars);
+            for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                let event=NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    kind,NSPoint::ZERO,modifiers,now(),window.windowNumber(),None,&text,&text,false,code).unwrap();
+                window.sendEvent(&event);
+            }
+        };
+        plugins_host
+            .set_slot_visible(id, CommandTab, false)
+            .unwrap();
+        plugins_host.set_slot_visible(id, RightPanel, true).unwrap();
+        wait("panel");
+        assert!(executor.block_on(plugins_host.open_file(&demo, None)));
+        wait("doc?.name==='demo.js' && document.querySelector('#tools .segment button')");
+        evaluate_editor_script(
+            &view,
+            "document.querySelector('#tools .segment button').click();'ok'",
+        );
+        for (layout, expected) in [("unified", "aa"), ("split", "aaa")] {
+            if layout == "split" {
+                evaluate_editor_script(
+                    &view,
+                    "document.querySelector('.layouts button:last-child').click();'ok'",
+                );
+            }
+            let target = if layout == "split" {
+                ".comparison.dual .add .diff-code"
+            } else {
+                ".comparison:not(.dual) .add .diff-code"
+            };
+            wait(&format!("document.querySelector('{target}')"));
+            click(target);
+            key("a", 0, NSEventModifierFlags::empty());
+            wait(&format!("dirty && draft==='{expected}'"));
+            key("s", 1, NSEventModifierFlags::Command);
+            wait(&format!("!dirty && !saves.size && doc.source==='{expected}' && document.querySelector('{target}')"));
+            assert_eq!(fs::read_to_string(&demo).unwrap(), expected);
+        }
+        evaluate_editor_script(
+            &view,
+            "document.querySelector('#actions button:last-child').click();'ok'",
+        );
+        click("#find input");
+        key("a", 0, NSEventModifierFlags::empty());
+        wait("query.value==='a' && hits.length>0");
+        evaluate_editor_script(
+            &view,
+            r#"
+            window.onmessage=e=>window.largeSignal=e.data;
+            window.chooseHtmlMode=label=>Array.from(document.querySelectorAll('#tools .segment button')).find(b=>b.textContent===label).click();
+            'ok'
+        "#,
+        );
+        assert!(executor.block_on(plugins_host.open_file(&large, None)));
+        wait("window.largeSignal==='end-of-html' && doc.large && doc.change");
+        evaluate_editor_script(&view, "chooseHtmlMode('源码');'ok'");
+        wait("document.querySelector('pre.html-source')?.textContent.length===524288 && document.querySelector('#warning').textContent.includes('只读') && !document.querySelector('#canvas [contenteditable],#canvas textarea')");
+        evaluate_editor_script(&view, "window.largeSignal=null;chooseHtmlMode('预览');'ok'");
+        wait("window.largeSignal==='end-of-html'");
         assert!(executor.block_on(plugins_host.open_file(&markdown, Some("L2C1"))));
         wait("document.querySelector('.row.target b')?.textContent==='2'");
         evaluate_editor_script(
@@ -1684,6 +1887,150 @@ entry = "index.html"
         assert!(!web.isHidden());
         assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
         window.close();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn html_preview_sandbox() {
+        let (window, gpui) = test_window();
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&base).unwrap();
+        let page = fixture(
+            root.path(),
+            "preview",
+            r#"<title>ready</title>
+        <iframe sandbox="allow-scripts"></iframe>
+        <script>onmessage=e=>document.title=JSON.stringify([e.origin,e.data]);</script>"#,
+        );
+        fs::create_dir_all(page.directory.join("_html/bad")).unwrap();
+        fs::write(page.directory.join("_html/bad/index.html"), "fallback").unwrap();
+        let file = base.join("demo.html");
+        fs::write(base.join("styles.css"), "body{color:rgb(1,2,3)}").unwrap();
+        fs::write(base.join("local.js"), "window.localRan=true").unwrap();
+        fs::write(
+            base.join("pic.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="14"/>"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("preview/index.html"),
+            base.join("escape.js"),
+        )
+        .unwrap();
+        fs::write(&file,format!(r#"<!DOCTYPE html><style>body{{margin:7px}}</style><link rel="stylesheet" href="styles.css">
+        <script src="local.js"></script><img src="pic.svg"><!--{}-->
+        <script>onload=()=>{{
+            let blocked=false;try{{parent.document.title="bad"}}catch{{blocked=true}}
+            const style=getComputedStyle(document.body);
+            parent.postMessage([document.compatMode,typeof window.tether,blocked,style.margin,style.color,!!window.localRan,document.images[0].naturalWidth,
+            document.querySelector('meta[http-equiv]').content.includes('https://cdn.jsdelivr.net')],"*")
+        }}</script>"#,"x".repeat(2*1024*1024))).unwrap();
+        let host = Rc::new(RefCell::new(PluginWebViewHost::default()));
+        PluginWebViewHost::activate(&host, Some(page));
+        let grant = |draft, workspace| {
+            host.borrow_mut()
+                .grant_html("preview", &file, draft, workspace, None)
+                .unwrap()["url"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let url = grant(None, true);
+        let plain = host.borrow_mut().grant_file("preview", &file).unwrap();
+        assert_eq!(plain["mime_type"], "text/plain; charset=utf-8");
+        let dispatch: Dispatch = Rc::new(|_, _, _, _| panic!("沙箱不应调用 RPC"));
+        let view = paint(&host, &gpui, false, false, &dispatch);
+        wait_title(&view, "ready");
+        let navigate = |url: &str| {
+            evaluate_editor_script(
+                &view,
+                &format!("document.querySelector('iframe').src='{url}';'ok'"),
+            );
+        };
+        navigate(&url);
+        wait_on_main_run_loop("HTML 沙箱", || {
+            (evaluate_editor_script(&view, "document.title") != "ready").then_some(())
+        });
+        assert_eq!(
+            evaluate_editor_script(&view, "document.title"),
+            r#"["null",["CSS1Compat","undefined",true,"7px","rgb(1, 2, 3)",true,12,true]]"#
+        );
+        // 额外策略兜底拦截所有请求，按 originalPolicy 区分预览策略与测试策略，不访问公网。
+        let probe = grant(
+            Some(
+                r#"<script>
+        const violations=[];
+        document.addEventListener('securitypolicyviolation',e=>{
+            violations.push([e.blockedURI,e.originalPolicy]);
+        });
+        const guard=document.createElement('meta');
+        guard.httpEquiv='Content-Security-Policy';
+        guard.content="script-src 'none'";
+        document.head.append(guard);
+        for(const host of ['cdn.jsdelivr.net','example.invalid']){
+            const s=document.createElement('script');
+            s.src='https://'+host+'/probe.js';
+            document.head.append(s);
+        }
+        setTimeout(()=>{
+            const blocked=(host,guarded)=>violations.some(([url,p])=>url.includes(host)&&p.includes("script-src 'none'")===guarded);
+            parent.postMessage([blocked('cdn.jsdelivr.net',true),blocked('cdn.jsdelivr.net',false),blocked('example.invalid',false)],'*');
+        },100);
+        </script>"#,
+            ),
+            false,
+        );
+        navigate(&probe);
+        wait_title(&view, r#"["null",[true,false,true]]"#);
+        let draft = grant(
+            Some("<script>parent.postMessage('draft','*')</script>"),
+            false,
+        );
+        navigate(&draft);
+        wait_title(&view, r#"["null","draft"]"#);
+        let prefix = url.trim_end_matches("index.html");
+        for asset in ["../index.html", "/local.js", "escape.js", "demo.html"] {
+            assert!(host
+                .borrow()
+                .html_response(
+                    "preview",
+                    &format!(
+                        "{}{asset}",
+                        prefix.trim_start_matches("tether-plugin://preview")
+                    ),
+                )
+                .is_err());
+        }
+        host.borrow_mut().revoke_files("preview", Some(&draft));
+        let single = grant(None, false);
+        evaluate_editor_script(
+            &view,
+            &format!(
+                r#"(async()=>{{
+            const statuses=[];
+            for(const url of ['{draft}','{single}'.replace('index.html','local.js'),'/_html/bad/index.html','{prefix}escape.js'])statuses.push((await fetch(url)).status);
+            const plain=await fetch({});
+            statuses.push(plain.headers.get('content-security-policy'));
+            document.title=JSON.stringify(statuses);
+        }})();'ok'"#,
+                plain["url"]
+            ),
+        );
+        wait_title(
+            &view,
+            &json!([404, 403, 404, 403, files::FILE_CSP]).to_string(),
+        );
+        for target in [&url, &format!("{prefix}local.js")] {
+            evaluate_editor_script(&view, &format!("location.href='{target}';'ok'"));
+            navigate(&url);
+            wait_title(
+                &view,
+                r#"["null",["CSS1Compat","undefined",true,"7px","rgb(1, 2, 3)",true,12,true]]"#,
+            );
+            assert!(evaluate_editor_script(&view, "location.href").ends_with("/preview/index.html"));
+            evaluate_editor_script(&view, "document.title='reset'");
+        }
+        window.orderOut(None);
     }
 
     #[allow(dead_code)]

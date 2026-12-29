@@ -2,6 +2,9 @@
 
 // Lucide 0.468.0 · 许可见 LICENSE-lucide
 const icons = {
+  "split": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>',
+  "picture": '<rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>',
+  "package": '<path d="m12 2 10 5v10l-10 5-10-5V7zM2 7l10 5 10-5M12 12v10M7 4.5l10 5"/>',
   "panel-left": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" />  <path d=\"M9 3v18\" />",
   "panel-right": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" />  <path d=\"M15 3v18\" />",
   "maximize-2": "<polyline points=\"15 3 21 3 21 9\" />  <polyline points=\"9 21 3 21 3 15\" />  <line x1=\"21\" x2=\"14\" y1=\"3\" y2=\"10\" />  <line x1=\"3\" x2=\"10\" y1=\"21\" y2=\"14\" />",

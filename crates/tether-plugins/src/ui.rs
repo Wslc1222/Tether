@@ -173,6 +173,12 @@ pub enum ModalSize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetCommandTabParams {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_view: Option<TabTargetView>,
     pub open: bool,
     pub title: Option<String>,
     pub icon: Option<String>,
@@ -180,6 +186,13 @@ pub struct SetCommandTabParams {
     #[serde(default, deserialize_with = "deserialize_badge_tone")]
     pub badge_tone: Option<String>,
     pub focus: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabTargetView {
+    Command,
+    Current,
 }
 
 fn deserialize_badge_tone<'de, D: serde::Deserializer<'de>>(

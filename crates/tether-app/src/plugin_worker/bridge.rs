@@ -19,8 +19,19 @@ pub(super) struct DesktopBridge {
 
 impl HostBridge for DesktopBridge {
     fn call_app(&self, plugin_id: &str, method: &str, params: Value) -> BridgeFuture {
+        self.call_scoped_file(plugin_id, method, params, None)
+    }
+
+    fn call_scoped_file(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        scope: Option<std::sync::Weak<()>>,
+    ) -> BridgeFuture {
         let (reply, receive) = oneshot::channel();
         let sent = self.calls.try_send(AppCall {
+            scope,
             plugin: plugin_id.into(),
             method: method.into(),
             params,

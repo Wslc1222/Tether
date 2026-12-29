@@ -1036,6 +1036,10 @@ fn command_tab_and_diff_editor_match_the_wire_schema() {
             true,
         ),
         (json!({"open":false}), true),
+        (json!({"open":true,"target_view":"current"}), true),
+        (json!({"open":false,"target_view":"command"}), true),
+        (json!({"open":true,"target_view":"other"}), false),
+        (json!({"open":true,"target_view":null}), false),
         (json!({"open":true,"plugin_id":"other"}), false),
         (json!({"title":"Diff"}), false),
         (json!({"open":true,"badge_tone":"purple"}), false),
@@ -1825,7 +1829,10 @@ fn chat_message_preserves_turn_projection_and_patches_its_slots() {
     ]});
     validator.validate(&frame(ordered.clone())).unwrap();
     let mut parsed: UiNode = serde_json::from_value(ordered.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&parsed).unwrap()["card_tint"], "avatar");
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap()["card_tint"],
+        "avatar"
+    );
     let mut visited = false;
     parsed.visit(&mut |node| visited |= node.key() == Some("inner"));
     assert!(visited);

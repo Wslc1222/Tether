@@ -44,7 +44,7 @@ const MAX_CACHED_VIEWS: usize = 4;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEIGHT_HANDLER: &str = "tetherEmbedHeight";
 const LINK_HANDLER: &str = "tetherEmbedLink";
-const CSP: &str = concat!(
+pub(crate) const CSP: &str = concat!(
     "default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; ",
     "script-src 'unsafe-inline' https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js ",
     "https://cdnjs.cloudflare.com https://esm.sh https://cdn.jsdelivr.net https://unpkg.com ",

@@ -1353,6 +1353,27 @@ class Store:
             )
         }
 
+    def topic_scope(self, group_id: str, topic_id: str) -> tuple[list[str], list[str]]:
+        sessions = self.active_group_session_ids(group_id, topic_id=topic_id)
+        sessions.update(row[0] for row in self.connection.execute(
+            """SELECT DISTINCT session_id FROM group_messages
+               WHERE group_id = ? AND topic_id = ? AND session_id IS NOT NULL""", (group_id, topic_id),
+        ))
+        paths = {}
+        directory = self._data_path("attachments").resolve()
+        for row in self.connection.execute(
+            """SELECT images_json FROM group_messages
+               WHERE group_id = ? AND topic_id = ? AND images_json != '[]' ORDER BY id DESC""",
+            (group_id, topic_id),
+        ):
+            for image in json.loads(row[0]):
+                path = Path(image["path"]).resolve()
+                if path.parent == directory and path.is_file():
+                    paths[str(path)] = None
+                    if len(paths) == 256:
+                        return sorted(sessions), list(paths)
+        return sorted(sessions), list(paths)
+
     def group_session_ids(self, group_id: str) -> set[str]:
         return self.active_group_session_ids(group_id) | {
             row["session_id"] for row in self.connection.execute(

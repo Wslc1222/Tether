@@ -357,6 +357,19 @@ secret=true
     assert_eq!(web[1]["params"]["settings"], json!({}));
     assert_eq!(web[3]["params"]["payload"], 12);
     assert_eq!(web[4]["surface_id"], "b");
+    let mut changes = host.subscribe();
+    let reply=call(&host,"bridge","plugins.dispatch_action",json!({"plugin_id":"target","action_id":"webview.grant_html_preview","source":"probe","surface_id":"a","payload":{"path":root.join("target/index.html")}})).await;
+    assert_eq!(reply["ok"], true);
+    wait_change(&mut changes, "target", |c| *c == PluginChange::Logs).await;
+    let result: Value =
+        serde_json::from_slice(&fs::read(root.join("target/result.json")).unwrap()).unwrap();
+    assert_eq!(result["error"]["code"], "unavailable");
+    let preview =
+        json!({"payload":{"items":[{"url":"tether-plugin://target/_html/test/index.html"}]}});
+    let reply = call(&host, "target", "webview.post_message", preview).await;
+    assert_eq!(reply["result"]["delivered"], false);
+    let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert_eq!(events(&reply, "plugins.webview_event").count(), 0);
     host.stop_plugin("bridge").await.unwrap();
     host.start_plugin("bridge").await.unwrap();
     let reply = call(
@@ -421,6 +434,44 @@ sidebar_mode='none'
         .await;
         assert_eq!(reply["error"]["code"], "forbidden", "{reply}");
     }
+    let owned = root.join("plugin-data/bridge/preview.gif");
+    fs::write(&owned, b"GIF89a").unwrap();
+    let owned = owned.canonicalize().unwrap();
+    let report = call(
+        &host,
+        "target",
+        "app.set_view_scope",
+        json!({"artifact_paths":[owned]}),
+    )
+    .await;
+    assert_eq!(report["ok"], true);
+    host.push_app_state(tether_plugins::PluginAppState {
+        active_view: Some("plugin:target".into()),
+        active_workspace_id: Some(workspace.id.clone()),
+        ..Default::default()
+    });
+    // target 不能凭上报授予自己其他插件数据目录中的文件。
+    let scope = call(&host, "target", "app.get_view_scope", json!({})).await;
+    assert_eq!(scope["result"]["artifact_paths"], json!([]));
+    let owned = root.join("plugin-data/target/preview.gif");
+    fs::write(&owned, b"GIF89a").unwrap();
+    let owned = owned.canonicalize().unwrap();
+    let report = call(
+        &host,
+        "target",
+        "app.set_view_scope",
+        json!({"artifact_paths":[owned]}),
+    )
+    .await;
+    assert_eq!(report["ok"], true);
+    let request = json!({"plugin_id":"bridge","path":owned});
+    let reply = call(&host, "bridge", "plugins.read_local_image", request.clone()).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let summaries = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert!(!summaries["result"].to_string().contains("artifact_paths"));
+    call(&host, "target", "app.set_view_scope", json!({})).await;
+    let reply = call(&host, "bridge", "plugins.read_local_image", request).await;
+    assert_eq!(reply["error"]["code"], "forbidden");
     let reply = call(
         &host,
         "bridge",
@@ -887,7 +938,7 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
-async fn desktop_header_opens_its_own_panel_while_phone_has_workspace_diff_open() {
+async fn desktop_header_opens_its_own_panel_while_phone_has_review_open() {
     struct Desktop(tokio::sync::mpsc::UnboundedSender<(String, Value)>);
     impl tether_plugins::HostBridge for Desktop {
         fn call_app(&self, _: &str, method: &str, params: Value) -> tether_plugins::BridgeFuture {
@@ -902,11 +953,27 @@ async fn desktop_header_opens_its_own_panel_while_phone_has_workspace_diff_open(
     }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let id = "workspace-diff";
-    fs::create_dir(root.join(id)).unwrap();
-    for file in ["plugin.toml", "main.py", "ui.py", "git_backend.py"] {
-        fs::copy(example_root().join(id).join(file), root.join(id).join(file)).unwrap();
-    }
+    let id = "review-fixture";
+    let manifest = write_plugin(
+        root,
+        id,
+        r#"
+import json,sys
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown": break
+    if f.get("event")=="ui.action":
+        print(json.dumps(dict(id=1,method="app.get_state",params={})),flush=True)
+    if f.get("id")==1:
+        panel=f["result"]["right_panel"]
+        opened=panel.get("open") and panel.get("plugin_id")=="review-fixture"
+        print(json.dumps(dict(id=2,method="ui.set_right_panel",params=dict(open=not opened))),flush=True)
+"#,
+    );
+    let source = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("settings_section", "right_panel");
+    fs::write(manifest, source).unwrap();
     probe(root, "bridge", BRIDGE);
     let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
     let host = PluginHost::discover_in_with_settings_and_bridge(
