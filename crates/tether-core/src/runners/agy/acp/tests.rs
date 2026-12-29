@@ -103,6 +103,8 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
         r#"
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}
 {"jsonrpc":"2.0","id":2,"result":{"sessionId":"native-acp"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
 {"jsonrpc":"2.0","id":3,"result":{}}
 {"jsonrpc":"2.0","id":4,"result":{}}
 {"jsonrpc":"2.0","id":5,"result":{}}
@@ -123,14 +125,22 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
     );
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(id),
+        RunnerEvent::Activity,
         RunnerEvent::TurnDispatched,
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edit, summary: title, ok: None , ..}),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edited, summary: done, ok: Some(true) , ..}),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::ToolCall { summary: failing, ok: None, .. }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::ToolCall { summary: failed, ok: Some(false), .. }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: second }),
+        RunnerEvent::Activity,
     ] if id == "native-acp" && thought == "查看截图" && first == "已看到" && second == "图片。"
         && edit == "edit" && edit == edited && title == "更新 README" && title == done
         && failing == "更新失败的目标" && failed == failing));
@@ -288,6 +298,7 @@ fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
     assert!(matches!(
         next_event(), RunnerEvent::Progress(SessionEventKind::AssistantDelta { text }) if text == "等待确认"
     ));
+    assert!(matches!(next_event(), RunnerEvent::Activity));
     let answers = [
         ("q1", vec!["1", "2"], Some(" 只发布预览 ")),
         ("q2", vec!["cn", "us"], None),
@@ -1190,4 +1201,43 @@ fn acp_partial_updates_emit_complete_safe_snapshots_and_plans() {
     assert_eq!(events[3]["entries"][0]["priority"], "high");
     assert_eq!(events[4]["kind"], "other");
     assert!(!json!(events).to_string().contains("secret"));
+}
+
+#[test]
+fn activity_survives_raw_output_and_exhausted_tool_budget() {
+    let mut turn = Turn::default();
+    let mut update = |frame: Value| {
+        let mut events = vec![];
+        turn.update(&frame, &mut |event| {
+            events.push(event);
+            Ok(())
+        })
+        .unwrap();
+        events
+    };
+    update(json!({"sessionUpdate":"tool_call","toolCallId":"build","title":"构建"}));
+    for frame in [
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"build","rawOutput":{"delta":"进度"}}),
+        json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
+    ] {
+        assert!(matches!(update(frame).as_slice(), [RunnerEvent::Activity]));
+    }
+    for i in 0..20 {
+        let events = update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"build",
+            "content":[{"type":"content","content":{"type":"text","text":format!("{i}{}","a".repeat(65536))}}]}),
+        );
+        if i == 0 {
+            assert!(matches!(
+                &events[..],
+                [RunnerEvent::Progress(_), RunnerEvent::Activity]
+            ));
+        } else if i >= 17 {
+            assert!(matches!(&events[..], [RunnerEvent::Activity]));
+        }
+    }
+    assert!(matches!(
+        update(json!({"sessionUpdate":"usage_update","used":10,"size":100})).as_slice(),
+        [RunnerEvent::UsageUpdated(_), RunnerEvent::Activity]
+    ));
 }

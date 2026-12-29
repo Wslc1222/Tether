@@ -888,6 +888,16 @@ impl PluginHost {
                     || json!({ "workspaces": workspaces, "workspace_groups": workspace_groups }),
                 );
             }
+            RuntimeEvent::SessionActivity {
+                session_id,
+                request_id,
+            } => {
+                self.broadcast_topic(
+                    &["session_events"],
+                    "core.session_activity",
+                    || json!({ "session_id": session_id, "request_id": request_id }),
+                );
+            }
             // 只推送内核已规范化、已落盘的快照；不得附加 Runner 原包、环境或凭据。
             RuntimeEvent::SessionEventAppended(event) => {
                 self.broadcast_topic(

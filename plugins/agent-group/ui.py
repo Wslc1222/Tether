@@ -1938,7 +1938,15 @@ def _build_group_settings(group, workspaces, draft, revision, archive_count):
                 {"kind": "markdown", "key": "group-summary", "content": group["summary"]},
             ],
         })
-    numbers = [("context_warn_percent", "上下文预警阈值 (%)"), ("watchdog_idle_seconds", "看门狗超时 (秒)")]
+    numbers = [("context_warn_percent", "上下文预警阈值 (%)"),
+               ("watchdog_idle_seconds", "模型超时 (秒)"), ("watchdog_tool_seconds", "工具超时 (秒)")]
+    fields = [
+        _field(label, {"kind": "textarea", "key": f"gs_{key}",
+                       "rows": 1, "max_rows": 1, "emit_on_change": True, "submit_on_enter": True, "revision": revision,
+                       "value": draft.get("numbers", {}).get(key, str(int(draft[key]))),
+                       "action_id": f"gs_{key}_{revision}"})
+        for key, label in numbers
+    ]
     rules = [
         _text("协作规则与提醒", "label"),
         _field("默认追问方式（成员忙碌时）", {
@@ -1946,13 +1954,8 @@ def _build_group_settings(group, workspaces, draft, revision, archive_count):
             "full_width": True, "selected": draft["follow_up_mode"],
             "options": [{"value": "steer", "label": "实时插话"}, {"value": "queue", "label": "排队等待"}],
         }),
-        {"kind": "grid", "columns": 2, "gap": "sm", "children": [
-            _field(label, {"kind": "textarea", "key": f"gs_{key}", "label": label,
-                           "rows": 1, "max_rows": 1, "emit_on_change": True, "submit_on_enter": True, "revision": revision,
-                           "value": draft.get("numbers", {}).get(key, str(int(draft[key]))),
-                           "action_id": f"gs_{key}_{revision}"})
-            for key, label in numbers
-        ]},
+        fields[0],
+        {"kind": "grid", "columns": 2, "gap": "sm", "children": fields[1:]},
         _button("更多提醒设置", "notification_settings", payload=payload, icon="settings", icon_only=False,
                 size="sm", tone="ghost"),
         _button("保存群聊设置", "save_group_settings", payload=payload, icon="check", icon_only=False,

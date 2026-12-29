@@ -427,6 +427,24 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     assert_eq!(event.event, "core.session_deleted");
     assert_eq!(event.params, json!({"session_id": "initial"}));
 
+    let activity = RuntimeEvent::SessionActivity {
+        session_id: "s".into(),
+        request_id: "r".into(),
+    };
+    host.push_runtime_event(activity.clone());
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    host.call_webview_rpc(
+        "frontend",
+        "events.subscribe",
+        json!({"topics":["session_events"]}),
+    )
+    .await
+    .unwrap();
+    host.push_runtime_event(activity);
+    let received = events.try_recv().unwrap();
+    assert_eq!(received.event, "core.session_activity");
+    assert_eq!(received.params, json!({"session_id":"s","request_id":"r"}));
+
     let topics = json!({"topics": ["mcp_audit", "bots", "bots"]});
     assert_eq!(
         host.call_webview_rpc("frontend", "events.subscribe", topics)

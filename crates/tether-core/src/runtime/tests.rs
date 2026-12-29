@@ -3573,3 +3573,69 @@ fn runner_plan_is_persisted_once_per_change_before_cancel_or_failure() {
         assert_eq!(sizes, [1, 0]);
     }
 }
+
+#[test]
+fn activity_is_throttled_per_request_and_never_persisted() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let sid = &session.id;
+    let request = runtime.send_prompt(sid, "本地", "查看进展").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    let runner = runtime.runner("mock").unwrap();
+    let events = runtime.subscribe();
+    let emit = |event| {
+        runtime
+            .on_runner_event(&runner, sid, &request, event)
+            .unwrap()
+    };
+    let advance = |seconds| {
+        let mut state = runtime.inner.state.lock().unwrap();
+        let timing = &mut state.active.get_mut(sid).unwrap().timing;
+        timing.last_activity = Some(Instant::now() - Duration::from_secs(seconds));
+    };
+    let before = runtime.list_session_events(sid).unwrap();
+    emit(RunnerEvent::Activity);
+    assert!(events.try_recv().is_err(), "普通进展已刷新节流窗口");
+    advance(4);
+    emit(RunnerEvent::Activity);
+    assert!(events.try_recv().is_err());
+    advance(5);
+    for _ in 0..3 {
+        emit(RunnerEvent::Activity);
+    }
+    assert!(
+        matches!(events.try_recv().unwrap(),RuntimeEvent::SessionActivity{session_id,request_id} if session_id==*sid && request_id==request)
+    );
+    assert!(events.try_recv().is_err());
+    advance(5);
+    emit(RunnerEvent::UsageUpdated(Box::default()));
+    emit(RunnerEvent::Activity);
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::UsageUpdated { .. }
+    ));
+    assert!(events.try_recv().is_err());
+    assert_eq!(runtime.list_session_events(sid).unwrap(), before);
+    let plan = || RunnerEvent::Progress(SessionEventKind::Plan { entries: vec![] });
+    emit(plan());
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::SessionEventAppended(_)
+    ));
+    advance(5);
+    emit(plan());
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::SessionActivity { .. }
+    ));
+    assert_eq!(
+        runtime.list_session_events(sid).unwrap().len(),
+        before.len() + 1
+    );
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, sid, SessionStatus::Completed);
+}

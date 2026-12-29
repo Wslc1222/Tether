@@ -1395,3 +1395,44 @@ fn update_rpc_and_events_use_a_closed_redacted_schema() {
         assert!(!validator.is_valid(&invalid), "{field}");
     }
 }
+
+#[test]
+fn runner_activity_and_session_activity_are_transient_and_payload_free() {
+    use serde_json::{json, Value};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for (event, valid) in [
+        (json!({"kind":"activity"}), true),
+        (json!({"type":"activity"}), true),
+        (json!({"kind":"activity","rawOutput":"unexpected"}), false),
+        (json!({"type":"activity","text":"unexpected"}), false),
+    ] {
+        let frame = json!({"event":"runner.turn_event","params":{
+            "runner_id":"test","session_id":"s","request_id":"r","event":event
+        }});
+        assert_eq!(validator.is_valid(&frame), valid, "{frame}");
+    }
+    for (params, valid) in [
+        (json!({"session_id":"s","request_id":"r"}), true),
+        (json!({"session_id":"s"}), false),
+        (
+            json!({"session_id":"s","request_id":"r","content":"raw"}),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            validator.is_valid(&json!({"event":"core.session_activity","params":params})),
+            valid
+        );
+    }
+    assert!(
+        serde_json::from_value::<tether_core::SessionEventKind>(json!({"type":"activity"}))
+            .is_err()
+    );
+    assert!(PLUGIN_HOST_SRC.contains("core.session_activity"));
+    assert!(PLUGIN_RUNNER_SRC.contains("RunnerEvent::Activity"));
+    assert!(
+        PLUGIN_CONTRACT_DOC.contains("core.session_activity")
+            && MANIFEST_SCHEMA_SRC.contains("core.session_activity")
+    );
+}

@@ -78,6 +78,6 @@ step = 15
 key = "watchdog_tool_seconds"
 kind = "number"
 label = "工具无进展提醒（秒）"
-default = 600
+default = 1800
 min = 15
 step = 15

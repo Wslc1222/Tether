@@ -97,7 +97,7 @@
       "additionalProperties": false
     },
     "activation": {"enum": ["startup", "on_demand"], "description": "启用后 startup 子进程立即启动，on_demand 等待首次使用。静态 bots 描述符在宿主重启后生效。"},
-    "subscribe": {"type": "array", "items": {"type": "string"}, "description": "appearance、motion、focus、updates 和 plugins 须显式订阅，* 不包含这些主题。appearance 包含桌面阅读宽度 reading_width。"},
+    "subscribe": {"type": "array", "items": {"type": "string"}, "description": "session_events 包含会话事件及仅实时推送的 core.session_activity。appearance、motion、focus、updates 和 plugins 须显式订阅，* 不包含这些主题。appearance 包含桌面阅读宽度 reading_width。"},
     "rich_blocks": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
     "file_handlers": {
       "type": "array",

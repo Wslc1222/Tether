@@ -541,6 +541,7 @@ impl ConsoleState {
                 }
             }
             RuntimeEvent::QueueStartFailed { .. }
+            | RuntimeEvent::SessionActivity { .. }
             | RuntimeEvent::UsageUpdated { .. }
             | RuntimeEvent::AccountUpdated(_) => {}
             RuntimeEvent::QuestionUpdated {

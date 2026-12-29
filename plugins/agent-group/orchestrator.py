@@ -211,8 +211,8 @@ class Turn:
     timed_out: bool = False
     started_at: float | None = None
     last_activity_at: float = 0.0
-    anonymous_tools: int = 0
-    active_tool_ids: set[str] = field(default_factory=set)
+    anonymous_tools: list[str] = field(default_factory=list)
+    active_tools: dict[str, str] = field(default_factory=dict)
     finished_tool_ids: set[str] = field(default_factory=set)
 
     stalled_warned: bool = False
@@ -228,7 +228,7 @@ class Turn:
 
     @property
     def running_tools(self):
-        return self.anonymous_tools + len(self.active_tool_ids)
+        return len(self.anonymous_tools) + len(self.active_tools)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -1900,6 +1900,16 @@ class Orchestrator:
         turn.last_activity_at = self.app.clock()
         turn.stalled_warned = False
 
+    def record_session_activity(self, session_id: str, request_id: str | None = None) -> None:
+        binding = self.store.session_bindings.get(session_id)
+        if binding is None:
+            return
+        topic_id, member_id, slot = binding
+        turn = self.turns.get(execution_key(member_id, slot, topic_id=topic_id))
+        if (turn and turn.started and not turn.cancelled and turn.session_id == session_id
+                and (request_id is None or turn.request_id == request_id)):
+            self._record_activity(turn)
+
     def check_watchdog(self) -> None:
         now = self.app.clock()
         groups = set()
@@ -1916,7 +1926,10 @@ class Orchestrator:
             if now - turn.last_activity_at < rules[turn.group_id].get(key, self.app.settings[key]):
                 continue
             turn.stalled_warned = True
-            reason = "运行中的工具长时间没有进展" if turn.running_tools else "模型长时间没有进展"
+            reason = "模型长时间没有进展"
+            if turn.running_tools:
+                hint = next(reversed(turn.active_tools.values()), None) or next(reversed(turn.anonymous_tools), None)
+                reason = "运行中的工具长时间没有进展" + (f"（{hint}）" if hint else "")
             self._watchdog(turn, reason)
             groups.add((turn.group_id, turn.topic_id))
         for group_id, topic_id in groups:
@@ -2438,7 +2451,9 @@ class Orchestrator:
         self.app.group_changed(member["group_id"])
 
     def handle_event(self, event: str, params: dict) -> None:
-        if event == "core.session_event":
+        if event == "core.session_activity":
+            self.record_session_activity(params["session_id"], params["request_id"])
+        elif event == "core.session_event":
             self._session_event(params["event"])
         elif event in ("core.approval_updated", "core.question_updated"):
             kind = "approval" if event == "core.approval_updated" else "question"
@@ -2448,9 +2463,7 @@ class Orchestrator:
             self.usages[session_id] = params["usage"]
             member = self.store.member_for_session(session_id)
             if member:
-                turn = self.turns.get(execution_key(member["id"], member.get("instance_slot"), topic_id=member["topic_id"]))
-                if turn and turn.started:
-                    self._record_activity(turn)
+                self.record_session_activity(session_id)
                 self.app.group_changed(member["group_id"])
         elif event == "core.queue_updated":
             self._queue_updated(params["session_id"], params["queued"])
@@ -2647,6 +2660,7 @@ class Orchestrator:
             return
 
         if event_type == "tool_call":
+            tool_name = " ".join(kind["tool_name"].split())[:60]
             call_id = kind.get("call_id")
             if call_id:
                 if call_id in turn.finished_tool_ids:
@@ -2654,12 +2668,17 @@ class Orchestrator:
                 status = kind.get("status")
                 finished = status in ("completed", "failed") if status else kind.get("ok") is not None
                 if finished:
-                    turn.active_tool_ids.discard(call_id)
+                    turn.active_tools.pop(call_id, None)
                     turn.finished_tool_ids.add(call_id)
                 else:
-                    turn.active_tool_ids.add(call_id)
-            else:
-                turn.anonymous_tools = max(0, turn.anonymous_tools + (1 if kind.get("ok") is None else -1))
+                    turn.active_tools[call_id] = tool_name
+            elif kind.get("ok") is None:
+                turn.anonymous_tools.append(tool_name)
+            elif turn.anonymous_tools:
+                if tool_name in turn.anonymous_tools:
+                    turn.anonymous_tools.remove(tool_name)
+                else:
+                    turn.anonymous_tools.pop()
         if event_type in ("thought_delta", "assistant_delta", "tool_call", "plan", "usage_updated"):
             if self._group_requests.get(session_id) == (turn.group_id, request_id):
                 self.app.track_session_unread(turn.group_id, session_id, request_id, read_if_visible=False)
@@ -2675,7 +2694,6 @@ class Orchestrator:
         elif event_type == "tool_call":
             if turn.message_id is not None:
                 self.store.flush_message_deltas(turn.message_id)
-            tool_name = " ".join(kind["tool_name"].split())[:60]
             if tool_name and turn.message_id is not None:
                 self.store.update_message(turn.message_id, tool_hint=tool_name)
                 self.app.message_changed(turn.group_id, turn.message_id)

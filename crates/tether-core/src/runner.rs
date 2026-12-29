@@ -439,6 +439,8 @@ impl RunnerControl {
 /// Runner 在一轮对话中的增量输出。
 #[derive(Debug)]
 pub enum RunnerEvent {
+    /// 本轮收到真实协议进展，不携带正文，不计入首字时间或历史。
+    Activity,
     /// 执行器已发送本轮请求。
     TurnDispatched,
     UsageUpdated(Box<crate::SessionUsage>),

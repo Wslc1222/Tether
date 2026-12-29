@@ -12283,3 +12283,137 @@ fn promoted_modal_animates_from_and_back_to_the_card(cx: &mut TestAppContext) {
     draw(&mut v);
     assert_eq!(v.debug_bounds("plugin-popover").unwrap(), card);
 }
+
+fn assert_collapsed_timeline(cx: &mut TestAppContext, history: usize, browse: bool) {
+    let handle = surface_window(cx, View::Plugin("local-tab".into()));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let message = |collapsed| {
+        json!({
+            "kind":"chat_message","key":"answer","role":"assistant",
+            "sender":{"name":"执行者"},"surface":"elevated",
+            "content_format":"plain","content":"很长的执行进度。\n".repeat(180),
+            "collapsed":collapsed,"collapsed_preview":"执行结果摘要"
+        })
+    };
+    let mut items = (0..history)
+        .map(|i| {
+            json!({
+                "kind":"chat_message","key":format!("history-{i}"),"role":"user",
+                "content":format!("第 {i} 条历史消息")
+            })
+        })
+        .collect::<Vec<_>>();
+    items.push(message(false));
+    handle
+        .update(&mut v, |view, _, cx| {
+            let card = view.plugins.cards.get_mut("local-tab").unwrap();
+            Arc::make_mut(&mut card.snapshot).views.insert(
+                PluginSlot::MainView,
+                serde_json::from_value(json!({"kind":"chat_timeline","key":"feed",
+                "anchor_key":"topic","stick_to_bottom":true,"items":items}))
+                .unwrap(),
+            );
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut v);
+    draw(&mut v);
+    let viewport = handle
+        .update(&mut v, |view, _, _| {
+            view.plugins
+                .widgets_mut("local-tab", super::Surface::Slot(PluginSlot::MainView))
+                .unwrap()
+                .timeline_views
+                .get_mut("key/feed")
+                .unwrap()
+                .get_mut("topic")
+                .unwrap()
+                .viewport
+                .clone()
+        })
+        .unwrap();
+    let scroll = &viewport.timeline_scroll;
+    let bounds = scroll.bounds();
+    let row = if history == 0 {
+        "chat-row:0"
+    } else {
+        "chat-row:24"
+    };
+    assert!(v.debug_bounds(row).unwrap().size.height > bounds.size.height * 3.);
+    let old_thumb = painted_thumb(&mut v).unwrap();
+    if browse {
+        v.simulate_event(ScrollEvent {
+            position: bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(184.1875))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        draw(&mut v);
+    }
+    assert_eq!(viewport.browsing_state().0, browse);
+    assert!(scroll.offset().y < -bounds.size.height);
+    // 在同一次窗口更新内打补丁并立即绘制，避免自动重绘掩盖第一帧的白屏。
+    v.update(|window, cx| {
+        window
+            .root::<TetherWindow>()
+            .unwrap()
+            .unwrap()
+            .update(cx, |view, cx| {
+                let card = view.plugins.cards.get_mut("local-tab").unwrap();
+                assert!(Arc::make_mut(&mut card.snapshot)
+                    .views
+                    .get_mut(&PluginSlot::MainView)
+                    .unwrap()
+                    .patch_by_key("answer", serde_json::from_value(message(true)).unwrap()));
+                cx.notify();
+            });
+        gpui_kit::base::test_support::begin_frame(window);
+        window.draw(cx).clear(cx);
+        assert!(
+            texts(window)
+                .iter()
+                .any(|text| text.visible() && text.text() == "执行结果摘要"),
+            "折叠首帧必须绘制摘要"
+        );
+    });
+    for frame in 1..=2 {
+        draw(&mut v);
+        let card = v.debug_bounds(row).unwrap();
+        assert!(
+            card.top() >= bounds.top() && card.bottom() <= bounds.bottom(),
+            "折叠后第 {frame} 帧卡片不可见 {card:?}, viewport={bounds:?}, offset={:?}",
+            scroll.offset()
+        );
+        let bottom_gap = bounds.bottom() - card.bottom();
+        if history == 0 {
+            assert!(scroll.offset().y.abs() < px(1.));
+            assert!(scroll.max_offset().y < px(1.));
+            assert!(painted_thumb(&mut v).is_none());
+        } else {
+            assert!(bottom_gap < px(48.), "第 {frame} 帧底部留白 {bottom_gap:?}");
+            assert!(scroll.max_offset().y > px(0.));
+            assert!((scroll.max_offset().y + scroll.offset().y).abs() < px(1.));
+            assert!(painted_thumb(&mut v).unwrap().size.height > old_thumb.size.height);
+        }
+        assert!(
+            scroll.bounds_for_item(0).unwrap().bottom() + scroll.offset().y - card.bottom()
+                < px(48.)
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn collapsed_timeline_browsing_short_history(cx: &mut TestAppContext) {
+    assert_collapsed_timeline(cx, 0, true);
+}
+
+#[gpui_kit::test]
+fn collapsed_timeline_browsing_long_history(cx: &mut TestAppContext) {
+    assert_collapsed_timeline(cx, 24, true);
+}
+
+#[gpui_kit::test]
+fn collapsed_timeline_following_latest(cx: &mut TestAppContext) {
+    assert_collapsed_timeline(cx, 24, false);
+}

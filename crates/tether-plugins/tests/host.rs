@@ -609,6 +609,10 @@ for line in sys.stdin:
                 unread: session.unread,
             },
             RuntimeEvent::SessionEventAppended(session_event()),
+            RuntimeEvent::SessionActivity {
+                session_id: sid.clone(),
+                request_id: "r".into(),
+            },
             RuntimeEvent::UsageUpdated {
                 session_id: sid.clone(),
                 usage: Default::default(),
@@ -668,7 +672,11 @@ for line in sys.stdin:
             expected.push("core.usage_updated");
         }
         if wildcard {
-            expected.extend(["core.session_event", "core.usage_updated"]);
+            expected.extend([
+                "core.session_event",
+                "core.session_activity",
+                "core.usage_updated",
+            ]);
         }
         if sessions {
             expected.push("core.session_updated");

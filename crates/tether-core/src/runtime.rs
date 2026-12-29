@@ -237,6 +237,7 @@ struct ActiveRequest {
 struct TurnTiming {
     // 各采样点用单调时钟相对 Prompt 的毫秒数表示。
     started_at: Instant,
+    last_activity: Option<Instant>,
     dispatched_at_ms: Option<u64>,
     first_output_at_ms: Option<u64>,
     first_text_at_ms: Option<u64>,
@@ -1931,7 +1932,26 @@ impl TetherRuntime {
         event: RunnerEvent,
     ) -> Result<(), RuntimeError> {
         let mut state = self.inner.state.lock().unwrap();
+        // 心跳与可见进展共用节流窗口，重复快照也代表执行器仍在工作。
+        let activity = |active: &mut ActiveRequest| {
+            let now = Instant::now();
+            if active
+                .timing
+                .last_activity
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
+            {
+                active.timing.last_activity = Some(now);
+                self.inner.bus.publish(RuntimeEvent::SessionActivity {
+                    session_id: session_id.into(),
+                    request_id: request_id.into(),
+                });
+            }
+        };
         let event = match event {
+            RunnerEvent::Activity => {
+                activity(state.active.get_mut(session_id).unwrap());
+                return Ok(());
+            }
             RunnerEvent::TurnDispatched => {
                 let active = state.active.get_mut(session_id).unwrap();
                 active.timing.dispatch(active.elapsed_ms());
@@ -1940,6 +1960,7 @@ impl TetherRuntime {
             RunnerEvent::UsageUpdated(usage) => {
                 let mut usage = *usage;
                 let active = state.active.get_mut(session_id).unwrap();
+                active.timing.last_activity = Some(Instant::now());
                 active.usage_updated = true;
                 active.timing.observe_usage(&usage);
                 usage.last_turn_metrics = state
@@ -2051,8 +2072,10 @@ impl TetherRuntime {
             ) => {
                 let active = state.active.get_mut(session_id).unwrap();
                 if !active.timing.budget.accept(&mut kind) {
+                    activity(active);
                     return Ok(());
                 }
+                active.timing.last_activity = Some(Instant::now());
                 active.observe_progress(&kind, active.elapsed_ms());
                 return self.record_event(
                     &mut state.store,
@@ -2333,6 +2356,7 @@ impl TurnTiming {
     fn new(started_at: Instant, baseline: Option<&TokenBreakdown>) -> Self {
         Self {
             started_at,
+            last_activity: None,
             dispatched_at_ms: None,
             first_output_at_ms: None,
             first_text_at_ms: None,

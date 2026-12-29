@@ -800,6 +800,9 @@ def call_tool(app, params, reply=None):
         raise ValueError("仅 Bot 可执行该操作或修改 permission_mode")
     if is_bot and tool in RUNNER_ONLY:
         raise ValueError("仅执行器可发起用户决策请求")
+    # 只信任宿主绑定的调用会话，工具参数中的目标成员或话题可能与调用者不同。
+    if caller and not is_bot:
+        app.orchestrator.record_session_activity(caller)
     if tool == "create_group":
         if args["workspace_id"] not in app.workspaces:
             raise ValueError("请选择可用的工作区")

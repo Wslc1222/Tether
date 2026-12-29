@@ -34,7 +34,7 @@ DEFAULT_SETTINGS = {
     "show_rail_badge": True,
     "follow_up_mode": "steer",
     "watchdog_idle_seconds": 180,
-    "watchdog_tool_seconds": 600,
+    "watchdog_tool_seconds": 1800,
 }
 
 
@@ -1328,7 +1328,8 @@ class AgentGroupPlugin:
             rules["follow_up_mode"] = settings["follow_up_mode"]
         for key, minimum, maximum, label in (
             ("context_warn_percent", 50, 95, "上下文预警阈值须为 50 到 95 的整数"),
-            ("watchdog_idle_seconds", 30, None, "看门狗超时须为至少 30 秒的整数"),
+            ("watchdog_idle_seconds", 30, None, "模型超时须为至少 30 秒的整数"),
+            ("watchdog_tool_seconds", 30, None, "工具超时须为至少 30 秒的整数"),
         ):
             value = inputs[f"gs_{key}"].strip()
             if not value.isdecimal():
@@ -1855,7 +1856,7 @@ class AgentGroupPlugin:
                 self.rpc("app.navigate", {"view": "settings", "plugin_id": "agent-group"})
             elif self.panel_tab == "settings" and action.startswith("gs_") and action.endswith(f"_{self.panel_revision}"):
                 field = action[3:].rsplit("_", 1)[0]
-                if field in ("context_warn_percent", "watchdog_idle_seconds"):
+                if field in ("context_warn_percent", "watchdog_idle_seconds", "watchdog_tool_seconds"):
                     self.panel_group_settings.setdefault("numbers", {})[field] = payload.get("value", "")
                 return
             elif action == "gs_workspace" and self.panel_tab == "settings":

@@ -19,6 +19,7 @@ use tether_core::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PluginTurnEvent {
+    Activity {},
     TurnDispatched,
     ExternalSessionId {
         external_session_id: String,
@@ -508,6 +509,7 @@ impl AgentRunner for PluginRunner {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
                 };
                 let event = match event {
+                    PluginTurnEvent::Activity {} => RunnerEvent::Activity,
                     PluginTurnEvent::TurnDispatched => RunnerEvent::TurnDispatched,
                     PluginTurnEvent::ExternalSessionId {
                         external_session_id,

@@ -2307,6 +2307,22 @@ impl CodexTurn {
                     Some(SessionEventKind::ThoughtDelta { text: delta })
                 }
             }
+            "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+            | "item/reasoning/textDelta"
+            | "item/plan/delta" => {
+                if params["delta"]
+                    .as_str()
+                    .is_some_and(|delta| !delta.is_empty())
+                {
+                    emit(RunnerEvent::Activity)?;
+                }
+                None
+            }
+            "item/mcpToolCall/progress" | "turn/diff/updated" => {
+                emit(RunnerEvent::Activity)?;
+                None
+            }
             "turn/plan/updated" => SessionEventKind::plan(&params["plan"]),
             "item/started" | "item/completed" => {
                 let ItemUpdate { item } = serde_json::from_value(params)?;
@@ -2340,6 +2356,12 @@ impl CodexTurn {
         };
         if let Some(kind) = kind {
             emit(RunnerEvent::Progress(kind.normalized()))?;
+        }
+        if matches!(
+            method,
+            "item/started" | "item/completed" | "turn/plan/updated"
+        ) {
+            emit(RunnerEvent::Activity)?;
         }
         Ok(None)
     }

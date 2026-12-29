@@ -53,6 +53,7 @@ for line in sys.stdin:
             assert reply["id"] == "config" and reply["result"]["enabled"] is False, reply
             turn(ids, "completed", summary="标题：修复问题并回归")
         elif req["prompt"] == "controls":
+            send(event="runner.turn_event", params=dict(**ids, event=dict(kind="activity")))
             assert req["thinking_level"] == "high"
             assert req["service_tier"] == "priority"
             turn(ids, "resolved_options", thinking_level=req["thinking_level"], service_tier="priority")
@@ -279,6 +280,7 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         )
         .unwrap();
     let mut changes = host.subscribe();
+    let runtime_events = runtime.subscribe();
     host.start_plugin("client").await.unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -301,6 +303,20 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
     })
     .await
     .unwrap();
+    let activity = runtime_events
+        .try_iter()
+        .filter_map(|event| match event {
+            tether_core::RuntimeEvent::SessionActivity {
+                session_id,
+                request_id,
+            } => Some((session_id, request_id)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let prompt = runtime.list_session_events(&session.id).unwrap().into_iter().find(|event|{
+        matches!(&event.kind, tether_core::SessionEventKind::Prompt { text, .. } if text == "controls")
+    }).unwrap();
+    assert_eq!(activity, [(session.id.clone(), prompt.request_id.unwrap())]);
     // 用量面板从真实 host.init 快照恢复刚刚通过 runner.turn_event 上报的用量和账号。
     host.push_app_state(tether_plugins::PluginAppState {
         active_session_id: Some(session.id),

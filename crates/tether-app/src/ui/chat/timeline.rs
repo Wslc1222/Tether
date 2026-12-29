@@ -123,11 +123,20 @@ enum ScrollIntent {
     Browse,
 }
 
+struct BrowseAnchor {
+    key: String,
+    top: Pixels,
+    // 行间距中的回退锚点可能本来就在视口上方。
+    contains_top: bool,
+}
+
 #[derive(Default)]
 struct ViewportLayout {
     intent: ScrollIntent,
     first_item: Option<usize>,
-    browse_anchor: Option<(String, Pixels)>,
+    browse_anchor: Option<BrowseAnchor>,
+    // 折叠首帧的布局盒尚带 min_h，滑块与下一次滚动输入先使用本帧的自然范围。
+    reclaimed_max: Option<Pixels>,
     dragging: bool,
     follow: bool,
     active: Option<usize>,
@@ -156,12 +165,21 @@ impl ScrollbarHandle for TimelineScrollbarHandle {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        self.0.timeline_scroll.content_size()
+        let mut size = self.0.timeline_scroll.content_size();
+        if let Some(max) = self.0.layout.borrow().reclaimed_max {
+            size.height = self.0.timeline_scroll.bounds().size.height + max;
+        }
+        size
     }
 
     fn set_offset(&self, mut next: Point<Pixels>) {
         let scroll = &self.0.timeline_scroll;
-        let max = scroll.max_offset().y;
+        let max = self
+            .0
+            .layout
+            .borrow()
+            .reclaimed_max
+            .unwrap_or_else(|| scroll.max_offset().y);
         next.y = next.y.clamp(-max, px(0.));
         let previous = scroll.offset().y;
         if next.y == previous {
@@ -281,7 +299,9 @@ impl ChatViewport {
             return;
         };
         let offset = self.timeline_scroll.offset().y;
-        let max = self.timeline_scroll.max_offset().y;
+        let max = layout
+            .reclaimed_max
+            .unwrap_or_else(|| self.timeline_scroll.max_offset().y);
         let clamped = offset.clamp(-max, px(0.));
         // GPUI 在输入事件中写入偏移，预绘制才按新的滚动范围钳制。
         let (toward_bottom, browsing) = if let Some(margin) = legacy_margin {
@@ -376,65 +396,83 @@ impl ChatViewport {
             target,
             on_anchor,
         } = measure;
-        let layout = self.layout.borrow();
-        // 尾部计划、思考占位或异步 Markdown 暂时缩短时，GPUI 会先钳制滚动范围。
-        // 只兜住读者当前所需高度，滚离、追底或换页即释放，不固定历史最大高度。
+        let mut layout = self.layout.borrow_mut();
+        let reclaimed = layout.reclaimed_max.take().is_some();
         let scroll = &self.timeline_scroll;
-        if layout.follow
-            && !layout.dragging
-            && matches!(layout.intent, ScrollIntent::Browse)
+        let browsing = !layout.dragging && matches!(layout.intent, ScrollIntent::Browse);
+        // 仅为当前阅读位置补高，不能把上帧 min_h 产生的空白当成内容高度。
+        let hold = browsing
+            && layout.follow
+            && !reclaimed
             && scroll.offset().y < px(0.)
-            && !reading_rows.is_empty()
-        {
+            && !reading_rows.is_empty();
+        if hold {
             if let Some(previous) = scroll.bounds_for_item(0) {
-                let spare = scroll.max_offset().y + scroll.offset().y;
-                let floor = (previous.size.height - spare.max(px(0.))).ceil();
-                content.layout = content.layout.min_h(floor);
+                let floor = scroll.bounds().bottom() - previous.top() - scroll.offset().y;
+                content.layout = content.layout.min_h(floor.ceil());
             }
         }
-        // 在滚动容器钳制偏移、子树生成命中区域之前读取本帧排版。只跟踪一个
-        // 阅读锚点的内容坐标，不把经过像素吸附的绘制位置写回原始滚轮偏移。
-        let probe = layout
+        let anchor = layout
             .browse_anchor
             .as_ref()
-            .filter(|_| !layout.dragging && matches!(layout.intent, ScrollIntent::Browse))
-            .and_then(|(key, old_top)| {
-                let (_, index) = reading_rows.iter().find(|(id, _)| id == key)?;
-                let child = content.children.get_mut(*index)?;
-                let id = Rc::new(Cell::new(None));
-                *child = AnchorItem {
-                    child: std::mem::replace(child, div().into_any_element()),
-                    id: id.clone(),
-                }
-                .into_any();
-                let old_top = *old_top;
-                let viewport = self.clone();
-                Some(
-                    canvas(
-                        move |bounds, window, _| {
-                            let Some(id) = id.get() else {
-                                return;
-                            };
-                            let top = window.layout_bounds(id).top() - bounds.top();
-                            let shift = window.pixel_snap(old_top - top);
-                            if shift != px(0.) {
-                                let scroll = &viewport.timeline_scroll;
-                                let mut offset = scroll.offset();
-                                offset.y += shift;
-                                scroll.set_offset(offset);
-                                #[cfg(test)]
-                                {
-                                    viewport.layout.borrow_mut().corrections += 1;
-                                }
-                            }
-                        },
-                        |_, (), _, _| {},
-                    )
-                    .absolute()
-                    .inset_0()
-                    .into_any_element(),
-                )
+            .filter(|_| browsing)
+            .and_then(|anchor| {
+                let (_, index) = reading_rows.iter().find(|(id, _)| id == &anchor.key)?;
+                Some((
+                    AnchorItem::track(content.children.get_mut(*index)?),
+                    anchor.top,
+                    anchor.contains_top,
+                ))
             });
+        // 末项为固定底边距与定位补白，实际下沿不受父元素 min_h 影响。
+        let tail_padding = layout.tail_padding;
+        let probe = (hold || anchor.is_some()).then(|| {
+            let tail = AnchorItem::track(content.children.last_mut().unwrap());
+            let viewport = self.clone();
+            canvas(
+                move |bounds, window, _| {
+                    let scroll = &viewport.timeline_scroll;
+                    let mut offset = scroll.offset();
+                    let mut lost_anchor = false;
+                    if let Some((id, old_top, inside)) = &anchor {
+                        let row = window.layout_bounds(id.get().unwrap());
+                        let top = row.top() - bounds.top();
+                        offset.y += window.pixel_snap(*old_top - top);
+                        if *inside && row.bottom() + window.pixel_snap(offset.y) <= bounds.top() {
+                            lost_anchor = true;
+                            offset.y = -top;
+                        }
+                    }
+                    let natural_bottom =
+                        window.layout_bounds(tail.get().unwrap()).bottom() - tail_padding;
+                    let max = (natural_bottom - bounds.bottom()).max(px(0.));
+                    // 跳转定位的补白可供用户主动浏览，不计入内容收缩产生的空白。
+                    let visible_end = natural_bottom + offset.y;
+                    let gap = bounds.bottom() - visible_end - tail_padding;
+                    // 小幅撤下计划或思考占位时保持原位。锚点折走或半屏以上都是
+                    // 空白时，在子树生成命中区域前收回偏移，下一帧撤下 min_h。
+                    if lost_anchor
+                        || (offset.y < px(0.)
+                            && (visible_end <= bounds.top() || gap > bounds.size.height / 2.))
+                    {
+                        offset.y = offset.y.clamp(-max, px(0.));
+                        viewport.layout.borrow_mut().reclaimed_max = Some(max);
+                        window.request_animation_frame();
+                    }
+                    if offset.y != scroll.offset().y {
+                        scroll.set_offset(offset);
+                        #[cfg(test)]
+                        {
+                            viewport.layout.borrow_mut().corrections += 1;
+                        }
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element()
+        });
         drop(layout);
         let content = content.layout.children(content.children);
         let body = content.on_children_prepainted(move |children, window, cx| {
@@ -485,7 +523,10 @@ impl ChatViewport {
                 } else {
                     top.clamp(px(0.), max)
                 };
-            } else if !layout.dragging && -offset <= (max - layout.tail_padding).max(px(0.)) {
+            } else if !layout.dragging
+                && (layout.reclaimed_max.is_some()
+                    || -offset <= (max - layout.tail_padding).max(px(0.)))
+            {
                 next_padding = px(0.);
             }
 
@@ -498,15 +539,21 @@ impl ChatViewport {
                     .iter()
                     .find_map(|(key, index)| {
                         let child = children.get(*index)?;
-                        (child.top() <= bounds.top() && child.bottom() > bounds.top())
-                            .then_some((key, child.top() - origin))
+                        (child.top() <= bounds.top() && child.bottom() > bounds.top()).then(|| {
+                            BrowseAnchor {
+                                key: key.clone(),
+                                top: child.top() - origin,
+                                contains_top: true,
+                            }
+                        })
                     })
-                    .map(|(key, top)| (key.clone(), top))
                     .or_else(|| {
                         active_item.and_then(|item| {
-                            children
-                                .get(item.child)
-                                .map(|child| (item.id.clone(), child.top() - origin))
+                            children.get(item.child).map(|child| BrowseAnchor {
+                                key: item.id.clone(),
+                                top: child.top() - origin,
+                                contains_top: false,
+                            })
                         })
                     });
             }
@@ -567,6 +614,17 @@ impl ChatViewport {
 struct AnchorItem {
     child: AnyElement,
     id: Rc<Cell<Option<LayoutId>>>,
+}
+impl AnchorItem {
+    fn track(child: &mut AnyElement) -> Rc<Cell<Option<LayoutId>>> {
+        let id = Rc::new(Cell::new(None));
+        *child = Self {
+            child: std::mem::replace(child, div().into_any_element()),
+            id: id.clone(),
+        }
+        .into_any();
+        id
+    }
 }
 impl Element for AnchorItem {
     type RequestLayoutState = ();

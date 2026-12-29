@@ -217,10 +217,15 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
         RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level), .. },
         RunnerEvent::TurnDispatched,
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) , ..}),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
+        RunnerEvent::Activity,
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: last }),
+        RunnerEvent::Activity,
     ] if id == "codex-thread" && model == "active-model" && level == "xhigh"
         && thought == "先检查文件" && tool_name == "commandExecution"
         && summary == "pwd" && first == "已经" && last == "核对完成"));
@@ -1054,6 +1059,7 @@ fn cli_default_waits_for_native_approvals_and_declines_before_interrupting() {
         next_event(),
         RunnerEvent::Progress(SessionEventKind::ToolCall { .. })
     ));
+    assert!(matches!(next_event(), RunnerEvent::Activity));
     let files = ask(
         12,
         "item/fileChange/requestApproval",
@@ -1191,7 +1197,9 @@ fn maps_thread_usage_and_account_notifications_before_thread_start() {
         [
             RunnerEvent::UsageUpdated(first),
             RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
+            RunnerEvent::Activity,
             RunnerEvent::Progress(SessionEventKind::ToolCall { ok: Some(true), .. }),
+            RunnerEvent::Activity,
             RunnerEvent::UsageUpdated(_)
         ] if first.session_total.as_ref().unwrap().output_tokens == Some(8)
     ));
@@ -1740,4 +1748,34 @@ fn codex_structured_items_and_legacy_fallback() {
     assert_eq!(events[3]["kind"], "search");
     assert_eq!(events[4]["kind"], "other");
     assert!(!json!(events).to_string().contains("secret"));
+}
+
+#[test]
+fn activity_from_tool_deltas_is_scoped_to_the_current_turn() {
+    let mut turn = CodexTurn {
+        thread_id: "thread".into(),
+        turn_id: Some("active".into()),
+        ..Default::default()
+    };
+    for (method, thread_id, turn_id, expected) in [
+        (
+            "item/commandExecution/outputDelta",
+            "thread",
+            "active",
+            true,
+        ),
+        ("item/fileChange/outputDelta", "thread", "active", true),
+        ("item/mcpToolCall/progress", "thread", "active", true),
+        ("item/commandExecution/outputDelta", "thread", "old", false),
+        ("item/fileChange/outputDelta", "other", "active", false),
+        ("unrelated", "thread", "active", false),
+    ] {
+        let mut events = vec![];
+        turn.on_notification(method,json!({"threadId":thread_id,"turnId":turn_id,"itemId":"i","delta":"输出","message":"检查中"}),&mut |event| {
+            events.push(event);
+            Ok(())
+        }).unwrap();
+        assert_eq!(events.len(), usize::from(expected));
+        assert!(events.iter().all(|e| matches!(e, RunnerEvent::Activity)));
+    }
 }

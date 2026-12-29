@@ -20,6 +20,10 @@ pub enum RuntimeEvent {
     AccountUpdated(crate::RunnerAccountInfo),
     SessionDeleted(String),
     SessionEventAppended(SessionEvent),
+    SessionActivity {
+        session_id: String,
+        request_id: String,
+    },
     WorkspaceChanged,
     PermissionModeUpdated {
         mode: PermissionMode,

@@ -87,6 +87,8 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 - **Codex（`codex`）**。从 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml` 和 `models_cache.json` 探测默认选择、可用模型和思考档位。每轮通过 `codex app-server --listen stdio://` 使用 JSON-RPC，`thread/start` 创建持久线程，`thread/resume` 按线程 ID 续聊，`turn/start` 将图片作为 `localImage` 路径传入。轮次结束后收尾子进程，后续请求沿用持久线程。只读和自动执行分别使用 `read-only` 与 `workspace-write`。从 `thread/tokenUsage/updated` 采集实际用量，从 `account/rateLimits/updated` 与 `account/rateLimits/read` 采集账号套餐和额度。终端接管命令为 `codex resume -- <id>`。
 - **账号额度**。启动时在后台探测执行器与账号额度，由 `RunnerListUpdated` 和 `AccountUpdated` 广播。账号探测复用执行器的会话外查询入口，同一执行器合并并发查询并短时缓存。宿主按执行器返回的账号状态和限额窗口展示结果。
 
+**执行器活跃信号。** 执行器收到真实协议进展后可发出 `RunnerEvent::Activity`，覆盖仅有工具原始输出、展示预算耗尽或快照重复的情况。内核按请求用单调时钟节流，普通进度和用量同步刷新基准，5 秒内不重复广播 `RuntimeEvent::SessionActivity`。该事件只在总线与插件 `session_events` 订阅中传递会话和请求 ID，不落库、不影响计时指标。群聊按运行中轮次匹配信号，也按宿主提供的 MCP 调用会话刷新活跃时间。模型和工具无进展提醒默认分别为 180 秒与 1800 秒，支持群内覆盖。
+
 ### 2.4 声明式 UI 与插件协议（`tether-plugins`）
 
 - **发现**。按优先级扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/` 中的 `<id>/plugin.toml`。同 ID 取首个有效清单。非空的 `TETHER_PLUGINS_DIR` 可指定唯一根目录。

@@ -2499,7 +2499,66 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.check_watchdog()
         self.assertIn("模型长时间没有进展", self.watchdog_messages()[0]["content"])
 
+    def test_watchdog_heartbeats_match_the_request_and_rearm_after_warning(self):
+        worker = self.member("执行")
+        self.relay.post_message(self.group_id, "@执行 开始")
+        self.accept(worker)
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
+        ids = {"session_id": turn.session_id, "request_id": turn.request_id}
+        self.host.now = 170
+        for mismatch in ({"request_id": "old"}, {"session_id": "other"}):
+            self.relay.handle_event("core.session_activity", ids | mismatch)
+        self.assertEqual(turn.last_activity_at, 0)
+        self.relay.handle_event("core.session_activity", ids)
+        self.host.now = 349
+        self.relay.check_watchdog()
+        self.assertFalse(self.watchdog_messages())
+        self.host.now = 350
+        self.relay.check_watchdog()
+        self.assertTrue(turn.stalled_warned)
+        self.host.now = 360
+        self.relay.handle_event("core.session_activity", ids)
+        self.assertFalse(turn.stalled_warned)
+        self.assertEqual(turn.last_activity_at, 360)
+        self.host.now = 540
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 2)
+
+    def test_mcp_read_only_refreshes_the_calling_runner(self):
+        worker = self.member("执行")
+        self.relay.post_message(self.group_id, "@执行 开始")
+        self.accept(worker)
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
+        args = {"tool_name": "read_group_messages", "caller": turn.session_id,
+                "arguments": {"group_id": self.group_id}}
+        self.host.now = 170
+        mcp.call_tool(self.host, args | {"caller_target": "bots"})
+        self.assertEqual(turn.last_activity_at, 0)
+        mcp.call_tool(self.host, args | {"caller_target": "runners"})
+        self.assertEqual(turn.last_activity_at, 170)
+        self.host.now = 180
+        self.relay.check_watchdog()
+        self.assertFalse(self.watchdog_messages())
+
+    def test_watchdog_default_tool_timeout_shows_only_a_running_tool(self):
+        self.assertEqual(self.host.settings["watchdog_tool_seconds"], 1800)
+        worker = self.member("执行")
+        self.relay.post_message(self.group_id, "@执行 开始")
+        self.accept(worker)
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
+        for name, status in [("build", "in_progress"), ("read", "in_progress"), ("read", "completed")]:
+            self.event(turn.session_id, turn.request_id, "tool_call", tool_name=name, call_id=name, status=status)
+        self.host.now = 1799
+        self.relay.check_watchdog()
+        self.assertFalse(self.watchdog_messages())
+        self.host.now = 1800
+        self.relay.check_watchdog()
+        reason = self.watchdog_messages()[0]["content"]
+        self.assertIn("工具长时间没有进展（build）", reason)
+        self.assertNotIn("read", reason)
+
     def test_watchdog_uses_two_thresholds_and_rearms_after_activity(self):
+        self.store.update_group(self.group_id, rules={"watchdog_tool_seconds": 600})
         model, tool = self.member("模型"), self.member("工具")
         self.relay.post_message(self.group_id, "@模型 开始")
         self.relay.post_message(self.group_id, "@工具 开始")
@@ -3186,7 +3245,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(original, find_ui(updated, key="gs_name"))
         seed = find_ui(updated, size=64, kind="avatar")["seed"]
         self.click(updated, "save_group_settings", slot="right_panel", inputs={
-            "gs_name":"新群名","gs_context_warn_percent":"70","gs_watchdog_idle_seconds":"180"})
+            "gs_name":"新群名","gs_context_warn_percent":"70","gs_watchdog_idle_seconds":"180","gs_watchdog_tool_seconds":"1800"})
         self.assertEqual(store.get_group(gid)["avatar"]["seed"], seed)
 
     def test_upward_canvas_arrow_stops_below_name_and_follows_name_toggle(self):
@@ -3438,7 +3497,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(after_gs, key="gs_name")["value"], "改后群名")
         self.assertEqual(find_ui(after_gs, kind="avatar", size=64)["seed"], "group:改后群名")
         self.click(after_gs, "save_group_settings", slot="right_panel", inputs={
-            "gs_name": "改后群名", "gs_context_warn_percent": "70", "gs_watchdog_idle_seconds": "180",
+            "gs_name": "改后群名", "gs_context_warn_percent": "70", "gs_watchdog_idle_seconds": "180", "gs_watchdog_tool_seconds": "1800",
         })
         self.assertEqual(store.get_group(gid)["avatar"]["seed"], "group:改后群名")
 
@@ -3486,7 +3545,7 @@ class ProtocolTests(unittest.TestCase):
         self.click(self.render()["right_panel"], "avatar_roll", slot="right_panel")
         rolled_group = self.plugin.panel_group_settings["avatar"]["seed"]
         self.click(self.render()["right_panel"], "save_group_settings", slot="right_panel", inputs={
-            "gs_name": "随机群名", "gs_context_warn_percent": "70", "gs_watchdog_idle_seconds": "180",
+            "gs_name": "随机群名", "gs_context_warn_percent": "70", "gs_watchdog_idle_seconds": "180", "gs_watchdog_tool_seconds": "1800",
         })
         self.assertEqual(store.get_group(gid)["avatar"]["seed"], rolled_group)
         self.mcp_call("update_group", group_id=gid, name="MCP再改群名")
@@ -5142,7 +5201,13 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual((node["label"], node["icon"], node["tone"], node["icon_only"]), (label, icon, tone, False))
             self.assertTrue(node["full_width"])
         self.click(settings, "gs_follow_up_mode", slot="right_panel", value="queue")
-        inputs = {"gs_name": "发布", "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90"}
+        inputs = {"gs_name": "发布", "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90", "gs_watchdog_tool_seconds": "300"}
+        self.assertEqual(find_ui(settings, key="gs_watchdog_tool_seconds")["value"], "1800")
+        for invalid in ("29", "1.5", ""):
+            self.click(settings, "save_group_settings", slot="right_panel",
+                       inputs={**inputs, "gs_watchdog_tool_seconds": invalid})
+            self.assertEqual(self.frames()[0]["params"]["tone"], "warning")
+            self.assertNotIn("watchdog_tool_seconds", store.get_group(group_id)["rules"])
         self.click(settings, "save_group_settings", slot="right_panel", inputs={**inputs, "gs_context_warn_percent": "99"})
         self.assertEqual(self.frames()[0]["params"]["tone"], "warning")
         self.assertEqual(store.get_group(group_id)["name"], "研发")
@@ -5156,7 +5221,7 @@ class ProtocolTests(unittest.TestCase):
         reloaded = Store(self.directory.name)
         self.addCleanup(reloaded.close)
         self.assertEqual(reloaded.get_group(group_id)["rules"],
-                         {"context_warn_percent": 80, "watchdog_idle_seconds": 90, "follow_up_mode": "queue"})
+                         {"context_warn_percent": 80, "watchdog_idle_seconds": 90, "watchdog_tool_seconds": 300, "follow_up_mode": "queue"})
         self.assertEqual(self.plugin.settings["follow_up_mode"], "steer")
         settings = self.render()["right_panel"]
         self.assertEqual(find_ui(settings, key="gs_follow_up_mode")["selected"], "queue")

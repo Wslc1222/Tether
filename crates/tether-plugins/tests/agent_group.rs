@@ -1464,7 +1464,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         .click_from(
             "save_group_settings",
             RightPanel,
-            Some(json!({"gs_name": renamed, "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90"})),
+            Some(json!({"gs_name": renamed, "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90", "gs_watchdog_tool_seconds": "300"})),
         )
         .await;
     group
@@ -1486,6 +1486,10 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(
         keyed(&updated, "gs_watchdog_idle_seconds").unwrap()["value"],
         "90"
+    );
+    assert_eq!(
+        keyed(&updated, "gs_watchdog_tool_seconds").unwrap()["value"],
+        "300"
     );
     assert_eq!(saved["group"]["description"], "");
 

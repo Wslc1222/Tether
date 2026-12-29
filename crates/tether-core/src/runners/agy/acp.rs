@@ -676,6 +676,8 @@ fn drive_session(
                             &mut available_commands,
                         );
                     }
+                    // 命令目录在设置模型或发送提示词之前也可能到达。
+                    emit(RunnerEvent::Activity)?;
                 } else if pending == Request::Prompt && (cancel_deadline.is_none() || is_usage) {
                     turn.update(update, emit)?;
                 }
@@ -1144,8 +1146,25 @@ impl Turn {
         update: &Value,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<(), RunnerError> {
-        let kind = match update["sessionUpdate"].as_str() {
-            Some("usage_update") => {
+        let Some(kind) = update["sessionUpdate"]
+            .as_str()
+            .filter(|kind| !kind.is_empty())
+        else {
+            return Ok(());
+        };
+        // 先上报可见进展，让内核合并同一帧的心跳。原始工具输出不进入展示快照。
+        self.apply_update(kind, update, emit)?;
+        emit(RunnerEvent::Activity)
+    }
+
+    fn apply_update(
+        &mut self,
+        update_kind: &str,
+        update: &Value,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        let kind = match update_kind {
+            "usage_update" => {
                 if let Some(used_tokens) = update["used"].as_u64() {
                     self.usage.context = Some(ContextUsage {
                         used_tokens,
@@ -1155,7 +1174,7 @@ impl Turn {
                 }
                 return Ok(());
             }
-            Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
+            kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
                 let Some(text) = update["content"]["text"].as_str() else {
                     return Ok(());
                 };
@@ -1166,13 +1185,13 @@ impl Turn {
                     SessionEventKind::ThoughtDelta { text: text.into() }
                 }
             }
-            Some("plan") => {
+            "plan" => {
                 let Some(plan) = SessionEventKind::plan(&update["entries"]) else {
                     return Ok(());
                 };
                 plan
             }
-            Some("tool_call" | "tool_call_update") => {
+            "tool_call" | "tool_call_update" => {
                 let Some(id) = update["toolCallId"].as_str() else {
                     return Ok(());
                 };

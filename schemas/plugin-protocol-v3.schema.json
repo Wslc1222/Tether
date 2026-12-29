@@ -2211,6 +2211,18 @@
       }
     },
     {
+      "if": {"required": ["event"], "properties": {"event": {"const": "core.session_activity"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {
+          "type": "object",
+          "properties": {"session_id": {"type": "string", "minLength": 1}, "request_id": {"type": "string", "minLength": 1}},
+          "required": ["session_id", "request_id"],
+          "additionalProperties": false
+        }}
+      }
+    },
+    {
       "if": {
         "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "core.session_event"}}},
@@ -4575,6 +4587,18 @@
     },
     "PluginRunnerEvent": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {"type": {"const": "activity"}},
+          "required": ["type"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"kind": {"const": "activity"}},
+          "required": ["kind"],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {"type": {"const": "turn_dispatched"}},

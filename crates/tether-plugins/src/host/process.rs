@@ -471,6 +471,11 @@ async fn handle_method(
                 request_id: String,
                 event: PluginTurnEvent,
             }
+            // v3 其余事件用 type，只有无载荷的 activity 也接受 kind 简写。
+            let mut params = params;
+            if params["event"] == json!({"kind":"activity"}) {
+                params["event"] = json!({"type":"activity"});
+            }
             let p: Params = parse(params)?;
             if ctx
                 .runners

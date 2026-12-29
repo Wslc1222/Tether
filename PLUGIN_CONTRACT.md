@@ -191,7 +191,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `updates` | `app.update_changed`（显式订阅） |
 | `appearance` | `app.appearance_changed`（显式订阅） |
 | `sessions` | `core.session_updated`、`core.session_deleted`、`core.request_persistence_failed` |
-| `session_events` | `core.session_event`，含流式正文、思考和工具步骤 |
+| `session_events` | `core.session_event`，含流式正文、思考和工具步骤。另推送 `core.session_activity` 活跃信号 |
 | `usage` | `core.usage_updated`。宿主能读取该会话时还向 `sessions` 订阅者推送更新后的摘要 |
 | `accounts`、`runners`、`workspaces` | 分别为 `core.account_updated`、`core.runners_updated`、`core.workspace_changed` |
 | `queues` | `core.queue_updated`、`core.queue_start_failed` |
@@ -221,6 +221,12 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - ToolCallContent 用 type 区分 `text`（text）、`diff`（path、old_text?、new_text?、patch?）、`terminal`（command?、output、exit_code?）。三者均可附 truncated 和 original_bytes。执行器只能提交可展示的文本、文件变化与命令输出，禁止传入凭据、环境变量、原始协议包。不得为补齐输出重新执行命令或读取文件。Bot MCP 仅返回 tool_name、summary、ok，不返回工具详情。
 - `plan` 的 entries 为完整 PlanEntry 数组。每项有 content、status（pending、in_progress、completed）和可选 priority（low、medium、high）。同轮只显示最新计划，空数组清空。计划计入首次活动，不计入首次正文，也不进入复制回复。
 - 内核先按 UTF-8 边界保留首尾并标记截断，再以相同结果追加 SQLite 和广播。terminal.output 限 32 KiB，diff 各份原文和 patch 各限 64 KiB。工具快照按 JSON 转义后限 128 KiB、32 条正文、128 个位置。每轮正文累计限 1 MiB，超出后保留摘要和简短截断提示。计划最多 100 项。长历史应按页读取，单事件预算不保证任意多轮的整份响应小于 2 MiB。
+
+### 轮次活跃信号
+
+执行器通过 `runner.turn_event` 的 `event: {type: "activity"}` 上报真实协议或工具进展，也接受 `event: {kind: "activity"}`。仅携带外层的 runner_id、session_id、request_id，事件体禁止附带工具原文或其他字段。输出增量被裁剪、快照去重或无可展示内容时仍可上报。不得用定时器模拟活跃。
+
+订阅 `session_events` 或 `*` 的子进程和 WebView 收到 `core.session_activity`，参数仅为 `{session_id,request_id}`。同一请求最多每 5 秒广播一次，正常进度和用量上报会刷新节流时间。该信号不进入 SQLite、历史回放或首字计时。消费者须核对会话和当前请求，不能将心跳间隔作为完成或失败的依据。
 
 ### 执行器计时
 
