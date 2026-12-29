@@ -1,0 +1,551 @@
+"""只使用临时工作区和模拟 CLI，不连接 Gemini.app。"""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import runner_engine as engine
+from main import Plugin
+from ui import panel
+
+STUB = r'''
+import fcntl, json, os, signal, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+pid = os.getpid()
+root = Path(os.environ["GEMINI_APP_RUN_STATE_DIR"])
+mode = os.environ.get("STUB_MODE", "")
+env = {k: v for k, v in os.environ.items() if k.startswith("GEMINI_APP_")}
+with (root / "calls").open("a") as f:
+    f.write(json.dumps([args, env]) + "\n")
+
+def value(name):
+    return args[args.index(name) + 1]
+
+def stop(*_):
+    if mode == "kill":
+        return
+    if "state" in globals():
+        if mode == "queued13":
+            state["status"] = "failed"
+        elif mode not in ("exit13", "missing130"):
+            state["stop_verified"] = mode == "verified"
+        file.write_text(json.dumps(state))
+    (root / "term").touch()
+    sys.exit(13 if mode in ("exit13", "queued13") else 130)
+
+signal.signal(signal.SIGTERM, stop)
+if args[0] == "check":
+    if mode == "slow":
+        time.sleep(.7)
+    print("  Gemini.app: 运行中")
+elif args[0] == "read-model":
+    print(json.dumps(dict(model_readable=True, model_tier="Neon")))
+elif args[0] in ("resolve-mount", "pool-free"):
+    if mode == "unconnected":
+        print(json.dumps(dict(ok=True, folder_mode="unconnected", mount_dir="")))
+        sys.exit(0)
+    if mode == "probe_error":
+        sys.exit(2)
+    mount = root if (root / "changed").exists() else Path(value("--dir"))
+    print(json.dumps(dict(ok=True, mount_dir=str(mount), folder_mode="exact",
+                          free_count=0, busy_count=2, total_for_mount=2)))
+    sys.exit(int(args[0] == "pool-free"))
+elif args[0] == "prepare-pool":
+    if mode == "allocating":
+        (root / "ready").touch()
+        time.sleep(30)
+    if mode == "locked":
+        sys.exit(11)
+    cid = "(待发现)" if mode == "unknown" else f"c-{pid}"
+    with (root / "dispatch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pool = root / "conv_pool.json"
+        data = json.loads(pool.read_text()) if pool.exists() else {"conversations": {}}
+        slots = {
+            "empty_slot": {},
+            "unknown_status": dict(status="unknown", turns=0, task_id="", busy_pid=0),
+            "missing_turns": dict(status="idle", task_id="", busy_pid=0),
+            "bool_turns": dict(status="idle", turns=False, task_id="", busy_pid=0),
+            "missing_task_id": dict(status="idle", turns=0, busy_pid=0),
+            "busy_pid_nonzero": dict(status="idle", turns=0, task_id="", busy_pid=1234),
+        }
+        data["conversations"][cid] = slots.get(
+            mode,
+            dict(status="busy" if mode == "busy" else "idle",
+                 turns="1" if mode == "used" else 0,
+                 task_id="other" if mode == "taken" else ""),
+        )
+        tmp = pool.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(pool)
+    print("槽位 1/1 就绪：conv=" + cid + " mount=" + str(root))
+else:
+    ws = Path(value("--dir"))
+    brief = Path(value("--brief"))
+    task = ws / ".gemini-task" / str(pid)
+    task.mkdir(parents=True)
+    (task / "brief.md").write_bytes(brief.read_bytes())
+    (task / ".alive").touch()
+    result = task / "result.md"
+    result.write_text("不可发送的草稿\nDONE")
+    cid = value("--conv-id")
+    state = dict(task_id=task.name, pid=pid, dir=str(ws), brief_src=str(brief),
+                 result_path=str(result), status="running", conv_id=cid)
+    file = root / "tasks" / f"{pid}-{pid}.json"
+    old = root / "tasks" / f"0-{pid}.json"
+    old.write_text(json.dumps(dict(state, brief_src="/old", conv_id="old")))
+    if mode == "stale":
+        sys.exit(0)
+    if mode == "wrong_dir":
+        state["dir"] = str(root)
+    if mode == "outside":
+        state["result_path"] = str(root / "secret")
+    if mode == "symlink":
+        result.unlink()
+        result.symlink_to(root / "secret")
+    if mode == "linked_task":
+        task.rename(root / "elsewhere")
+        task.symlink_to(root / "elsewhere")
+    if mode in ("dispatch", "queued13"):
+        state["status"] = "queued"
+    if mode == "queued13":
+        del state["conv_id"]
+    if mode == "unhealthy":
+        state["status"] = "failed"
+    file.write_text(json.dumps(state))
+    if mode in ("verified", "unverified", "exit13", "queued13", "missing130", "kill", "hang", "dispatch"):
+        (root / "ready").touch()
+        time.sleep(30)
+    if mode == "unhealthy":
+        sys.exit(18)
+    if mode == "heartbeat":
+        for _ in range(9):
+            (task / ".alive").touch()
+            time.sleep(1)
+    if mode == "rotate":
+        state["conv_id"] = "changed"
+    if mode == "extra":
+        (task / "artifact").write_text("keep")
+    if mode == "pipes":
+        print("a"*256000, flush=True)
+        print("b"*256000, file=sys.stderr, flush=True)
+    if mode not in ("symlink", "linked_task"):
+        result.write_bytes((root / "answer").read_bytes())
+    state["status"] = "done"
+    file.write_text(json.dumps(state))
+    print(root / "secret")
+'''
+
+
+class PluginTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.ws = self.root / "workspace"
+        self.ws.mkdir()
+        (self.root / "tasks").mkdir()
+        (self.root / "secret").write_text("不得读取")
+        self.answer = self.root / "answer"
+        self.answer.write_text("最终结果\n**DONE**\n\n")
+        cli = self.root / "mock"
+        cli.write_text("#!" + sys.executable + "\n" + STUB)
+        cli.chmod(0o700)
+        self.settings = dict(binary_path=str(cli))
+        self.cache = self.root / "cache"
+        self.tasks = self.ws / ".gemini-task"
+        self.pollution = ["GEMINI_APP_" + k for k in (
+            "RUN_ALLOW_FOLDER_MENU", "RUN_ALLOW_OPEN_PANEL", "DEFAULT_MODEL",
+            "BRIEF_FIRST_LINE", "STEER_FILE", "ACTIVITY_FILE")]
+        env = patch.dict(os.environ, {**dict.fromkeys(self.pollution, "1"),
+                                     "GEMINI_APP_RUN_STATE_DIR": str(self.root),
+                                     "GEMINI_APP_QUALITY_GATE": "1", "STUB_MODE": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.warnings = []
+
+    def request(self, key="a", **kwargs):
+        return dict(session_id=key, request_id="turn-" + key, workspace_path=str(self.ws),
+                    prompt="任务书", **kwargs)
+
+    def turn(self, mode="", **req):
+        events = []
+        with patch.dict(os.environ, STUB_MODE=mode):
+            turn = engine.Turn(self.settings, self.request(**req), self.cache,
+                               lambda event_type, **kw: events.append(dict(type=event_type, **kw)),
+                               self.warnings.append)
+        turn.events = events
+        return turn
+
+    def run_turn(self, mode="", terminal="completed", **req):
+        turn = self.turn(mode, **req)
+        turn.run()
+        self.assertEqual([e["type"] for e in turn.events
+                          if e["type"] in ("failed", "cancelled", "completed")], [terminal], turn.events[-1])
+        self.assertEqual(list(self.cache.glob("*")), [])
+        return turn
+
+    def calls(self):
+        return [json.loads(s) for s in (self.root / "calls").read_text().splitlines()]
+
+    def ready(self):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if (self.root / "ready").exists():
+                return
+            time.sleep(.02)
+        self.fail("模拟命令未启动")
+
+    def test_interleaved_topics_resume_reset_and_environment(self):
+        turns = [self.turn(key=k, model="Neon") for k in ("topic1-A", "topic1-B", "topic2-A")]
+        threads = [threading.Thread(target=t.run) for t in turns]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        ids = {t.cid for t in turns}
+        self.assertEqual(len(ids), 3)
+        for turn in turns:
+            self.assertEqual(turn.terminal, "completed", turn.events)
+            self.assertEqual([e["external_session_id"] for e in turn.events
+                              if e["type"] == "external_session_id"], [turn.cid])
+        follow = self.run_turn("rotate", external_session_id=turns[0].cid)
+        self.assertEqual(follow.cid, "changed")
+        self.assertEqual([e["external_session_id"] for e in follow.events
+                          if e["type"] == "external_session_id"], ["changed"])
+        reset = self.run_turn(external_session_id="")
+        self.assertNotIn(reset.cid, ids)
+        calls = self.calls()
+        prepares = [a for a, _ in calls if a[0] == "prepare-pool"]
+        self.assertEqual(prepares, [["prepare-pool", "--dir", str(self.ws), "--count", "1"]] * 4)
+        runs = [a for a, _ in calls if a[0] == "--dir"]
+        self.assertCountEqual([a[a.index("--conv-id")+1] for a in runs],
+                              [*ids, turns[0].cid, reset.cid])
+        self.assertTrue(all(a[-2:] == ["--model", "Neon"] for a in runs[:3]))
+        self.assertNotIn("--model", runs[-1])
+        for _, env in calls:
+            self.assertEqual(env["GEMINI_APP_RUN_RESERVE_SEC"], "31536000")
+            self.assertEqual(env["GEMINI_APP_RUN_STATE_DIR"], str(self.root))
+            self.assertEqual(env["GEMINI_APP_RUN_DISABLE_AUTO_RESTART"], "1")
+            self.assertEqual(env["GEMINI_APP_QUALITY_GATE"], "0")
+            self.assertFalse(set(env).intersection(self.pollution))
+
+    def test_read_only_and_pre_start_cancel(self):
+        t = self.run_turn(terminal="failed", permission_mode="read_only")
+        self.assertIn("只读", t.events[0]["message"])
+        t = self.turn()
+        t.cancel()
+        t.run()
+        t.run()
+        self.assertEqual(t.events, [dict(type="cancelled")])
+        for path in (self.tasks, self.cache, self.root / "calls"):
+            self.assertFalse(path.exists())
+
+    def test_no_shared_fallback_no_automatic_retry(self):
+        for mode in ("unknown", "locked", "unhealthy"):
+            t = self.run_turn(mode, "failed")
+            if mode == "unhealthy":
+                self.assertIn("重置会话", t.events[-1]["message"])
+                self.assertFalse(any(e["type"] == "external_session_id" for e in t.events))
+        self.assertEqual(len(self.calls()), 4)
+
+    def test_claimed_slot_never_dispatched_or_reported(self):
+        modes = ("busy", "used", "taken", "empty_slot", "unknown_status",
+                 "missing_turns", "bool_turns", "missing_task_id", "busy_pid_nonzero")
+        for mode in modes:
+            with self.subTest(mode=mode):
+                turn = self.run_turn(mode, "failed")
+                self.assertIn("其他任务", turn.events[-1]["message"])
+                self.assertFalse(any(e["type"] == "external_session_id" for e in turn.events))
+        self.assertEqual([a[0] for a, _ in self.calls()], ["prepare-pool"] * len(modes))
+
+    def test_binding_only_after_owned_running_state(self):
+        turn = self.turn()
+        phases = []
+        record = turn.emit
+
+        def emit(event_type, **fields):
+            if event_type == "external_session_id":
+                phases.append((turn.phase, json.loads(turn.state_file.read_text())["status"]))
+            record(event_type, **fields)
+
+        turn.emit = emit
+        turn.run()
+        self.assertEqual(turn.terminal, "completed")
+        self.assertEqual(len(phases), 1)
+        self.assertIn(phases[0], [("running", "running"), ("running", "done")])
+
+    def test_result_overwrite_chunks_and_empty(self):
+        content = "中文🚀" * 8000
+        self.answer.write_text(content + "\n  \x60DONE\x60  \n\n")
+        turn = self.run_turn("pipes")
+        chunks = [e["text"] for e in turn.events if e["type"] == "assistant_delta"]
+        self.assertTrue(all(len(c.encode()) <= 24576 for c in chunks))
+        self.assertEqual("".join(chunks), content)
+        self.assertLessEqual(len(turn.events[-1]["summary"]), 240)
+        self.assertFalse(self.tasks.exists())
+        self.answer.write_text("\n **DONE** \n")
+        empty = self.run_turn(terminal="failed")
+        self.assertIn("为空", empty.events[-1]["message"])
+        self.assertNotIn("assistant_delta", [e["type"] for e in empty.events])
+
+    def test_ownership_and_cleanup(self):
+        self.tasks.symlink_to(self.root)
+        self.run_turn(terminal="failed")
+        self.assertFalse((self.root / "calls").exists())
+        self.tasks.unlink()
+        for mode in ("stale", "wrong_dir", "outside", "symlink", "linked_task"):
+            t = self.run_turn(mode, "failed")
+            self.assertFalse(any(e["type"] == "assistant_delta" for e in t.events))
+        self.assertEqual((self.root / "secret").read_text(), "不得读取")
+        extra = self.run_turn("extra")
+        self.assertEqual([p.name for p in extra.task.iterdir()], ["artifact"])
+        self.settings["cleanup_task_dir"] = False
+        self.assertTrue((self.run_turn().task / "result.md").exists())
+
+    def test_cancel_allocation_running_verified_unverified_and_kill(self):
+        for mode in ("allocating", "verified", "queued13", "exit13", "missing130", "unverified", "kill"):
+            with self.subTest(mode=mode), patch.object(engine, "STOP_TIMEOUT", .3):
+                self.warnings.clear()
+                (self.root / "ready").unlink(missing_ok=True)
+                turn = self.turn(mode)
+                thread = threading.Thread(target=turn.run)
+                thread.start()
+                self.ready()
+                turn.cancel()
+                turn.cancel()
+                thread.join(3)
+                self.assertEqual(turn.events[-1]["type"], "cancelled")
+                self.assertEqual(sum(e["type"] == "cancelled" for e in turn.events), 1)
+                if mode in ("allocating", "queued13"):
+                    self.assertFalse(any(e["type"] == "external_session_id" for e in turn.events))
+                if mode == "allocating":
+                    self.assertIsNone(turn.brief)
+                elif mode in ("queued13", "verified"):
+                    self.assertTrue(turn.verified)
+                    self.assertFalse(turn.task.exists())
+                    self.assertFalse(self.warnings)
+                else:
+                    self.assertFalse(turn.verified)
+                    self.assertEqual({p.name for p in turn.task.iterdir()}, {"brief.md", "result.md", ".alive"})
+                    self.assertEqual(turn.killed, mode == "kill")
+                    self.assertIn("未能核实 Gemini.app 已停止", self.warnings[0])
+                    warning = turn.events[-2]
+                    self.assertEqual((warning["type"], warning["status"]), ("tool_call", "failed"))
+                    self.assertIn("Gemini.app 未能核实已停止，已保留任务目录供核对。", warning["summary"])
+                    self.assertEqual(warning["summary"].count("Gemini.app"), 1)
+
+    def test_heartbeat_and_timeouts(self):
+        turn = self.run_turn("heartbeat")
+        progress = [e for e in turn.events if e["type"] == "tool_call"]
+        self.assertIn("运行中 · 0m08s", progress[1]["summary"])
+        self.assertEqual(len({e["call_id"] for e in progress}), 1)
+        self.assertEqual(progress[-1]["status"], "completed")
+        with patch.object(engine, "ALLOCATE_TIMEOUT", .3):
+            self.run_turn("allocating", "failed")
+        with patch.object(engine, "DISPATCH_TIMEOUT", .4):
+            dispatch = self.run_turn("dispatch", "failed", external_session_id="existing")
+            self.assertIn("派发超时", dispatch.events[-1]["message"])
+        with patch.object(engine, "STALE_TIMEOUT", .3), patch.object(engine, "HEARTBEAT", .6):
+            stalled = self.run_turn("hang", "failed", external_session_id="existing")
+            self.assertIn("无更新", stalled.events[-1]["message"])
+        turn = self.turn("hang", external_session_id="original")
+        turn.deadline = time.monotonic() + .6
+        turn.run()
+        self.assertEqual(turn.terminal, "failed")
+        self.assertTrue(turn.task.exists())
+        self.assertTrue((self.root / "term").exists())
+
+    def test_cancel_during_finalization_and_negative_ack(self):
+        self.answer.write_text("正文" * 8000)
+        for action in ("cancel", "reject"):
+            turn = self.turn(external_session_id="existing")
+            record = turn.emit
+
+            def emit(event_type, **fields):
+                record(event_type, **fields)
+                if event_type == "assistant_delta":
+                    if action == "cancel":
+                        turn.cancel()
+                    else:
+                        raise engine.TaskError("宿主未确认正文")
+
+            turn.emit = emit
+            turn.run()
+            self.assertEqual(turn.terminal, "cancelled" if action == "cancel" else "failed")
+            self.assertEqual(sum(e["type"] == "assistant_delta" for e in turn.events), 1)
+            self.assertEqual(turn.events[-1]["type"], turn.terminal)
+            self.assertTrue(turn.task.exists())
+
+    def test_ndjson_delayed_ack_nested_detect_and_shutdown(self):
+        proc = subprocess.Popen([sys.executable, "-B", "main.py"], cwd=HERE, text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env=dict(os.environ, STUB_MODE="slow"))
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.wait, 3)
+        self.addCleanup(proc.kill)
+        frames = queue.Queue()
+
+        def read():
+            for line in proc.stdout:
+                frames.put(json.loads(line))
+
+        threading.Thread(target=read, daemon=True).start()
+
+        def send(**frame):
+            proc.stdin.write(json.dumps(frame) + "\n")
+            proc.stdin.flush()
+
+        def receive():
+            while True:
+                frame = frames.get(timeout=4)
+                if frame.get("event") != "ui.render":
+                    return frame
+
+        send(event="host.init", params=dict(settings=self.settings, cache_dir=str(self.cache),
+                                            snapshot=dict(workspaces=[])))
+        focus = receive()
+        self.assertEqual(focus["method"], "app.get_focus_context")
+        send(id=focus["id"], ok=True, result=dict(workspace_id=None))
+        send(id=1, method="runner.detect", params={})
+        self.assertFalse(frames.get(timeout=.5)["result"]["available"])
+        detect = receive()
+        self.assertEqual(detect["method"], "core.detect_runners")
+        send(id=2, method="runner.detect", params={})
+        info = receive()["result"]
+        self.assertTrue(info["available"])
+        self.assertEqual(info["detected_models"], ["auto", "Helium", "Neon", "Hydrogen"])
+        send(id=detect["id"], ok=True, result=[])
+        send(event="runner.run_turn", params=dict(runner_id=info["id"], request=self.request()))
+        events, ids = [], set()
+        while True:
+            frame = receive()
+            self.assertEqual(frame["method"], "runner.turn_event")
+            self.assertNotIn(frame["id"], ids)
+            ids.add(frame["id"])
+            event = frame["params"]["event"]
+            events.append(event["type"])
+            if event["type"] == "assistant_delta":
+                self.assertEqual(event["text"], "最终结果")
+                with self.assertRaises(queue.Empty):
+                    frames.get(timeout=.2)
+            send(id=frame["id"], ok=True, result=dict(accepted=True))
+            if event["type"] == "completed":
+                break
+        self.assertEqual(events[-3:], ["assistant_delta", "tool_call", "completed"])
+        send(event="host.shutdown", params={})
+        self.assertEqual(proc.wait(timeout=1), 0)
+        self.assertTrue(all(f.get("event") == "ui.render" for f in list(frames.queue)))
+
+    def test_shutdown_signals_active_job(self):
+        plugin = Plugin()
+        plugin.cache = self.cache
+        plugin.settings = self.settings
+        with patch.object(plugin.rpc, "write"), patch.object(plugin.rpc, "call"), \
+                patch.dict(os.environ, STUB_MODE="verified"):
+            plugin.handle(dict(event="runner.run_turn", params=dict(
+                runner_id="geminidock.task", request=self.request())))
+            self.ready()
+            start = time.monotonic()
+            plugin.shutdown()
+            self.assertLess(time.monotonic() - start, .25)
+            self.assertTrue((self.root / "term").exists())
+
+    def test_mount_diagnostics_and_refresh(self):
+        workspace = str(self.ws)
+        for mode, path, label, reason in (
+            ("", None, "请先在左侧选择工作区", "尚未选择工作区"),
+            ("unconnected", workspace, "未关联（请在 Gemini.app「设置 → 任务 → 关联的文件夹」添加此工作区或其父目录）", "尚未关联"),
+            ("probe_error", workspace, "探测失败（请点击「刷新检测」重试）", "无法确认挂载目录"),
+            ("", workspace, workspace, None),
+        ):
+            with self.subTest(mode=mode, path=path), patch.dict(os.environ, STUB_MODE=mode):
+                info, diag = engine.Job(self.settings).diagnose(path)
+                nodes = panel(info, diag, path, 0, "", False)["children"]
+                self.assertIn("挂载目录 · " + label, [n.get("value") for n in nodes])
+                button = next(i for i, n in enumerate(nodes) if n.get("action_id") == "prepare")
+                self.assertEqual(nodes[button]["disabled"], bool(reason))
+                if reason:
+                    self.assertIn(reason, nodes[button + 1]["value"])
+        plugin = Plugin()
+        plugin.info = info
+        with patch.object(plugin, "launch"), patch.object(plugin.rpc, "write") as write:
+            plugin.handle(dict(event="ui.action", params=dict(action_id="refresh")))
+            self.assertEqual(write.call_count, 2)
+            for call in write.call_args_list:
+                nodes = call.kwargs["params"]["root"]["children"]
+                self.assertEqual(nodes[0]["label"], "检测中")
+                self.assertNotIn("等待检测", [n.get("value") for n in nodes])
+
+    def test_focus_mount_and_pool(self):
+        plugin = Plugin()
+        plugin.settings = self.settings
+        plugin.paths = {"w": str(self.ws)}
+        with patch.object(plugin.rpc, "write"), patch.object(plugin.rpc, "call", return_value={"workspace_id": "w"}):
+            plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w")))
+            for thread in list(plugin.jobs.values()):
+                thread.join(3)
+            self.assertEqual(plugin.diag["model"], "Neon")
+            self.assertIn("空闲 0 · 忙碌 2", plugin.diag["pool"])
+            (self.root / "changed").touch()
+            plugin.handle(dict(event="ui.action", params=dict(action_id="prepare")))
+            while plugin.jobs:
+                for thread in list(plugin.jobs.values()):
+                    thread.join(3)
+            self.assertIn("已取消预建", plugin.message)
+            self.assertNotIn("prepare-pool", [a[0] for a, _ in self.calls()])
+
+    def test_manifest_v3(self):
+        schema = json.loads((HERE.parents[1] / "schemas/plugin-manifest-v3.schema.json").read_text())
+        source = (HERE / "plugin.toml").read_text()
+        if sys.version_info >= (3, 11):
+            import tomllib
+            doc = tomllib.loads(source)
+        else:
+            # 系统 Python 3.9 无 tomllib。只读取此清单的单行值和表。
+            doc = section = {}
+            for line in source.splitlines():
+                if line.startswith("[["):
+                    section = {}
+                    doc.setdefault(line[2:-2], []).append(section)
+                elif line.startswith("["):
+                    section = doc
+                    for key in line[1:-1].split("."):
+                        section = section.setdefault(key, {})
+                elif line:
+                    key, value = line.split(" = ", 1)
+                    self.assertNotIn(key, section)
+                    section[key] = json.loads(re.sub(r'^\{ auto = ', '{"auto": ', value))
+        props = schema["properties"]
+        self.assertEqual(doc["protocol_version"], props["protocol_version"]["const"])
+        self.assertTrue(set(schema["required"]) <= doc.keys() <= props.keys())
+        self.assertTrue(set(doc["slots"]) <= set(schema["$defs"]["Slot"]["enum"]))
+        for table, spec in [(doc["entries"]["rail"], props["entries"]["properties"]["rail"]),
+                            (doc["runners"][0], props["runners"]["items"]),
+                            *((s, schema["$defs"]["SettingField"]) for s in doc["settings"])]:
+            self.assertTrue(set(spec["required"]) <= table.keys() <= spec["properties"].keys())
+            for field, value in table.items():
+                rule = spec["properties"][field]
+                if "enum" in rule:
+                    self.assertIn(value, rule["enum"])
+                if "pattern" in rule:
+                    self.assertRegex(value, rule["pattern"])
+            if table.get("kind") == "number":
+                self.assertTrue(table["min"] <= table["default"] <= table["max"])
+
+
+if __name__ == "__main__":
+    unittest.main()

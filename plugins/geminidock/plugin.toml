@@ -1,0 +1,65 @@
+protocol_version = 3
+id = "geminidock"
+name = "Gemini Task"
+version = "0.1.0"
+activation = "startup"
+entry = "python3 -B main.py"
+icon = "sparkles"
+description = "通过本机 GeminiDock 调用 Gemini.app 任务模式，可在群聊中作为成员被委派，也可在指挥台直接选用。不支持只读模式。GeminiDock 轮询时会自动确认部分标准工具卡，新会话首轮自动创建专属对话时文件夹菜单可能短暂闪现。"
+subscribe = ["workspaces", "focus"]
+slots = ["settings_section", "right_panel"]
+
+[entries.rail]
+icon = "sparkles"
+label = "Gemini Task"
+target = "right_panel"
+
+[[runners]]
+id = "task"
+display_name = "Gemini Task"
+models = ["auto"]
+default_model = "auto"
+model_display_names = { auto = "跟随当前模型" }
+supports_images = false
+supports_steer = false
+supports_account = false
+supports_commands = false
+
+[[settings]]
+key = "binary_path"
+kind = "text"
+label = "GeminiDock 路径"
+description = "留空自动查找 ~/.local/bin、PATH 和 ~/.local/share/geminidock 下的命令。"
+default = ""
+
+[[settings]]
+key = "models"
+kind = "text"
+label = "候选模型"
+description = "用英文逗号分隔。auto 跟随当前模型，实际可用性以 Gemini.app 为准。"
+default = "auto,Helium,Neon,Hydrogen"
+
+[[settings]]
+key = "timeout_min"
+kind = "number"
+label = "任务超时（分钟）"
+default = 15
+min = 1
+max = 180
+step = 1
+
+[[settings]]
+key = "poll_sec"
+kind = "number"
+label = "轮询间隔（秒）"
+default = 2
+min = 1
+max = 30
+step = 1
+
+[[settings]]
+key = "cleanup_task_dir"
+kind = "boolean"
+label = "清理任务交接文件"
+description = "仅在成功或取消已核实停止后清理本次已知交接文件和空目录。"
+default = true
