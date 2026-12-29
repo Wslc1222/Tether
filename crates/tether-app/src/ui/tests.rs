@@ -1206,3 +1206,101 @@ fn hsb_drag_previews_locally_until_release(cx: &mut TestAppContext) {
         0x111111
     );
 }
+
+#[gpui_kit::test]
+fn update_rpc_keeps_the_custom_source_private_and_refuses_parallel_checks(cx: &mut TestAppContext) {
+    use crate::{plugin_worker::AppCall, updater::Updater};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("updater.json");
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Settings, false)
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.updater = Updater::load(path.clone());
+            view.updater
+                .configure(
+                    true,
+                    Some("https://private.invalid/update.json?token=secret"),
+                )
+                .unwrap();
+            let _pending = view.updater.begin(false).unwrap();
+            let mut call = |method: &str, params| {
+                let (reply, mut result) = tokio::sync::oneshot::channel();
+                view.handle_plugin_call(
+                    AppCall {
+                        plugin: "test".into(),
+                        method: method.into(),
+                        params,
+                        reply,
+                    },
+                    window,
+                    cx,
+                );
+                result.try_recv().unwrap()
+            };
+            assert!(call("app.check_for_updates", json!({})).is_err());
+            assert!(call(
+                "app.set_auto_check_updates",
+                json!({"enabled":true,"custom_url":"x"})
+            )
+            .is_err());
+            let snapshot = call("app.set_auto_check_updates", json!({"enabled":false})).unwrap();
+            assert_eq!(snapshot, call("app.get_update_state", json!({})).unwrap());
+            assert_eq!(snapshot["source_kind"], "custom");
+            assert!(!snapshot.to_string().contains("secret"));
+            let saved = Updater::load(path);
+            assert!(!saved.auto_check());
+            assert_eq!(
+                saved.custom_url(),
+                Some("https://private.invalid/update.json?token=secret")
+            );
+        })
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn update_close_waits_for_drafts_and_stays_open_on_timeout(cx: &mut TestAppContext) {
+    use crate::{
+        plugin_webview::{PluginPage, PluginWebViewHost},
+        updater::Phase,
+    };
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Settings, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            PluginWebViewHost::activate(
+                &view.plugin_webview,
+                Some(PluginPage {
+                    id: "draft".into(),
+                    restart_count: 0,
+                    directory: std::env::temp_dir(),
+                    entry: "index.html".into(),
+                }),
+            );
+            view.plugin_webview
+                .borrow_mut()
+                .set_deactivation_guard(true);
+            view.updater.phase = Phase::Installing;
+            assert!(!view.can_close_window(window, cx));
+            assert_eq!(view.updater.phase, Phase::Installing);
+        })
+        .unwrap();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    visual.run_until_parked();
+    handle
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.updater.phase, Phase::Ready);
+            assert_eq!(view.updater.snapshot()["error_code"], "draft");
+            assert!(view.plugin_webview.borrow().needs_flush(None));
+        })
+        .unwrap();
+}

@@ -492,7 +492,24 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
         .unwrap();
     host.push_appearance(super::appearance("#0D9488"));
     host.push_motion_mode(Lively);
+    host.push_update_state(json!({"phase":"idle"}));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    host.call_webview_rpc(
+        "frontend",
+        "events.subscribe",
+        json!({"topics":["updates"]}),
+    )
+    .await
+    .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    host.forward_update_events(rx);
+    tx.send(json!({"phase":"available"})).unwrap();
+    let update = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.event, "app.update_changed");
+    assert_eq!(update.params["phase"], "available");
     host.call_webview_rpc("frontend", "events.subscribe", json!({"topics":["motion"]}))
         .await
         .unwrap();

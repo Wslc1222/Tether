@@ -84,7 +84,7 @@ impl TetherWindow {
         }
     }
 
-    pub(super) fn handle_plugin_call(
+    pub(in crate::ui) fn handle_plugin_call(
         &mut self,
         call: AppCall,
         window: &mut Window,
@@ -237,6 +237,26 @@ impl TetherWindow {
                         json!({"plugin_id": modal.plugin_id, "title": modal.title, "size": modal.size})
                     }));
                     return Ok(state);
+                }
+                "app.get_update_state" | "app.check_for_updates" => {
+                    if !params.as_object().is_some_and(|m| m.is_empty()) {
+                        return Err(RpcError::invalid_params("需要空对象"));
+                    }
+                    if method == "app.check_for_updates" && !self.start_update(false, cx) {
+                        return Err(RpcError::unavailable("已有更新任务正在进行"));
+                    }
+                    return Ok(self.updater.snapshot());
+                }
+                "app.set_auto_check_updates" => {
+                    let enabled = params
+                        .as_object()
+                        .filter(|m| m.len() == 1)
+                        .and_then(|m| m.get("enabled"))
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| RpcError::invalid_params("需要布尔字段 enabled"))?;
+                    self.set_auto_check(enabled, cx)
+                        .map_err(|e| RpcError::unavailable(e.message()))?;
+                    return Ok(self.updater.snapshot());
                 }
                 "app.get_appearance" => {
                     if !params.as_object().is_some_and(|map| map.is_empty()) {

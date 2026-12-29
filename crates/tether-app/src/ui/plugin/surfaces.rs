@@ -248,15 +248,42 @@ impl TetherWindow {
     }
 
     #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn request_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugins.flushing
+            || self.updater.phase != crate::updater::Phase::Ready
+            || !self.updater.can_install()
+        {
+            return;
+        }
+        self.updater.phase = crate::updater::Phase::Installing;
+        self.update_changed(cx);
+        if self.can_close_window(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.plugins.flushing {
             return false;
         }
         if !self.plugin_webview.borrow().needs_flush(None) {
-            return true;
+            return self.prepare_close(cx);
         }
         self.flush_before_leaving(None, window, cx);
         false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.updater.phase == crate::updater::Phase::Installing {
+            if let Err(error) = self.updater.install() {
+                self.updater.install_failed(error);
+                self.update_changed(cx);
+                return false;
+            }
+        }
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -269,6 +296,7 @@ impl TetherWindow {
         let Some((token, ack)) = self.plugin_webview.borrow_mut().begin_flush() else {
             return;
         };
+        let installing = self.updater.phase == crate::updater::Phase::Installing;
         self.plugins.flushing = true;
         let timeout = cx
             .background_executor()
@@ -288,11 +316,18 @@ impl TetherWindow {
                     if let Some(next) = next {
                         next.restore(view, cx);
                         view.sync_plugin_webview(window, cx);
-                    } else {
+                    } else if (!installing
+                        || view.updater.phase == crate::updater::Phase::Installing)
+                        && view.prepare_close(cx)
+                    {
                         window.remove_window();
                     }
                     Ok(serde_json::json!({}))
                 } else {
+                    if installing && view.updater.phase == crate::updater::Phase::Installing {
+                        view.updater.install_failed(crate::updater::Error::Draft);
+                        view.update_changed(cx);
+                    }
                     let message = "草稿同步未确认，已保留编辑页面，请重试";
                     view.toast(super::ToastKind::Warning, message, cx);
                     Err(tether_plugins::RpcError::unavailable(message))

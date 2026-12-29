@@ -805,6 +805,21 @@
       }
     },
     {
+      "if": {"required": ["method"], "properties": {"method": {"enum": ["app.get_update_state", "app.check_for_updates"]}}},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "maxProperties": 0}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.set_auto_check_updates"}}},
+      "then": {"required": ["params"], "properties": {"params": {
+        "type": "object", "required": ["enabled"], "additionalProperties": false,
+        "properties": {"enabled": {"type": "boolean"}}
+      }}}
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "app.update_changed"}}},
+      "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/UpdateState"}}}
+    },
+    {
       "if": {"required": ["method"], "properties": {"method": {"const": "app.get_appearance"}}},
       "then": {"required": ["params"], "properties": {"params": {"type": "object", "maxProperties": 0}}}
     },
@@ -3929,6 +3944,24 @@
     "ReadingWidth": {"enum": ["standard", "wide"]},
     "ThemePreference": {"enum": ["system", "light", "dark"]},
     "AccentHex": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$", "maxLength": 7},
+    "UpdateState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_kind", "auto_check", "phase", "version_name", "version_code", "available_version_code", "file_size", "received", "can_install", "error_code", "summary"],
+      "properties": {
+        "source_kind": {"enum": ["default", "custom"]},
+        "auto_check": {"type": "boolean"},
+        "phase": {"enum": ["idle", "checking", "current", "available", "downloading", "ready", "installing"]},
+        "version_name": {"type": "string"},
+        "version_code": {"type": "integer", "minimum": 1},
+        "available_version_code": {"type": ["integer", "null"], "minimum": 1, "maximum": 9007199254740991},
+        "file_size": {"type": ["integer", "null"], "minimum": 1, "maximum": 536870912},
+        "received": {"type": "integer", "minimum": 0, "maximum": 536870912},
+        "can_install": {"type": "boolean"},
+        "error_code": {"enum": [null, "invalid_source", "network", "invalid_manifest", "storage", "size", "sha256", "archive", "bundle", "system", "architecture", "signature", "install", "draft"]},
+        "summary": {"type": "string"}
+      }
+    },
     "AppearanceState": {
       "$ref": "#/$defs/MotionPreferencePair",
       "type": "object",

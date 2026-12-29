@@ -456,6 +456,10 @@ pub(crate) struct TetherWindow {
     system_permissions: Option<SystemPermissions>,
     checking_permissions: bool,
     accent_picker: settings::AccentPicker,
+    updater: crate::updater::Updater,
+    update_events: Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
+    update_source: Entity<InputState>,
+    update_source_open: bool,
     settings_section: SettingsSection,
     attachment_status: settings::AttachmentStatus,
     settings_scroll: ScrollHandle,
@@ -562,6 +566,24 @@ impl TetherWindow {
         if view.view == View::Settings {
             view.refresh_system_permissions(cx);
         }
+        let (events, updates) = tokio::sync::mpsc::unbounded_channel();
+        view.update_events = Some(events);
+        if !cfg!(test) {
+            let timer = cx.background_executor().timer(Duration::from_secs(5));
+            cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |view, cx| {
+                    #[cfg(target_os = "macos")]
+                    view.updater.cleanup_backup();
+                    if view.updater.auto_check()
+                        && view.updater.phase == crate::updater::Phase::Idle
+                    {
+                        view.start_update(false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         let permission_mode = view.permission_mode;
         let load = cx.background_spawn(async move {
             let store = match env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
@@ -576,7 +598,11 @@ impl TetherWindow {
             let plugins = PluginWorker::start(
                 runtime.clone(),
                 bridge.as_ref().ok().map(|startup| startup.manager()),
-                PluginHost::discover_with_bridge,
+                move |runtime, bridge| {
+                    let host = PluginHost::discover_with_bridge(runtime, bridge)?;
+                    host.forward_update_events(updates);
+                    Ok(host)
+                },
             );
             Ok::<_, RuntimeError>((runtime, subscription, state, bridge, plugins))
         });
@@ -767,7 +793,17 @@ impl TetherWindow {
         })
         .detach();
 
+        let updater = crate::updater::Updater::new();
+        let update_source = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("HTTPS 清单地址")
+                .default_value(updater.custom_url().unwrap_or_default().to_owned())
+        });
         Self {
+            updater,
+            update_events: None,
+            update_source,
+            update_source_open: false,
             #[cfg(target_os = "macos")]
             embed_webviews: Default::default(),
             #[cfg(target_os = "macos")]
@@ -1779,14 +1815,21 @@ impl TetherWindow {
                 .shadow(palette::Elevation::Card.shadows(palette.is_dark))
         };
         let mut render_entry = |item: RailItem, slot: Option<usize>| {
+            let has_update = item == RailItem::BuiltIn(BuiltInRailView::Settings)
+                && self.updater.available.is_some();
             let (selector, title, icon, active, panel_plugin, unread, count, tone) = match &item {
                 RailItem::BuiltIn(view) => (
                     format!("rail-item:{}", view.key()),
-                    SharedString::from(view.title()),
+                    SharedString::from(if has_update {
+                        "设置（有可用更新）"
+                    } else {
+                        view.title()
+                    }),
                     view.icon(),
                     self.view == view.view(),
                     None,
-                    *view == BuiltInRailView::BotWeb && !self.unread_bot_webs.is_empty(),
+                    has_update
+                        || *view == BuiltInRailView::BotWeb && !self.unread_bot_webs.is_empty(),
                     0,
                     None,
                 ),
@@ -1835,6 +1878,9 @@ impl TetherWindow {
             } else if unread {
                 Some(
                     div()
+                        .when(has_update, |dot| {
+                            dot.debug_selector(|| "rail-update".into())
+                        })
                         .when(item == RailItem::BuiltIn(BuiltInRailView::BotWeb), |dot| {
                             dot.debug_selector(|| "rail-unread:bot_web".into())
                         })

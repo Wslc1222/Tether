@@ -619,7 +619,9 @@ impl TetherWindow {
             .child(divider())
             .child(self.reading_settings(window, cx))
             .child(divider())
-            .child(self.attachment_settings(cx));
+            .child(self.attachment_settings(cx))
+            .child(divider())
+            .child(self.update_settings(cx));
         let runners = settings_card(palette)
             .child(
                 Label::new(SettingsSection::Runners.title())
@@ -1514,5 +1516,288 @@ fn attachment_size(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.)
     } else {
         format!("{:.1} MiB", bytes as f64 / 1048576.)
+    }
+}
+
+impl TetherWindow {
+    pub(super) fn update_changed(&self, cx: &mut Context<Self>) {
+        if let Some(events) = &self.update_events {
+            let _ = events.send(self.updater.snapshot());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_update(&mut self, download: bool, cx: &mut Context<Self>) -> bool {
+        let Some(job) = self.updater.begin(download) else {
+            return false;
+        };
+        let id = job.id.clone();
+        self.update_changed(cx);
+        let (tx, mut progress) = tokio::sync::mpsc::unbounded_channel();
+        let task = cx.background_spawn(async move { job.run(tx) });
+        cx.spawn(async move |view, cx| {
+            while let Some(received) = progress.recv().await {
+                let _ = view.update(cx, |view, cx| {
+                    if view.updater.active(&id) {
+                        view.updater.received = received;
+                        view.update_changed(cx);
+                    }
+                });
+            }
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.updater.active(&id) {
+                    view.updater.finish(&id, result);
+                    view.update_changed(cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(super) fn set_auto_check(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), crate::updater::Error> {
+        let source = self.updater.custom_url().map(str::to_owned);
+        self.updater.configure(enabled, source.as_deref())?;
+        self.update_changed(cx);
+        Ok(())
+    }
+
+    fn save_update_source(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.update_source.read(cx).value();
+        match self.updater.configure(
+            self.updater.auto_check(),
+            (!reset).then_some(value.as_str()),
+        ) {
+            Ok(()) => {
+                let source = self.updater.custom_url().unwrap_or_default().to_owned();
+                self.update_source
+                    .update(cx, |input, cx| input.set_value(source, window, cx));
+                self.update_source_open = false;
+                self.update_changed(cx);
+            }
+            Err(e) => self.toast(ToastKind::Warning, e.message(), cx),
+        }
+    }
+
+    fn update_settings(&self, cx: &mut Context<Self>) -> Div {
+        use crate::updater::Phase;
+        let p = Palette::current(cx);
+        let u = &self.updater;
+        let phase = u.phase;
+        let mut section = v_flex()
+            .gap_2()
+            .debug_selector(|| "settings-updates".into())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(Label::new("应用更新").text_sm().font_semibold())
+                            .child(
+                                Label::new(format!(
+                                    "当前版本 {}（{}） · {}",
+                                    u.local.name,
+                                    u.local.code,
+                                    u.summary()
+                                ))
+                                .text_xs()
+                                .text_color(p.text_secondary),
+                            ),
+                    )
+                    .child(
+                        Button::new("check-updates")
+                            .outline()
+                            .small()
+                            .label("检查更新")
+                            .disabled(u.busy())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.start_update(false, cx);
+                            })),
+                    ),
+            );
+        if let Some(m) = &u.available {
+            let mut card = v_flex()
+                .gap_2()
+                .rounded(RADIUS_CONTROL)
+                .p_3()
+                .bg(p.selection())
+                .child(
+                    Label::new(format!(
+                        "{}（{}） · {}",
+                        m.version_name,
+                        m.version_code,
+                        attachment_size(m.file_size)
+                    ))
+                    .text_sm()
+                    .font_semibold(),
+                )
+                .children(m.published_at.as_ref().map(|at| {
+                    Label::new(format!("发布于 {at}"))
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                }))
+                .when(!m.notes.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .id("update-notes")
+                            .max_h(px(132.))
+                            .overflow_y_scroll()
+                            .text_sm()
+                            .child(m.notes.clone()),
+                    )
+                });
+            match phase {
+                Phase::Available => {
+                    card = card.child(
+                        h_flex().child(
+                            Button::new("download-update")
+                                .primary()
+                                .small()
+                                .label("下载更新")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.start_update(true, cx);
+                                })),
+                        ),
+                    )
+                }
+                Phase::Downloading => {
+                    let fraction = u.received as f32 / m.file_size as f32;
+                    card = card.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(5.))
+                                    .rounded_full()
+                                    .bg(p.hairline)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(fraction))
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    ),
+                            )
+                            .child(Label::new(format!("{:.0}%", fraction * 100.)).text_xs())
+                            .child(
+                                Button::new("cancel-update")
+                                    .small()
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.updater.cancel();
+                                        view.update_changed(cx);
+                                    })),
+                            ),
+                    );
+                }
+                Phase::Ready => {
+                    let mut actions = h_flex().flex_wrap().gap_2();
+                    #[cfg(target_os = "macos")]
+                    if u.can_install() {
+                        actions = actions.child(
+                            Button::new("install-update")
+                                .small()
+                                .primary()
+                                .label("重启并安装更新")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.request_install(window, cx)
+                                })),
+                        );
+                    }
+                    card = card.child(
+                        actions.child(
+                            Button::new("reveal-update")
+                                .small()
+                                .outline()
+                                .label("在 Finder 中显示")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Some(archive) = view.updater.archive() {
+                                        cx.reveal_path(&archive);
+                                    }
+                                })),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+            section = section.child(card);
+        }
+        section
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(Label::new("启动时自动检查更新").text_sm())
+                    .child(
+                        Switch::new("auto-check-updates")
+                            .small()
+                            .checked(u.auto_check())
+                            .accessibility_label("启动时自动检查更新")
+                            .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                                if let Err(e) = view.set_auto_check(*enabled, cx) {
+                                    view.toast(ToastKind::Warning, e.message(), cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                h_flex().child(
+                    Button::new("update-source-toggle")
+                        .ghost()
+                        .small()
+                        .debug_selector(|| "update-source-toggle".into())
+                        .label(if self.update_source_open {
+                            "收起自定义更新源"
+                        } else if u.custom_url().is_some() {
+                            "自定义更新源 · 使用中"
+                        } else {
+                            "自定义更新源"
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.update_source_open = !view.update_source_open;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(self.update_source_open, |s| {
+                s.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .child(Input::new(&self.update_source).small()),
+                        )
+                        .child(
+                            Button::new("save-update-source")
+                                .small()
+                                .outline()
+                                .label("保存")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.save_update_source(false, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("reset-update-source")
+                                .small()
+                                .ghost()
+                                .label("恢复默认")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.save_update_source(true, window, cx)
+                                })),
+                        ),
+                )
+            })
     }
 }

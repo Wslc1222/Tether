@@ -184,10 +184,11 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
-清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `appearance`、`motion`、`focus` 和 `plugins` 外的主题。初始化快照独立于订阅。
+清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `appearance`、`motion`、`focus`、`updates` 和 `plugins` 外的主题。初始化快照独立于订阅。
 
 | 主题 | 推送事件 |
 | --- | --- |
+| `updates` | `app.update_changed`（显式订阅） |
 | `appearance` | `app.appearance_changed`（显式订阅） |
 | `sessions` | `core.session_updated`、`core.session_deleted`、`core.request_persistence_failed` |
 | `session_events` | `core.session_event`，含流式正文、思考和工具步骤 |
@@ -280,6 +281,13 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 插件可通过 `app.set_motion_mode({mode})` 切换宿主动画档位。通过清单或 `events.subscribe` 显式订阅 `motion` 后，子进程与活跃 WebView 会收到 `app.motion_changed`，载荷为 `{motion_mode, reduce_motion}`。通配订阅 `*` 不包含此主题。初始值通过 `app.get_state({})` 读取。
 
 桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, mode, pinned}`，其中 `mode` 为 `docked` 或 `overlay`。`pinned` 是 v3 过渡兼容布尔字段，等价于 `mode == "docked"`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
+
+### macOS 应用更新
+
+- `app.get_update_state({})` 查询当前状态。`app.check_for_updates({})` 启动异步检查，已有检查、下载或安装任务时返回 `unavailable`。`app.set_auto_check_updates({enabled})` 持久化布尔值，默认开启。三个方法均返回当前 `UpdateState`，参数缺失、类型不匹配或包含未知字段时返回 `invalid_params`。
+- 子进程与活跃 WebView 各自显式订阅 `updates` 后收到 `app.update_changed`，`params` 为同一快照，`*` 不含此主题。初值由查询取得。下载进度约每 250 毫秒推送一次，完成时立即更新。
+- `UpdateState` 提供本地 `version_name`、`version_code`、`source_kind`（default 或 custom）、`auto_check`、`phase`（idle、checking、current、available、downloading、ready、installing）、可空的 `available_version_code` 和 `file_size`、已收字节数 `received`、`can_install`、可空的 `error_code` 和安全文案 `summary`。失败时检查回到 idle，下载回到 available，安装准备回到 ready。ready 且 can_install 为 false 时只提供手动核实入口。
+- 安全豁免：`custom_url` 和 `effective_url` 可能含私有地址或访问参数，插件不能读取或改写更新源。快照省略下载地址、清单自由文本、本地路径与原始错误。下载、在 Finder 显示安装包、安装及重启仅由用户在桌面确认，避免插件替换运行中的宿主或触发退出。
 
 ## 系统提醒、会话点击路由与静默规则
 

@@ -115,6 +115,10 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
+**应用更新。** `tether-app::updater` 独立处理 macOS v1 清单，按 arm64 / x64 分发，以应用束的构建号判新。启动延迟 5 秒检查，用户在「设置 → 通用与对话」决定下载和安装。偏好保存在 `~/Library/Application Support/dev.tether.app/updater.json`，缓存位于 `~/Library/Caches/dev.tether.app/updates`。预览用 `TETHER_UPDATE_CONFIG_PATH`、`TETHER_UPDATE_CACHE_DIR` 隔离。切源取消任务，按来源代次和任务号丢弃过期回调。插件只收到脱敏的 `updates` 事件，详见[插件契约](PLUGIN_CONTRACT.md)。
+
+更新请求继承系统代理与 NO_PROXY，禁用重定向，仅显式回环 HTTP 源允许回环 HTTP 下载。清单限 128 KiB，安装包限 512 MiB。核对大小及 SHA-256，预检 ZIP（最多一万项、解压 1 GiB），再由 ditto 解压到私有目录。检查应用标识、构建号、最低系统、宿主和移动桥接的 Mach-O 架构。当前宿主缺少 Apple 可信团队签名时只能在 Finder 显示安装包。原地安装要求同团队 Apple 签名，草稿确认通过后才在目标同卷暂存并复验。独立进程组的助手最多等待旧进程 30 秒，原子交换应用束，注册并启动新版，跟踪新 PID 存活 5 秒。启动失败换回旧版，日志在更新缓存的 logs 子目录，成功备份留待后续启动清理。
+
 **Bot 网页。** 宿主按 `bot_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换 Bot 或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。跨源新标签链接点击交由系统浏览器打开，避免劫持当前 Bot 网页；若已进入跨源页面，支持 `window.close()` 返回上一页或入口页，并在工具栏和菜单提供「回到入口」。Bot 切换按钮仅在桥接非断开时显示状态点，提示文案明确区分 MCP 桥接状态与网页登录态。
 
 **插件网页。** 桌面对接使用单一复用的原生 `WKWebView`，同一时间只激活一个插件。`tether-plugin://` 解析到当前插件根目录，静态资源须留在目录内。同插件通过标签、导航或右栏入口切换网页时，先确定目标槽位再同步原生挂载，保留页面和授权。子进程还可申请 `/_file/<token>` 临时只读文件流，工作区及近期文件授权在插件宿主校验，桌面维护每插件的句柄和 Range 分片，Quick Look 共用路径边界。PDF 由 CoreGraphics 在后台从已授权描述符按页绘制为 PNG，HTML 使用独立沙箱。严格的本地 CSP 限制资源加载，页面桥接仅接受活跃插件的本地主框架。离开所有可见槽位时停发 WebView 事件，闲置后回收实例。WebContent 终止时仅重建插件 WebView，插件子进程、主程序及运行中的 CLI 会话继续运行。

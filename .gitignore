@@ -4,6 +4,7 @@ Cargo.lock
 
 # macOS
 /dist
+artifacts/
 .DS_Store
 .AppleDouble
 .LSOverride

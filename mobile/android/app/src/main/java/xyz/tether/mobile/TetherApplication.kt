@@ -19,6 +19,8 @@ internal data class AppSettings(
     val deviceName: String,
     val reconnectEnabled: Boolean,
     val notificationsEnabled: Boolean,
+    val autoCheckUpdates: Boolean,
+    val customUpdateUrl: String?,
 )
 
 internal class AppContainer(context: Context) {
@@ -30,10 +32,16 @@ internal class AppContainer(context: Context) {
                 ?: Appearance.System,
             deviceName = preferences.getString("device-name", null) ?: Build.MODEL.ifBlank { "Android" },
             reconnectEnabled = preferences.getBoolean("auto-reconnect", true),
+            autoCheckUpdates = preferences.getBoolean("autoCheckUpdates", true),
+            customUpdateUrl = preferences.getString("customUpdateUrl", null),
             notificationsEnabled = preferences.getBoolean("notifications-enabled", false),
         ),
     )
     val settings = _settings.asStateFlow()
+    val updater = AppUpdater(
+        scope, context.cacheDir.resolve("updates"), settings.value.customUpdateUrl,
+        context::verifyUpdate, context.packageManager::canRequestPackageInstalls,
+    )
     val selectedHostKey: String? get() = preferences.getString("selected-host", null)
     val endpoint = RelayMacEndpoint(
         context,
@@ -89,7 +97,10 @@ internal class AppContainer(context: Context) {
             .putString("device-name", next.deviceName)
             .putBoolean("auto-reconnect", next.reconnectEnabled)
             .putBoolean("notifications-enabled", next.notificationsEnabled)
+            .putBoolean("autoCheckUpdates", next.autoCheckUpdates)
+            .putString("customUpdateUrl", next.customUpdateUrl)
             .apply()
+        updater.changeSource(next.customUpdateUrl)
         _settings.value = next
         if (previous.notificationsEnabled && !next.notificationsEnabled) notifications.clear()
     }

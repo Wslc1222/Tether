@@ -1,20 +1,127 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --install ) ]]; then
-    printf '用法 %s [--install]\n' "$0" >&2
-    exit 2
-fi
+usage() {
+    cat <<EOF
+用法: $0 [--install] [--archive <输出.zip路径>]
+
+选项:
+  --install              将已签名的 Tether.app 安装到 /Applications/Tether.app
+  --archive <输出路径>    打包已签名的 Tether.app 为 zip 归档并校验完整性与强签名
+                         （可与 --install 同用，复用同一份构建与签名产物）
+  -h, --help             显示此帮助信息
+EOF
+}
+
+install_mode=0
+archive_mode=0
+archive_path=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install)
+            install_mode=1
+            shift
+            ;;
+        --archive)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                printf '错误: --archive 需要指定输出 .zip 路径。\n' >&2
+                usage >&2
+                exit 2
+            fi
+            archive_mode=1
+            archive_path="$2"
+            shift 2
+            ;;
+        --archive=*)
+            archive_path="${1#--archive=}"
+            if [[ -z "$archive_path" ]]; then
+                printf '错误: --archive 需要指定输出 .zip 路径。\n' >&2
+                usage >&2
+                exit 2
+            fi
+            archive_mode=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf '错误: 未知参数 %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
 if [[ "$(uname -s)" != Darwin ]]; then
     printf '请在 macOS 上运行此脚本。\n' >&2
     exit 1
 fi
 
+if [[ $archive_mode -eq 1 ]]; then
+    # 在切换目录前将相对路径解析为基于调用目录的绝对路径。
+    archive_path=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$archive_path")
+fi
+
 cd -- "$(dirname "$0")/.."
+
+# 单源读取版本号：来自根 Cargo.toml 的 [workspace.package].version。
+short_version=$(python3 - <<'PY'
+import re, sys
+from pathlib import Path
+
+content = Path("Cargo.toml").read_text(encoding="utf-8")
+version = None
+try:
+    import tomllib
+    data = tomllib.loads(content)
+    version = data.get("workspace", {}).get("package", {}).get("version")
+except ImportError:
+    in_section = False
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_section = (stripped == "[workspace.package]")
+            continue
+        if in_section:
+            m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+            if m:
+                version = m.group(1)
+                break
+
+if not isinstance(version, str) or not version.strip():
+    print("无法从 Cargo.toml 的 [workspace.package] 解析 version。", file=sys.stderr)
+    sys.exit(1)
+print(version.strip())
+PY
+)
+
+# 单源读取构建号：优先 TETHER_VERSION_CODE，缺省读取根目录 BUILD_NUMBER。
+if [[ -n "${TETHER_VERSION_CODE+x}" ]]; then
+    version_code="$TETHER_VERSION_CODE"
+    version_code_source="环境变量 TETHER_VERSION_CODE"
+else
+    if [[ ! -f BUILD_NUMBER ]]; then
+        printf '错误: 未设置 TETHER_VERSION_CODE 且找不到根目录 BUILD_NUMBER 文件。\n' >&2
+        exit 1
+    fi
+    version_code=$(tr -d '[:space:]' < BUILD_NUMBER)
+    version_code_source="BUILD_NUMBER"
+fi
+
+if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
+    printf '错误: %s 必须为正整数（当前值: %q）。\n' "$version_code_source" "$version_code" >&2
+    exit 1
+fi
+
+printf '版本: %s (构建号: %s)\n' "$short_version" "$version_code"
 
 # 使用 Cargo 报告的路径，兼容自定义的构建目录。
 binary=$(
-    MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p tether-app --message-format=json-render-diagnostics |
+    MACOSX_DEPLOYMENT_TARGET=14.0 TETHER_VERSION_CODE="$version_code" \
+        cargo build --release -p tether-app --message-format=json-render-diagnostics |
         python3 -c '
 import json
 import sys
@@ -32,17 +139,24 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 app=dist/Tether.app
-install_mode=0
-if [[ $# -eq 1 ]]; then
-    install_mode=1
-fi
-if [[ $install_mode -eq 1 ]]; then
+tmp_archive=""
+verify_dir=""
+if [[ $install_mode -eq 1 || $archive_mode -eq 1 ]]; then
     staging_dir=$(mktemp -d "${TMPDIR:-/tmp}/tether-package-macos.XXXXXX")
 else
     mkdir -p dist
     staging_dir=$(mktemp -d dist/.package-macos.XXXXXX)
 fi
-trap 'rm -rf "$staging_dir"' EXIT
+cleanup() {
+    rm -rf "$staging_dir"
+    if [[ -n "$verify_dir" ]]; then
+        rm -rf "$verify_dir"
+    fi
+    if [[ -n "$tmp_archive" && -e "$tmp_archive" ]]; then
+        rm -f "$tmp_archive"
+    fi
+}
+trap cleanup EXIT
 staged_app="$staging_dir/Tether.app"
 contents="$staged_app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources/plugins"
@@ -192,34 +306,119 @@ cat > "$contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+plutil -replace CFBundleVersion -string "$version_code" "$contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$short_version" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
-sign_identity=${TETHER_CODESIGN_IDENTITY:-}
-if [[ -z "$sign_identity" ]]; then
-    identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
-    sign_identity=$(awk '
-        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
-            if (first == "") first = $2
-            if ($0 ~ /"Developer ID Application:/ && developer == "") developer = $2
-            if ($0 ~ /"Apple Development:/ && development == "") development = $2
-        }
-        END {
-            if (developer != "") print developer
-            else if (development != "") print development
-            else print first
-        }
-    ' <<< "$identities")
+
+identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+requested_identity=${TETHER_CODESIGN_IDENTITY:-}
+sign_identity=""
+
+if [[ $archive_mode -eq 1 ]]; then
+    # P0-1 强签名守卫：发布归档模式禁止 ad-hoc 或非 Apple 签名证书。
+    if [[ "$requested_identity" == "-" ]]; then
+        printf '错误: 发布归档模式 (--archive) 禁止使用 ad-hoc 签名 (-)。\n' >&2
+        exit 1
+    fi
+    sign_identity=$(python3 - "$requested_identity" "$identities" <<'PY'
+import re, sys
+
+requested = sys.argv[1].strip()
+pattern = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*$')
+entries = []
+for line in sys.argv[2].splitlines():
+    m = pattern.match(line)
+    if m:
+        entries.append((m.group(1), m.group(2)))
+
+def is_apple_identity(name: str) -> bool:
+    return name.startswith("Developer ID Application:") or name.startswith("Apple Development:")
+
+if requested:
+    matches = [
+        (sha, name) for sha, name in entries
+        if sha.lower() == requested.lower() or name == requested
+    ]
+    if not matches:
+        print(f"错误: 指定的 TETHER_CODESIGN_IDENTITY ({requested}) 不在有效签名身份列表中。", file=sys.stderr)
+        sys.exit(1)
+    sha, name = matches[0]
+    if not is_apple_identity(name):
+        print(
+            f"错误: 发布归档模式 (--archive) 仅允许 Developer ID Application 或 Apple Development 证书（当前: {name}）。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(sha)
+else:
+    developer = [sha for sha, name in entries if name.startswith("Developer ID Application:")]
+    development = [sha for sha, name in entries if name.startswith("Apple Development:")]
+    if developer:
+        print(developer[0])
+    elif development:
+        print(development[0])
+    else:
+        print(
+            "错误: 发布归档模式 (--archive) 未找到有效的 Developer ID Application 或 Apple Development 签名证书，禁止回退到 ad-hoc 或其他自签证书。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+PY
+)
+    printf '发布归档模式：使用 Apple 证书签名。\n'
+else
+    sign_identity="$requested_identity"
+    if [[ -z "$sign_identity" ]]; then
+        sign_identity=$(awk '
+            $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+                if (first == "") first = $2
+                if ($0 ~ /"Developer ID Application:/ && developer == "") developer = $2
+                if ($0 ~ /"Apple Development:/ && development == "") development = $2
+            }
+            END {
+                if (developer != "") print developer
+                else if (development != "") print development
+                else print first
+            }
+        ' <<< "$identities")
+    fi
+    case "$sign_identity" in
+        '')
+            sign_identity=-
+            printf '未找到有效签名证书，回退为 ad-hoc 签名。\n'
+            ;;
+        -) printf '使用显式指定的 ad-hoc 签名。\n' ;;
+        *) printf '使用证书签名。\n' ;;
+    esac
 fi
 
-case "$sign_identity" in
-    '')
-        sign_identity=-
-        printf '未找到有效签名证书，回退为 ad-hoc 签名。\n'
-        ;;
-    -) printf '使用显式指定的 ad-hoc 签名。\n' ;;
-    *) printf '使用证书签名。\n' ;;
-esac
 codesign --force --deep --sign "$sign_identity" "$staged_app"
 codesign --verify --deep --strict "$staged_app"
+
+if [[ $archive_mode -eq 1 ]]; then
+    codesign_info=$(codesign -dv --verbose=4 "$staged_app" 2>&1)
+    team_id=$(awk -F= '/^TeamIdentifier=/{print $2; exit}' <<< "$codesign_info")
+    if [[ -z "$team_id" || "$team_id" == "not set" ]]; then
+        printf '错误: 发布归档模式 (--archive) 签名校验失败，TeamIdentifier 无效 (%s)。\n' "${team_id:-空}" >&2
+        exit 1
+    fi
+    printf '强签名校验通过 (TeamIdentifier=%s)。\n' "$team_id"
+
+    archive_dir=$(dirname "$archive_path")
+    mkdir -p "$archive_dir"
+    tmp_archive=$(mktemp "$archive_dir/.tether-archive.XXXXXX")
+    ditto -c -k --sequesterRsrc --keepParent "$staged_app" "$tmp_archive"
+
+    verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/tether-verify-archive.XXXXXX")
+    ditto -x -k "$tmp_archive" "$verify_dir"
+    codesign --verify --deep --strict "$verify_dir/Tether.app"
+    rm -rf "$verify_dir"
+    verify_dir=""
+
+    mv -f "$tmp_archive" "$archive_path"
+    tmp_archive=""
+    printf '已生成并校验归档 %s\n' "$archive_path"
+fi
 
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
@@ -238,7 +437,7 @@ if [[ $install_mode -eq 1 ]]; then
         "$lsregister" -f "$install_path" 2>/dev/null || true
     fi
     printf '已安装到 %s\n' "$install_path"
-else
+elif [[ $archive_mode -eq 0 ]]; then
     rm -rf "$app"
     mv "$staged_app" "$app"
     printf '已生成 %s\n' "$app"

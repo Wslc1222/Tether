@@ -18,11 +18,32 @@ android {
         signingConfigs.getByName("debug").storeFile = userDebugKey
     }
 
+    fun signingValue(key: String, fallback: String) =
+        providers.environmentVariable(key).orElse(providers.gradleProperty(key)).getOrElse(fallback)
+
+    val releaseKey = file(signingValue("TETHER_ANDROID_KEYSTORE", userDebugKey.absolutePath))
+    signingConfigs.create("release") {
+        storeFile = releaseKey
+        storePassword = signingValue("TETHER_ANDROID_KEYSTORE_PASSWORD", "android")
+        keyAlias = signingValue("TETHER_ANDROID_KEY_ALIAS", "androiddebugkey")
+        keyPassword = signingValue("TETHER_ANDROID_KEY_PASSWORD", "android")
+    }
+    buildTypes.getByName("release") {
+        isDebuggable = false
+        signingConfig = signingConfigs.getByName("release")
+    }
+    // 在任何任务（包括可能自动创建调试证书的任务）执行前确认分发密钥存在。
+    gradle.taskGraph.whenReady {
+        if (allTasks.any { it.project == project && it.name.contains("Release") } && !releaseKey.isFile) {
+            throw GradleException("找不到固定的 Release 签名文件 $releaseKey，请恢复原证书或设置 TETHER_ANDROID_KEYSTORE")
+        }
+    }
+
     defaultConfig {
         applicationId = "xyz.tether.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
+        versionCode = 2
         versionName = "0.1.0"
     }
 
@@ -54,6 +75,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }

@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        app.updater.startup(app.settings.value.autoCheckUpdates)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
@@ -73,6 +74,11 @@ class MainActivity : ComponentActivity() {
                 Home(settings)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.updater.resume()
     }
 
     override fun onStart() {
@@ -502,6 +508,11 @@ class MainActivity : ComponentActivity() {
                             },
                             settings = {
                                 SettingsScreen(
+                                    updater = app.updater,
+                                    autoCheck = settings.autoCheckUpdates,
+                                    onAutoCheck = { enabled -> app.updateSettings { it.copy(autoCheckUpdates = enabled) } },
+                                    customUrl = settings.customUpdateUrl,
+                                    onSource = { url -> app.updateSettings { it.copy(customUpdateUrl = url) } },
                                     endpoint = endpoint,
                                     appearance = settings.appearance,
                                     onAppearanceChanged = { appearance -> app.updateSettings { it.copy(appearance = appearance) } },

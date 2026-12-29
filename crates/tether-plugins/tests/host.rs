@@ -29,12 +29,13 @@ fn appearance(hex: &str) -> tether_plugins::PluginAppearance {
 }
 
 #[tokio::test]
-async fn motion_events_reach_only_explicit_process_subscribers() {
+async fn preference_and_update_events_reach_only_explicit_process_subscribers() {
     let root = tempfile::tempdir().unwrap();
     for (id, topic) in [
         ("wildcard", "*"),
         ("motion-aware", "motion"),
         ("appearance-aware", "appearance"),
+        ("updates-aware", "updates"),
     ] {
         let path = write_plugin(
             root.path(),
@@ -55,10 +56,16 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let host = discover(runtime, root.path(), [root.path()]);
     host.start_enabled_plugins().await;
-    for id in ["wildcard", "motion-aware", "appearance-aware"] {
+    for id in [
+        "wildcard",
+        "motion-aware",
+        "appearance-aware",
+        "updates-aware",
+    ] {
         assert_eq!(host.snapshot(id).unwrap().state, PluginState::Running);
     }
 
+    host.push_update_state(json!({"phase":"checking"}));
     host.push_appearance(appearance("#0D9488"));
     host.push_appearance(appearance("#0D9488"));
     host.push_appearance(appearance("#FFFFFF"));
@@ -70,7 +77,12 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
         active_view: Some("settings".into()),
         ..Default::default()
     });
-    for id in ["wildcard", "motion-aware", "appearance-aware"] {
+    for id in [
+        "wildcard",
+        "motion-aware",
+        "appearance-aware",
+        "updates-aware",
+    ] {
         let path = root.path().join(id).join("received.ndjson");
         let frames = timeout(WAIT, async {
             loop {
@@ -87,6 +99,14 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
         })
         .await
         .unwrap();
+        let updates: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["event"] == "app.update_changed")
+            .collect();
+        assert_eq!(updates.len(), usize::from(id == "updates-aware"), "{id}");
+        if let Some(update) = updates.first() {
+            assert_eq!(update["params"]["phase"], "checking");
+        }
         let motion: Vec<_> = frames
             .iter()
             .filter(|frame| frame["event"] == "app.motion_changed")

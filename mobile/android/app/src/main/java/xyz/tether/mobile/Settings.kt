@@ -15,6 +15,8 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Switch
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -30,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -41,6 +44,11 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun SettingsScreen(
+    updater: AppUpdater,
+    autoCheck: Boolean,
+    onAutoCheck: (Boolean) -> Unit,
+    customUrl: String?,
+    onSource: (String?) -> Unit,
     endpoint: SessionEndpoint,
     appearance: Appearance,
     onAppearanceChanged: (Appearance) -> Unit,
@@ -165,29 +173,11 @@ internal fun SettingsScreen(
         }
     }
 
-    val versionCard: @Composable () -> Unit = {
-        TetherCard {
-            Text("版本", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-            Text(
-                "Tether Android ${BuildConfig.VERSION_NAME}",
-                Modifier.padding(top = 6.dp),
-                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                color = palette.textPrimary,
-            )
-            Text(
-                "移动端协议 v1 · 局域网与中继",
-                Modifier.padding(top = 2.dp),
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.textSecondary,
-            )
-        }
-    }
-
+    UpdateCard(updater, autoCheck, onAutoCheck, customUrl, onSource, onError)
     permissionCard()
     appearanceCard()
     reconnectCard()
     deviceNameCard()
-    versionCard()
 
     nameDraft?.let { draft ->
         val name = draft.trim()
@@ -257,5 +247,109 @@ internal fun TetherFilterChip(
             else -> palette.textMuted
         }, textAlign = TextAlign.Center, style = MaterialTheme.typography.labelMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun UpdateCard(
+    updater: AppUpdater,
+    autoCheck: Boolean,
+    onAutoCheck: (Boolean) -> Unit,
+    customUrl: String?,
+    onSource: (String?) -> Unit,
+    onError: (String) -> Unit,
+) {
+    val state by updater.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val palette = TetherPalette
+    var sourceDraft by rememberSaveable { mutableStateOf<String?>(null) }
+    val current = state
+    val summary = when (current) {
+        UpdateState.Idle -> "尚未检查更新"
+        UpdateState.Checking -> "正在检查更新…"
+        UpdateState.Current -> "已是最新版本"
+        UpdateState.Failed -> "检查失败，请检查网络或更新源"
+        is UpdateState.Available -> current.error ?: "发现新版本"
+        is UpdateState.Downloading -> if (current.percent == 100) "正在验证安装包…" else "正在下载 ${current.percent}%"
+        is UpdateState.Verifying -> "正在复核安装包…"
+        is UpdateState.Ready -> if (current.permitted) "安装包已验证" else "请在系统设置中允许 Tether 安装未知应用"
+    }
+
+    fun install(ready: UpdateState.Ready) {
+        updater.install(ready) { file ->
+            runCatching { context.openUpdateInstaller(file) }
+                .onFailure { onError("无法打开系统安装器或权限设置") }
+        }
+    }
+    LaunchedEffect(current) {
+        if (current is UpdateState.Ready && current.launch) install(current)
+    }
+
+    TetherCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("应用更新与版本", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                if (current.manifest != null) StatusDot(palette.online)
+            }
+            Text("Tether Android ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
+            Text(summary, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+            current.manifest?.let { update ->
+                Text("${update.versionName} (${update.versionCode}) · ${android.text.format.Formatter.formatFileSize(context, update.fileSize)}",
+                    style = MaterialTheme.typography.titleSmall)
+                if (update.notes.isNotBlank()) Text(update.notes, style = MaterialTheme.typography.bodyMedium)
+            }
+            when (current) {
+                is UpdateState.Downloading -> {
+                    LinearProgressIndicator(progress = { current.percent / 100f }, modifier = Modifier.fillMaxWidth())
+                    ActionPill("取消") { updater.cancel() }
+                }
+                is UpdateState.Ready -> ActionPill(when {
+                    !current.permitted -> "允许安装未知应用"
+                    current.opened -> "重新打开安装器"
+                    else -> "安装更新"
+                }, background = palette.button, foreground = palette.accentFg) { install(current) }
+                is UpdateState.Available -> ActionPill("下载并安装", background = palette.button,
+                    foreground = palette.accentFg) { updater.download() }
+                else -> Unit
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("启动时自动检查更新", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                Switch(checked = autoCheck, onCheckedChange = onAutoCheck)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionPill("检查更新", enabled = current !is UpdateState.Downloading &&
+                    current !is UpdateState.Verifying && current != UpdateState.Checking) { updater.check() }
+                ActionPill(if (customUrl == null) "自定义更新源" else "修改更新源") {
+                    sourceDraft = customUrl ?: DEFAULT_UPDATE_URL
+                }
+            }
+        }
+    }
+    sourceDraft?.let { draft ->
+        val url = draft.trim()
+        val valid = remember(url) { runCatching { updateUrl(url, allowLocalHttp = true) }.isSuccess }
+        AlertDialog(
+            onDismissRequest = { sourceDraft = null },
+            title = { Text("自定义更新源") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(draft, { sourceDraft = it }, Modifier.fillMaxWidth(),
+                        label = { Text("更新清单地址") }, isError = !valid, maxLines = 4,
+                        supportingText = { Text("请使用 HTTPS，仅本机回环地址支持 HTTP。切换后将清除已下载的更新。") })
+                    ActionPill("恢复默认") {
+                        onSource(null)
+                        sourceDraft = null
+                    }
+                }
+            },
+            confirmButton = {
+                ActionPill("保存", enabled = valid) {
+                    onSource(url.takeUnless { it == DEFAULT_UPDATE_URL })
+                    sourceDraft = null
+                }
+            },
+            dismissButton = { ActionPill("取消") { sourceDraft = null } },
+        )
     }
 }

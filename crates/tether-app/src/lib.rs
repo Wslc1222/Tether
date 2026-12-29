@@ -17,6 +17,7 @@ mod terminal;
 #[cfg(test)]
 mod test_support;
 mod ui;
+mod updater;
 #[cfg(target_os = "macos")]
 mod webview;
 
@@ -37,6 +38,10 @@ actions!(tether, [Quit]);
 
 /// 启动 Tether 桌面应用。
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    if updater::run_helper() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if let Ok(path) = augmented_path(env::var_os("PATH").as_deref(), env::home_dir().as_deref()) {
         // SAFETY: 在初始化 GPUI 或启动工作线程之前设置当前进程的环境。

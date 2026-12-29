@@ -710,6 +710,22 @@ impl PluginHost {
         }
     }
 
+    pub fn forward_update_events(&self, mut events: mpsc::UnboundedReceiver<Value>) {
+        let host = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            while let Some(snapshot) = events.recv().await {
+                let Some(inner) = host.upgrade() else {
+                    break;
+                };
+                Self(inner).push_update_state(snapshot);
+            }
+        });
+    }
+
+    pub fn push_update_state(&self, snapshot: Value) {
+        self.broadcast_topic(&["updates"], "app.update_changed", || snapshot.clone());
+    }
+
     pub fn push_appearance(&self, appearance: PluginAppearance) {
         self.push_motion_mode(appearance.motion_mode);
         let mut previous = self.appearance.lock().unwrap();
@@ -1605,8 +1621,10 @@ fn subscribes_any(subscriptions: &BTreeSet<String>, topics: &[&str]) -> bool {
     topics.is_empty()
         || topics.iter().any(|topic| {
             subscriptions.contains(*topic)
-                || (!matches!(*topic, "motion" | "appearance" | "plugins" | "focus")
-                    && subscriptions.contains("*"))
+                || (!matches!(
+                    *topic,
+                    "motion" | "appearance" | "plugins" | "focus" | "updates"
+                ) && subscriptions.contains("*"))
         })
 }
 

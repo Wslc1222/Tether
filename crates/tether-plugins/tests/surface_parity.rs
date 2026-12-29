@@ -1344,3 +1344,54 @@ fn structured_process_items_and_runner_snapshots_share_content_schema() {
         }
     }
 }
+
+#[test]
+fn update_rpc_and_events_use_a_closed_redacted_schema() {
+    use serde_json::{json, Value};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for (method, params, valid) in [
+        ("app.get_update_state", json!({}), true),
+        ("app.check_for_updates", json!({}), true),
+        (
+            "app.check_for_updates",
+            json!({"custom_url":"https://invalid"}),
+            false,
+        ),
+        ("app.set_auto_check_updates", json!({"enabled":false}), true),
+        (
+            "app.set_auto_check_updates",
+            json!({"enabled":"yes"}),
+            false,
+        ),
+        (
+            "app.set_auto_check_updates",
+            json!({"enabled":true,"url":"x"}),
+            false,
+        ),
+    ] {
+        assert!(APP_RPC_SRC.contains(method) && PLUGIN_CONTRACT_DOC.contains(method));
+        let frame = json!({"id":1,"method":method,"params":params});
+        assert_eq!(validator.is_valid(&frame), valid, "{frame}");
+    }
+    assert!(MANIFEST_SCHEMA_SRC.contains("updates"));
+    assert!(PLUGIN_HOST_SRC.contains("app.update_changed"));
+    let event = json!({"event":"app.update_changed","params":{
+        "source_kind":"custom","auto_check":true,"phase":"available",
+        "version_name":"1.0","version_code":1,"available_version_code":2,
+        "file_size":100,"received":0,"can_install":false,"error_code":null,"summary":"有新版本可用"
+    }});
+    assert!(validator.is_valid(&event));
+    for field in [
+        "custom_url",
+        "effective_url",
+        "download_url",
+        "path",
+        "error_code",
+        "source_kind",
+    ] {
+        let mut invalid = event.clone();
+        invalid["params"][field] = json!("https://private.invalid");
+        assert!(!validator.is_valid(&invalid), "{field}");
+    }
+}
