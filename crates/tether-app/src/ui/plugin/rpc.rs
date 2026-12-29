@@ -771,8 +771,14 @@ impl TetherWindow {
         } else {
             View::Command
         };
-        let title = manifest.name.clone();
-        let icon = manifest.icon.clone();
+        let title = entry
+            .filter(|_| tab.is_none())
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| manifest.name.clone());
+        let icon = entry
+            .filter(|_| tab.is_none())
+            .map(|a| Some(a.icon.clone()))
+            .unwrap_or_else(|| manifest.icon.clone());
         let entry_id = request.entry_id;
         let leaving_panel = request.open
             && !system

@@ -17,7 +17,6 @@ from ui import clamp_thinking_level, member_default_service_tier, member_max_thi
 
 HUMAN_SENDERS = {"user", "bot"}
 DELIVERY_MODES = ("queue", "steer")
-WATCHDOG_WAKEUP_LIMIT = 2
 DISPATCH_TIMEOUT = 20
 STREAM_FLUSH_INTERVAL = 0.5
 TURN_OPTION_FIELDS = ("thinking_level", "service_tier")
@@ -507,7 +506,6 @@ class Orchestrator:
         images: list[dict] | None = None,
         delivery_mode: str | None = None,
         on_dispatched: Callable[[dict], None] | None = None,
-        fallback_target: tuple[str, int | None] | None = None,
         *, topic_id: str | None = None,
     ) -> dict:
         group = self.store.get_group(group_id, topic_id)
@@ -532,7 +530,7 @@ class Orchestrator:
 
         member = self.store.get_execution(sender_id, instance_slot, topic_id=topic_id) if sender_type == "member" and sender_id in by_id else None
         mentions, targets, mode, normalized_content = self._message_targets(
-            group, content, by_id, sender_type, member, reference, fallback_target,
+            group, content, by_id, sender_type, member, reference,
         )
         run = None
         image_sources = ()
@@ -669,7 +667,7 @@ class Orchestrator:
 
     def _message_targets(
         self, group: dict, content: str, members: dict, sender_type: str, source: dict | None,
-        reference: dict | None, fallback_target: tuple[str, int | None] | None,
+        reference: dict | None,
     ) -> tuple[dict, list[dict], str, str]:
         normalized = content.strip()
         mentions, targets = self._targets(
@@ -696,15 +694,6 @@ class Orchestrator:
                 slot = None if member["max_concurrency"] == 1 else (reference["instance_slot"] or 1)
                 if slot is None or slot <= member["max_concurrency"]:
                     return {}, [{"member_id": member["id"], "instance_slot": slot}], "targeted", normalized
-        if fallback_target:
-            member_id, slot = fallback_target
-            if member := members.get(member_id):
-                name = execution_name(member, slot)
-                normalized = f"@{name} {normalized}".rstrip()
-                target = {"member_id": member_id, "instance_slot": slot}
-                if slot is None and member["max_concurrency"] > 1:
-                    target["excluded_slots"] = []
-                return {name: None}, [target], "targeted", normalized
         if reference is not None and sender_type == "bot":
             return {}, [], "targeted", normalized
         if lead := members.get(group["lead_member_id"]):
@@ -719,9 +708,8 @@ class Orchestrator:
 
     def draft_targets_busy(
         self, group: dict, content: str, members: dict, reference: dict | None,
-        fallback_target: tuple[str, int | None] | None,
     ) -> bool:
-        _, targets, _, _ = self._message_targets(group, content, members, "user", None, reference, fallback_target)
+        _, targets, _, _ = self._message_targets(group, content, members, "user", None, reference)
         reserved = set()
         for target in targets:
             member_id = target["member_id"]
@@ -1259,7 +1247,7 @@ class Orchestrator:
         history = self.store.list_messages(
             turn.group_id, after_id=group["summary_until_msg_id"], before_id=before_id,
             topic_id=turn.topic_id, limit=20, latest=True,
-            message_filter=("status = 'completed' AND sender_type != 'system'", ()),
+            completed_dialogue=True,
         )
         if not history:
             return ""
@@ -1875,8 +1863,6 @@ class Orchestrator:
             note = "群聊尚未指定 Lead，请手动处理。"
         elif lead["id"] == turn.member_id:
             note = "Lead 需要关注，请手动处理。"
-        elif run["watchdog_wakeups"] >= WATCHDOG_WAKEUP_LIMIT:
-            note = "本次接力已自动唤醒 Lead 两次，请手动处理。"
         else:
             note = f"请 Lead {lead['display_name']} 判断是否继续接力。"
         message = self.store.append_message(
@@ -1885,7 +1871,7 @@ class Orchestrator:
         )
         if run is None or lead is None or lead["id"] == turn.member_id:
             self.app.toast(reason + note, "warning")
-        elif run["watchdog_wakeups"] < WATCHDOG_WAKEUP_LIMIT:
+        else:
             target = {"member_id": lead["id"]}
             if lead["max_concurrency"] > 1:
                 target["excluded_slots"] = []

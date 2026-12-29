@@ -3768,6 +3768,7 @@
       "type": "object",
       "properties": {
         "kind": {"const": "chat_message"},
+        "highlighted": {"type": ["boolean", "null"], "description": "高亮此消息，独立于时间线定位。当前由桌面宿主实现，移动端 PluginChatKit.kt 后续按需跟进。"},
         "surface": {"anyOf": [{"$ref":"#/$defs/ChatMessageSurface"},{"type":"null"}]},
         "blocks": {"type":["array","null"],"items":{"$ref":"#/$defs/ChatMessageBlock"}},
         "card_tint": {"anyOf": [{"$ref": "#/$defs/ChatCardTint"}, {"type": "null"}]},
@@ -3815,6 +3816,8 @@
       "type": "object",
       "properties": {
         "kind": {"const": "chat_timeline"},
+        "scroll_to_item": {"type": ["string", "null"], "description": "定位目标条目的 key。当前由桌面宿主实现，移动端 PluginChatKit.kt 后续按需跟进。"},
+        "scroll_to_revision": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615, "description": "从 1 开始递增的定位版本，命中后消费。当前由桌面宿主实现，移动端 PluginChatKit.kt 后续按需跟进。"},
         "key": {"type": ["string", "null"]},
         "anchor_key": {"type": ["string", "null"]},
         "stick_to_bottom": {"type": ["boolean", "null"]},

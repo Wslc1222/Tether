@@ -1885,6 +1885,12 @@ fn chat_timeline_patches_each_slot_and_validates_presentation() {
     let UiNode::ChatTimeline(timeline) = &node else {
         panic!("缺少时间线");
     };
+    assert_eq!(timeline.scroll_to_item, None);
+    assert_eq!(timeline.scroll_to_revision, None);
+    let UiNode::ChatMessage(message) = &timeline.items[0] else {
+        panic!("缺少消息");
+    };
+    assert_eq!(message.highlighted, None);
     let identity = timeline.page_identity.clone();
     let mut keys = Vec::new();
     node.visit(&mut |node| keys.extend(node.key().map(str::to_owned)));
@@ -1919,7 +1925,19 @@ fn chat_timeline_patches_each_slot_and_validates_presentation() {
         |root| json!({"id":"1","method":"ui.render","params":{"slot":"main_view","root":root}});
     validator.validate(&frame(wire.clone())).unwrap();
     validator.validate(&frame(updated)).unwrap();
+    let mut located = wire.clone();
+    located["scroll_to_item"] = json!("msg-1");
+    located["scroll_to_revision"] = json!(2);
+    located["items"][0]["highlighted"] = json!(true);
+    let node: UiNode = serde_json::from_value(located.clone()).unwrap();
+    assert_eq!(serde_json::to_value(node).unwrap(), located);
+    validator.validate(&frame(located.clone())).unwrap();
+    located["items"][0]["highlighted"] = json!("true");
+    assert!(serde_json::from_value::<UiNode>(located.clone()).is_err());
+    assert!(!validator.is_valid(&frame(located)));
     for (field, invalid) in [
+        ("scroll_to_item", json!(42)),
+        ("scroll_to_revision", json!(-1)),
         ("presentation", json!("raw_pty")),
         ("items", json!([{"kind":"unknown"}])),
         ("minimap", json!([{"preview":"缺少键"}])),

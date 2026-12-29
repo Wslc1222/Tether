@@ -189,6 +189,8 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlighted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<ChatMessageAppearance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_tone: Option<ChatMessageTone>,
@@ -390,6 +392,10 @@ pub struct ChatTimeline {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_to_item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_to_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stick_to_bottom: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

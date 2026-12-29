@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     base::h_flex,
@@ -39,6 +44,7 @@ struct PendingPage {
 pub(super) struct TimelineView {
     pub(super) viewport: ChatViewport,
     focus: FocusHandle,
+    last_scroll_revision: Rc<Cell<u64>>,
     pending_page: Rc<RefCell<Option<PendingPage>>>,
 }
 
@@ -63,6 +69,7 @@ impl PluginRenderer<'_, '_> {
             let view = TimelineView {
                 viewport: ChatViewport::new(ReadingAnchor::Latest),
                 focus: self.cx.focus_handle(),
+                last_scroll_revision: Rc::default(),
                 pending_page: Rc::default(),
             };
             cache.insert(anchor, view.clone(), 0);
@@ -185,23 +192,32 @@ impl PluginRenderer<'_, '_> {
         let viewport = &view.viewport;
         let follow = node.stick_to_bottom.unwrap_or(true);
         let rail = node.minimap.len() >= 2;
-        let pending = view
-            .pending_page
-            .borrow_mut()
-            .take_if(|pending| !Arc::ptr_eq(&pending.from, &node.page_identity));
-        if let Some(PendingPage { id, .. }) = pending {
-            let target = if rail {
+        let target_index = |id: &str| {
+            if rail {
                 node.minimap.iter().position(|item| {
-                    item.id == id
-                        && item.loaded.unwrap_or(true)
-                        && positions.contains_key(id.as_str())
+                    item.id == id && item.loaded.unwrap_or(true) && positions.contains_key(id)
                 })
             } else {
-                node.items
-                    .iter()
-                    .position(|item| item.key() == Some(id.as_str()))
-            };
-            if let Some(index) = target {
+                node.items.iter().position(|item| item.key() == Some(id))
+            }
+        };
+        if let Some((revision, id)) = node
+            .scroll_to_revision
+            .filter(|rev| *rev > view.last_scroll_revision.get())
+            .zip(node.scroll_to_item.as_deref())
+        {
+            // 显式定位覆盖旧分页请求，目标进入当前页后才消费版本。
+            view.pending_page.borrow_mut().take();
+            if let Some(index) = target_index(id) {
+                viewport.jump(index, id, false);
+                view.last_scroll_revision.set(revision);
+            }
+        } else if let Some(PendingPage { id, .. }) = view
+            .pending_page
+            .borrow_mut()
+            .take_if(|pending| !Arc::ptr_eq(&pending.from, &node.page_identity))
+        {
+            if let Some(index) = target_index(&id) {
                 viewport.jump(index, &id, false);
             } else {
                 viewport.browse_page(follow);

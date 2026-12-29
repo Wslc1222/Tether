@@ -397,6 +397,8 @@ class Store:
         )
         self.connection.executescript("""
             CREATE INDEX IF NOT EXISTS topic_message_cursor ON group_messages(topic_id, id);
+            CREATE INDEX IF NOT EXISTS topic_member_messages
+                ON group_messages(topic_id, sender_id, id) WHERE sender_type = 'member';
             CREATE INDEX IF NOT EXISTS topic_relay_runs ON relay_runs(topic_id, status);
         """)
         self._message_deltas: dict[int, list[str]] = {}
@@ -1510,7 +1512,7 @@ class Store:
     def list_messages(
         self, group_id: str, after_id: int = 0, before_id: int | None = None,
         limit: int | None = None, latest: bool = False, sender_name: str | None = None,
-        include_streaming: bool = True, *, message_filter: tuple[str, tuple] | None = None, topic_id: str | None = None,
+        include_streaming: bool = True, *, completed_dialogue: bool = False, topic_id: str | None = None,
     ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM group_messages WHERE group_id = ? AND id > ?"
         params: list[Any] = [group_id, after_id]
@@ -1525,10 +1527,8 @@ class Store:
         if sender_name is not None and sender_name.strip():
             sql += " AND sender_name = ? COLLATE NOCASE"
             params.append(sender_name.strip())
-        if message_filter is not None:
-            predicate, values = message_filter
-            sql += f" AND ({predicate})"
-            params.extend(values)
+        if completed_dialogue:
+            sql += " AND status = 'completed' AND sender_type != 'system'"
         sql += " ORDER BY id DESC" if latest else " ORDER BY id"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1536,70 +1536,39 @@ class Store:
         messages = [self._message_with_deltas(message) for message in self._many(sql, tuple(params))]
         return messages[::-1] if latest else messages
 
-    def list_streaming_messages(
-        self, group_id: str, *, after_id: int = 0, message_filter: tuple[str, tuple] | None = None, topic_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        predicate = "status = 'streaming'"
-        values = ()
-        if message_filter is not None:
-            extra, values = message_filter
-            predicate += f" AND ({extra})"
-        return self.list_messages(group_id, after_id=after_id, message_filter=(predicate, values), topic_id=topic_id)
+    def list_streaming_messages(self, group_id: str, *, topic_id: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM group_messages WHERE group_id = ? AND status = 'streaming'"
+        params = (group_id,)
+        if topic_id is not None:
+            sql += " AND topic_id = ?"
+            params += (topic_id,)
+        return [self._message_with_deltas(row) for row in self._many(sql + " ORDER BY id", params)]
+
+    def member_speeches(self, topic_id, member_id, slot, *, limit=50):
+        where = "topic_id = ? AND sender_type = 'member' AND sender_id = ?"
+        params = (topic_id, member_id)
+        if slot is not None:
+            where += " AND instance_slot = ?"
+            params += (slot,)
+        total = self.connection.execute(f"SELECT count(*) FROM group_messages WHERE {where}", params).fetchone()[0]
+        rows = self._many(
+            f"""SELECT id, sender_name, instance_slot, created_at_ms, substr(content, 1, 120) AS content,
+                       images_json != '[]' AS has_images
+                FROM group_messages WHERE {where} ORDER BY id DESC LIMIT ?""",
+            (*params, limit),
+        )
+        return [self._message_with_deltas(row) for row in reversed(rows)], total
 
     def collaboration_events(self, topic_id):
-        # 图谱跨消息分页，只读接力关系和短预览，不加载整段历史正文或附件。
+        # 图谱跨消息分页，只读接力关系和状态，不加载整段历史正文或附件。
         return self._many(
             """SELECT m.id, m.relay_run_id, m.sender_type, m.sender_id, m.sender_name, m.instance_slot,
-                      m.created_at_ms, m.mentions_json, m.status, m.session_id, substr(m.content, 1, 96) AS preview,
+                      m.created_at_ms, m.mentions_json, m.status, m.session_id,
                       r.sender_id AS reply_member, r.instance_slot AS reply_slot
                FROM group_messages m
                LEFT JOIN group_messages r ON r.id = m.reply_to_msg_id AND r.sender_type = 'member'
                WHERE m.topic_id = ? AND m.sender_type != 'system' ORDER BY m.id""",
             (topic_id,),
-        )
-
-    def archived_topic_count(self, group_id):
-        return self.connection.execute(
-            "SELECT count(*) FROM group_topics WHERE group_id = ? AND status = 'archived'", (group_id,),
-        ).fetchone()[0]
-
-    def archived_topics(self, group_id, query, limit):
-        return self._many(
-            """SELECT t.id, t.title,
-                      CASE WHEN first.images_json != '[]' THEN '[图片] ' ELSE '' END
-                          || coalesce(substr(first.content, 1, 160), '') AS first_preview,
-                      strftime('%Y-%m-%d', coalesce(first.created_at_ms, t.created_at_ms) / 1000,
-                               'unixepoch', 'localtime') AS date_label,
-                      (SELECT count(*) FROM group_messages WHERE topic_id = t.id
-                       AND sender_type != 'system') AS message_count
-               FROM group_topics t LEFT JOIN group_messages first ON first.id = (
-                   SELECT id FROM group_messages WHERE topic_id = t.id AND sender_type != 'system'
-                   AND (trim(content, char(9) || char(10) || char(13) || ' ') != '' OR images_json != '[]')
-                   ORDER BY id LIMIT 1
-               )
-               WHERE t.group_id = ? AND t.status = 'archived'
-                 AND (? = '' OR instr(lower(t.title), lower(?)) OR instr(lower(t.summary), lower(?))
-                      OR EXISTS (SELECT 1 FROM group_messages m WHERE m.topic_id = t.id
-                                 AND m.sender_type != 'system' AND instr(lower(m.content), lower(?))))
-               ORDER BY t.rowid DESC LIMIT ?""",
-            (group_id, query, query, query, query, limit),
-        )
-
-    def archive_messages(self, group_id, query, sender, limit):
-        """画布只投影有限条预览，允许空关键词浏览本群全部话题。"""
-        return self._many(
-            """SELECT m.id, m.sender_name, m.topic_id, t.status AS topic_status, t.title,
-                      CASE WHEN m.images_json != '[]' THEN '[图片] ' ELSE '' END
-                          || substr(m.content, 1, 160) AS preview,
-                      strftime('%Y-%m-%d %H:%M', m.created_at_ms / 1000, 'unixepoch', 'localtime') AS date_label
-               FROM group_messages m JOIN group_topics t ON t.id = m.topic_id
-               WHERE m.group_id = ?1 AND m.sender_type != 'system' AND m.status != 'streaming'
-                 AND (?2 = 'all' OR (?2 = 'user' AND m.sender_type = 'user')
-                      OR (m.sender_type = 'member' AND ?2 = 'name:' || m.sender_name))
-                 AND (?3 = '' OR instr(lower(m.content), lower(?3))
-                      OR instr(lower(m.sender_name), lower(?3)))
-               ORDER BY m.id DESC LIMIT ?4""",
-            (group_id, sender, query, limit),
         )
 
     def latest_track_messages(
@@ -1662,7 +1631,7 @@ class Store:
 
     def count_messages(
         self, group_id: str, *, after_id: int = 0, before_id: int | None = None,
-        include_system: bool = True, message_filter: tuple[str, tuple] | None = None, topic_id: str | None = None,
+        include_system: bool = True, topic_id: str | None = None,
     ) -> int:
         sql = "SELECT count(*) FROM group_messages WHERE group_id = ? AND id > ?"
         params: list[Any] = [group_id, after_id]
@@ -1674,10 +1643,6 @@ class Store:
             params.append(before_id)
         if not include_system:
             sql += " AND sender_type != 'system'"
-        if message_filter is not None:
-            predicate, values = message_filter
-            sql += f" AND ({predicate})"
-            params.extend(values)
         return self.connection.execute(sql, tuple(params)).fetchone()[0]
 
     def topic_summary(self, topic: dict) -> dict[str, Any]:
@@ -1702,17 +1667,9 @@ class Store:
             (group_id,),
         )]
 
-    def search_messages(
-        self, group_id: str, query: str, *, sender_name: str | None = None,
-        sender_type: str | None = None, limit: int = 10, offset: int = 0, topic_id: str | None = None,
-    ) -> tuple[list[dict[str, Any]], int]:
+    def matching_messages(self, group_id, query, *, sender_name=None, sender_type=None, topic_id=None):
         terms = query.casefold().split()
         sender_name = sender_name.strip() if sender_name else None
-        if not terms and not (sender_type or sender_name):
-            return [], 0
-        group = self.get_group(group_id)
-        if group is None:
-            return [], 0
         sql = """SELECT * FROM group_messages
                  WHERE group_id = ? AND sender_type != 'system' AND status != 'streaming'"""
         params: list[Any] = [group_id]
@@ -1726,17 +1683,28 @@ class Store:
             sql += " AND topic_id = ?"
             params.append(topic_id)
         sql += " ORDER BY id DESC"
-        topics = {topic["id"]: (ordinal, topic) for ordinal, topic in enumerate(self.list_topics(group_id), 1)}
-        matched: list[dict[str, Any]] = []
-        total = 0
         for row in self.connection.execute(sql, tuple(params)):
             message = _record(row)
             haystack = f"{message['sender_name']}\n{message_text(message)}".casefold()
             if all(term in haystack for term in terms):
-                if offset <= total < offset + limit:
-                    ordinal, topic = topics[message["topic_id"]]
-                    matched.append({**message, "topic_ordinal": ordinal, "topic_label": topic["title"]})
-                total += 1
+                yield message
+
+    def search_messages(
+        self, group_id: str, query: str, *, sender_name: str | None = None,
+        sender_type: str | None = None, limit: int = 10, offset: int = 0, topic_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if not query.strip() and not (sender_type or (sender_name or "").strip()):
+            return [], 0
+        topics = {topic["id"]: (ordinal, topic) for ordinal, topic in enumerate(self.list_topics(group_id), 1)}
+        matched: list[dict[str, Any]] = []
+        total = 0
+        for message in self.matching_messages(
+            group_id, query, sender_name=sender_name, sender_type=sender_type, topic_id=topic_id,
+        ):
+            if offset <= total < offset + limit:
+                ordinal, topic = topics[message["topic_id"]]
+                matched.append({**message, "topic_ordinal": ordinal, "topic_label": topic["title"]})
+            total += 1
         matched.reverse()
         return matched, total
 

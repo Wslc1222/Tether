@@ -3,6 +3,7 @@ use std::{collections::HashMap, rc::Rc};
 use gpui_kit::{
     base::{h_flex, v_flex},
     component::Icon,
+    prelude::FluentBuilder,
     *,
 };
 use tether_plugins::ui::{
@@ -316,6 +317,20 @@ impl PluginRenderer<'_, '_> {
             .id(path)
             .debug_selector(|| "plugin-node:chat-message".into())
             .child(message.render(self.cx))
+            .when(node.highlighted == Some(true), |row| {
+                // 浮在消息表面，切换高亮时不改变行高或阅读锚点。
+                let accent = Palette::current(self.cx).accent;
+                row.relative().child(
+                    div()
+                        .debug_selector(|| "chat-message-highlight".into())
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(accent.opacity(0.85))
+                        .bg(accent.opacity(0.08)),
+                )
+            })
             .into_any_element()
     }
 }

@@ -7602,17 +7602,45 @@ for i in range(1, 34):
     select(&mut visual, "验收群 A");
     wait_for_plugin_text(&mut visual, "A-33");
     wait_for_plugin_element(&mut visual, "plugin-header-tools");
+    wait_for_plugin_text(&mut visual, "0 成员");
+    let tools_bounds = visual.debug_bounds("plugin-header-tools").unwrap();
     assert!(visual
         .debug_bounds("plugin-header-action:agent-group:view_options")
         .is_none());
     assert!(visual
         .debug_bounds("plugin-header-action:agent-group:members")
         .is_none());
-    assert!(visual.update(|window, _| snapshots(window)
-        .iter()
-        .filter(|s| s.visible() && s.label() == Some("协作画布"))
-        .count()
-        == 1));
+    assert_eq!(
+        visual.update(|window, _| snapshots(window)
+            .iter()
+            .filter(|s| s.visible()
+                && matches!(s.label(), Some("协作画布" | "群聊协作")))
+            .count()),
+        0
+    );
+    let capsule_texts = visual.update(|window, _| {
+        texts(window)
+            .into_iter()
+            .filter(|item| {
+                item.visible()
+                    && item.text() == "0 成员"
+                    && tools_bounds.contains(&item.bounds().center())
+            })
+            .map(|item| item.bounds())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        !capsule_texts.is_empty(),
+        "plugin-header-tools 中未找到 0 成员胶囊"
+    );
+    let first = capsule_texts[0];
+    assert!(
+        capsule_texts
+            .iter()
+            .all(|bounds| (bounds.left() - first.left()).abs() <= px(1.)
+                && (bounds.top() - first.top()).abs() <= px(1.)),
+        "plugin-header-tools 中存在重复位置的多枚 0 成员胶囊：{capsule_texts:?}"
+    );
     for wanted in ["A-23", "A-13"] {
         hover_minimap(&mut visual);
         click(&mut visual, "turn-minimap:0");
@@ -7642,6 +7670,132 @@ for i in range(1, 34):
     wait_for_plugin_text(&mut visual, "A-13");
     draw(&mut visual);
     assert!((anchor_top(&mut visual) - before_switch).abs() <= px(1.));
+}
+
+#[gpui_kit::test]
+fn agent_group_capsule_and_gear_open_popover_and_command_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/agent-group");
+    let plugin = dir.path().join("agent-group");
+    fs::create_dir(&plugin).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|ext| ext == "py")
+            || entry.file_name() == "plugin.toml"
+        {
+            fs::copy(entry.path(), plugin.join(entry.file_name())).unwrap();
+        }
+    }
+    let status = std::process::Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys
+from store import Store
+
+store = Store(sys.argv[1])
+store.create_group("联调群", "test")
+"#,
+        ])
+        .arg(dir.path().join("plugin-data/agent-group"))
+        .current_dir(&plugin)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let handle = start_panel_fixture(
+        cx,
+        dir.path(),
+        View::Plugin("agent-group".into()),
+        px(1200.),
+    );
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_element(&mut visual, "plugin-header-tools");
+    wait_for_plugin_text(&mut visual, "0 成员");
+    let tools_bounds = visual.debug_bounds("plugin-header-tools").unwrap();
+    assert!(visual
+        .debug_bounds("plugin-header-action:agent-group:view_options")
+        .is_none());
+    assert!(visual
+        .debug_bounds("plugin-header-action:agent-group:members")
+        .is_none());
+    assert_eq!(
+        visual.update(|window, _| snapshots(window)
+            .iter()
+            .filter(|s| s.visible()
+                && matches!(s.label(), Some("协作画布" | "群聊协作")))
+            .count()),
+        0
+    );
+
+    // 点击唯一胶囊打开花名册浮卡
+    let capsule = visual.update(|window, _| {
+        texts(window)
+            .into_iter()
+            .find(|item| {
+                item.visible()
+                    && item.text() == "0 成员"
+                    && tools_bounds.contains(&item.bounds().center())
+            })
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(capsule, Default::default());
+    wait_for_plugin_text(&mut visual, "群聊成员");
+
+    // 切到右侧协作画布面板，点击小齿轮升格到 command_tab 而非 modal_full
+    plugin_call(
+        handle,
+        &mut visual,
+        "agent-group",
+        "ui.set_surface",
+        json!({"entry_id":"view_options","mode":"panel","open":true}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    wait_for_plugin_text(&mut visual, "群聊协作");
+    let gear = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|s| s.visible() && s.label() == Some("成员、设置与历史会话"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(gear, Default::default());
+    wait_for_plugin_text(&mut visual, "全部成员");
+    assert!(visual.update(|window, _| {
+        let items = snapshots(window);
+        let labels: Vec<_> = items
+            .iter()
+            .filter(|s| s.visible())
+            .filter_map(|s| s.label())
+            .collect();
+        ["全部成员", "群聊设置", "历史会话", "协作画布"]
+            .into_iter()
+            .all(|label| labels.contains(&label))
+    }));
+    handle
+        .read_with(&visual, |view, _| {
+            assert!(view.promoted_modal.is_none());
+            let tabs = view.plugins.tabs(&view.view);
+            assert_eq!(tabs.active.as_deref(), Some("agent-group"));
+            assert_eq!(
+                tabs.entries.get("agent-group").map(String::as_str),
+                Some("view_options")
+            );
+            let tab = tabs
+                .items
+                .iter()
+                .find(|item| item.plugin_id == "agent-group")
+                .unwrap();
+            assert_eq!(tab.title, "群聊协作");
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]
@@ -12009,13 +12163,10 @@ fn group_and_diff_panel_drag_measure_signed_distance_after_leaving_edge(cx: &mut
                             tether_plugins::SurfaceMode::Panel
                         }
                     );
-                    assert_eq!(
-                        view.promoted_modal.is_some(),
-                        target >= px(664.) && id == "agent-group"
-                    );
+                    assert!(view.promoted_modal.is_none());
                     assert_eq!(
                         view.plugins.tabs(&view.view).active.as_deref(),
-                        (target >= px(664.) && id == "review-fixture").then_some(id)
+                        (target >= px(664.)).then_some(id)
                     );
                 })
                 .unwrap();
@@ -12123,6 +12274,258 @@ for line in sys.stdin:
                 .any(|q| q.bounds == composer.scale(scale) && q.background == bg.into()));
         });
     }
+}
+
+#[gpui_kit::test]
+fn chat_timeline_retries_unloaded_targets_and_only_replays_new_revisions(cx: &mut TestAppContext) {
+    let handle = surface_window(cx, View::Plugin("local-tab".into()));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let render = |v: &mut VisualTestContext,
+                  revision: u64,
+                  rail: Option<bool>,
+                  present: bool,
+                  highlighted: bool| {
+        let mut items = (0..16)
+            .map(|i| json!({"kind":"box","key":format!("row-{i}"),"min_height":100,"children":[]}))
+            .collect::<Vec<_>>();
+        if present {
+            items.insert(
+                2,
+                json!({
+                    "kind":"chat_message","key":"target","role":"assistant",
+                    "content":"目标","highlighted":highlighted
+                }),
+            );
+        }
+        let minimap = rail
+            .map(|loaded| {
+                vec![
+                    json!({"id":"row-0","preview":"旧分页","loaded":!loaded,"on_jump_unloaded_action_id":"load"}),
+                    json!({"id":"target","preview":"目标","loaded":loaded}),
+                    json!({"id":"row-15","preview":"最新"}),
+                ]
+            })
+            .unwrap_or_default();
+        let tree = serde_json::from_value(json!({
+            "kind":"chat_timeline","key":"feed","anchor_key":"topic","items":items,"minimap":minimap,
+            "scroll_to_item":"target","scroll_to_revision":revision
+        })).unwrap();
+        handle
+            .update(v, |view, _, cx| {
+                let card = view.plugins.cards.get_mut("local-tab").unwrap();
+                Arc::make_mut(&mut card.snapshot)
+                    .views
+                    .insert(PluginSlot::MainView, tree);
+                cx.notify();
+            })
+            .unwrap();
+        draw(v);
+        draw(v);
+    };
+    render(&mut v, 1, None, true, true);
+    let viewport = handle
+        .update(&mut v, |view, _, _| {
+            view.plugins
+                .widgets_mut("local-tab", super::Surface::Slot(PluginSlot::MainView))
+                .unwrap()
+                .timeline_views
+                .get_mut("key/feed")
+                .unwrap()
+                .get_mut("topic")
+                .unwrap()
+                .viewport
+                .clone()
+        })
+        .unwrap();
+    let scroll = &viewport.timeline_scroll;
+    let aligned = scroll.offset().y;
+    assert!(aligned < -px(180.) && aligned > -px(260.), "{aligned:?}");
+    use gpui_kit::component::{Theme, ThemeMode};
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        v.update(|window, cx| Theme::change(mode, Some(window), cx));
+        draw(&mut v);
+        let bounds = v.debug_bounds("plugin-node:chat-message").unwrap();
+        v.update(|window, cx| {
+            let accent = super::Palette::current(cx).accent;
+            let quads = window.painted_quads();
+            let surface = quads
+                .iter()
+                .find(|q| {
+                    q.bounds
+                        .contains(&bounds.scale(window.scale_factor()).center())
+                        && q.background == accent.opacity(0.08).into()
+                })
+                .expect("缺少高亮底色");
+            assert!(quads.iter().any(|q| q.bounds == surface.bounds
+                && q.border_color == accent.opacity(0.85)
+                && q.border_widths.left.0 > 0.));
+        });
+    }
+    viewport.scroll_to_latest();
+    render(&mut v, 1, None, true, false);
+    assert!(v.debug_bounds("chat-message-highlight").is_none());
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    render(&mut v, 2, None, true, false);
+    assert_eq!(scroll.offset().y, aligned);
+    assert!(v.debug_bounds("chat-message-highlight").is_none());
+    viewport.scroll_to_latest();
+    for (loaded, present) in [(false, true), (true, false)] {
+        render(&mut v, 3, Some(loaded), present, false);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    }
+    render(&mut v, 3, Some(true), true, true);
+    assert_eq!(scroll.offset().y, aligned);
+
+    // 旧分页返回时，新定位目标尚未加载，不能先跳到旧页首。
+    hover_minimap(&mut v);
+    click(&mut v, "turn-minimap:0");
+    render(&mut v, 4, Some(false), true, false);
+    assert_eq!(scroll.offset().y, aligned);
+}
+
+#[gpui_kit::test]
+fn own_command_tab_restores_main_slot_and_keeps_other_tabs(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let owner = root.path().join("owner");
+    fs::create_dir(&owner).unwrap();
+    fs::write(
+        owner.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="owner"
+name="主应用"
+version="1"
+entry="python3 main.py"
+slots=["main_view","main_header","header_tools","popover","right_panel","command_tab"]
+[entries.rail]
+target="main_view"
+icon="users"
+label="主应用"
+sidebar_mode="none"
+context_actions=true
+hide_host_header=true
+[[entries.header_actions]]
+id="view_options"
+mode="popover"
+icon="users"
+label="默认入口"
+scope="view_local"
+auto_dock=false
+surfaces=["card","panel","tab"]
+"#,
+    )
+    .unwrap();
+    fs::write(owner.join("main.py"), r#"
+import json, sys
+def send(**f):
+    print(json.dumps(f), flush=True)
+def render(slot, root):
+    send(event="ui.render", params=dict(slot=slot,root=root))
+def text(value):
+    return dict(kind="text", value=value)
+counts={"main_view":0,"command_tab":0}
+for line in sys.stdin:
+    f=json.loads(line)
+    event,p=f.get("event"),f.get("params",{})
+    if event=="host.init":
+        render("main_header",dict(kind="tab_strip",items=[dict(id="topic",label="原话题")],active_id="topic",select_action_id="select"))
+        render("header_tools",dict(kind="box",width=96,action_id="view_options",popover_trigger=True,right_panel_trigger=True,children=[text("自绘入口")]))
+        render("popover",text("浮卡内容"))
+        render("right_panel",text("右栏内容"))
+    elif event=="ui.slot_state" and p["visible"] and p["slot"] in counts:
+        slot=p["slot"]
+        counts[slot]+=1
+        render(slot,text(f"{slot}-{counts[slot]}"))
+    elif event=="ui.action" and p["action_id"]=="view_options":
+        assert p["slot"]=="header_tools"
+        send(id="state",method="app.get_state",params={})
+    elif f.get("id")=="state":
+        current=f["result"]["right_surface"]
+        mode=current["mode"] if current else "card"
+        send(id=mode,method="ui.set_surface",params=dict(open=not current,mode=mode))
+    elif f.get("id") in ("card","panel") and f["ok"]:
+        render("main_view",text("切换"+f["id"]+str(bool(current))))
+    elif event=="host.shutdown":
+        break
+"#).unwrap();
+    let helper = root.path().join("helper");
+    fs::create_dir(&helper).unwrap();
+    fs::write(
+        helper.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="helper"
+name="工具"
+version="1"
+entry="python3 main.py"
+slots=["command_tab"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        helper.join("main.py"),
+        "import sys\nfor line in sys.stdin: pass\n",
+    )
+    .unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Plugin("owner".into()), px(940.));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut v, "main_view-1");
+    wait_for_plugin_text(&mut v, "自绘入口");
+    assert!(v
+        .debug_bounds("plugin-header-action:owner:view_options")
+        .is_none());
+    let set = |v: &mut VisualTestContext, mode, open| {
+        plugin_call(
+            handle,
+            v,
+            "owner",
+            "ui.set_surface",
+            json!({"mode":mode,"open":open}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(v);
+    };
+    click(&mut v, "plugin-node:box");
+    wait_for_plugin_text(&mut v, "浮卡内容");
+    click(&mut v, "plugin-node:box");
+    wait_for_plugin_text(&mut v, "切换cardTrue");
+    assert!(v.debug_bounds("plugin-popover").is_none());
+    plugin_call(
+        handle,
+        &mut v,
+        "helper",
+        "ui.set_command_tab",
+        json!({"open":true,"focus":false,"target_view":"current"}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    click(&mut v, "plugin-node:box");
+    wait_for_plugin_text(&mut v, "浮卡内容");
+    set(&mut v, "panel", true);
+    wait_for_plugin_text(&mut v, "右栏内容");
+    set(&mut v, "tab", true);
+    wait_for_plugin_text(&mut v, "command_tab-1");
+    set(&mut v, "panel", true);
+    wait_for_plugin_text(&mut v, "main_view-2");
+    assert!(v.debug_bounds("plugin-tab:aux:owner").is_none());
+    assert!(v.debug_bounds("plugin-right-panel").is_some());
+    click(&mut v, "plugin-node:box");
+    wait_for_plugin_text(&mut v, "切换panelTrue");
+    assert!(v.debug_bounds("plugin-right-panel").is_none());
+    set(&mut v, "tab", true);
+    wait_for_plugin_text(&mut v, "command_tab-2");
+    click(&mut v, "plugin-tab:topic");
+    wait_for_plugin_text(&mut v, "main_view-3");
+    click(&mut v, "plugin-tab:aux:owner");
+    wait_for_plugin_text(&mut v, "command_tab-3");
+    set(&mut v, "tab", false);
+    wait_for_plugin_text(&mut v, "main_view-4");
+    assert!(v.debug_bounds("plugin-tab:aux:owner").is_none());
+    assert!(v.debug_bounds("plugin-tab:aux:helper").is_some());
 }
 
 #[gpui_kit::test]

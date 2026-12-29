@@ -6,7 +6,7 @@ entry = "python3 main.py"
 icon = "messages-square"
 activation = "startup"
 subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces"]
-slots = ["left_sidebar", "main_view", "main_header", "header_tools", "right_panel", "modal", "popover"]
+slots = ["left_sidebar", "main_view", "main_header", "header_tools", "right_panel", "command_tab", "popover"]
 popover_size = "lg"
 right_panel_width = 400
 panel_header = false
@@ -28,11 +28,10 @@ context_actions = true
 [[entries.header_actions]]
 id = "view_options"
 icon = "layers"
-label = "协作画布"
+label = "群聊协作"
 mode = "popover"
 scope = "view_local"
 surfaces = ["card", "panel", "tab"]
-fullscreen_mode = "modal_full"
 
 [mcp]
 targets = ["bots", "runners"]
@@ -70,7 +69,7 @@ label = "排队"
 key = "watchdog_idle_seconds"
 kind = "number"
 label = "模型无进展提醒（秒）"
-default = 180
+default = 600
 min = 15
 step = 15
 

@@ -16,10 +16,10 @@ use tether_core::{
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    ActionScope, BridgeFuture, DialogSpec, HeaderActionMode, HostBridge, MainLayout, ModalSize,
+    ActionScope, BridgeFuture, DialogSpec, HeaderActionMode, HostBridge, MainLayout,
     PluginAppState, PluginHost, PluginSlot,
-    PluginSlot::{HeaderTools, LeftSidebar, MainHeader, MainView, Modal, Popover, RightPanel},
-    PluginState, RpcFrame, SetModalParams, SetSurfaceParams, SurfaceMode, UiNode,
+    PluginSlot::{CommandTab, HeaderTools, LeftSidebar, MainHeader, MainView, Modal, Popover, RightPanel},
+    PluginState, RpcFrame, SetSurfaceParams, SurfaceMode, UiNode,
 };
 use tokio::{
     sync::{mpsc, oneshot, Notify},
@@ -116,31 +116,7 @@ impl HostBridge for AppBridge {
                 self.surface_changed.notify_one();
                 json!({})
             }
-            "ui.set_modal" => {
-                let params: SetModalParams = serde_json::from_value(params).unwrap();
-                if params.open {
-                    match params.size {
-                        Some(ModalSize::Md) => {
-                            assert_eq!(params.title.as_deref(), Some("成员模版"));
-                        }
-                        Some(ModalSize::Lg) => {
-                            assert_eq!(
-                                params.title.as_deref(),
-                                Some(format!("聊天记录 · {GROUP}").as_str())
-                            );
-                        }
-                        Some(ModalSize::Sm | ModalSize::Full) | None => panic!("未预期的弹窗尺寸"),
-                    }
-                }
-                self.host
-                    .get()
-                    .unwrap()
-                    .upgrade()
-                    .unwrap()
-                    .set_slot_visible(plugin_id, Modal, params.open)
-                    .unwrap();
-                json!({})
-            }
+            "ui.set_modal" => panic!("agent-group v3 不再调用 ui.set_modal：{params}"),
             "app.clipboard_write" | "app.toast" => json!({}),
             _ => panic!("未预期的桌面调用 {method}：{params}"),
         };
@@ -377,15 +353,16 @@ impl AgentGroup {
             actions[0].surfaces.as_deref(),
             Some([SurfaceMode::Card, SurfaceMode::Panel, SurfaceMode::Tab].as_slice())
         );
-        assert_eq!(actions[0].surface_slot(SurfaceMode::Tab), Modal);
-        assert!(!original.manifest.slots.contains(&PluginSlot::CommandTab));
+        assert_eq!(actions[0].surface_slot(SurfaceMode::Tab), CommandTab);
+        assert!(actions[0].fullscreen_mode.is_none());
+        assert!(original.manifest.slots.contains(&CommandTab));
         assert!(original.manifest.slots.contains(&HeaderTools));
         assert_eq!(actions[0].id, "view_options");
         assert_eq!(actions[0].icon, "layers");
         assert!(actions[0].requires.is_empty());
         assert!(!original.manifest.subscribe.iter().any(|s| s == "accounts"));
         assert!(original.manifest.slots.contains(&RightPanel));
-        assert!(original.manifest.slots.contains(&Modal));
+        assert!(!original.manifest.slots.contains(&Modal));
 
         // 仅在测试目录改写入口，记录原始帧，再交给真实宿主。执行的仍是仓库中的 main.py。
         let recorded = temp.path().join(PLUGIN);
@@ -618,21 +595,36 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .unwrap();
     }
 
+    async fn set_surface(&self, mode: SurfaceMode, open: bool) {
+        self.bridge
+            .call_app(
+                PLUGIN,
+                "ui.set_surface",
+                json!({"entry_id": "view_options", "mode": mode, "open": open}),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn open_filters(&self) -> Value {
-        self.select_panel("switch_panel_tab", "canvas").await
+        self.set_surface(SurfaceMode::Panel, true).await;
+        self.wait_view(RightPanel, |view| {
+            keyed(view, "group-view-options").is_some()
+        })
+        .await
     }
 
     async fn open_settings(&self) -> Value {
-        self.click_from("open_group_settings", RightPanel, None)
-            .await;
-        self.wait_view(RightPanel, |view| {
+        self.set_surface(SurfaceMode::Tab, true).await;
+        self.select_in(CommandTab, "switch_tab", "settings").await;
+        self.wait_view(CommandTab, |view| {
             keyed(view, "panel-group-settings").is_some()
         })
         .await
     }
 
     async fn select_panel(&self, action_id: &str, value: &str) -> Value {
-        self.select_in(RightPanel, action_id, value).await
+        self.select_in(CommandTab, action_id, value).await
     }
 
     async fn select_in(&self, slot: PluginSlot, action_id: &str, value: &str) -> Value {
@@ -671,7 +663,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
 
     async fn pick_model(&self, runner: &str, model: &str, thinking: &str, tier: Option<&str>) {
         let panel = self
-            .wait_view(RightPanel, |panel| {
+            .wait_view(CommandTab, |panel| {
                 keyed(panel, "mf_model_picker").is_some()
             })
             .await;
@@ -685,10 +677,10 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .unwrap()
             .extend(selection.as_object().unwrap().clone());
         self.host
-            .dispatch_action_from(PLUGIN, "mf_model_picker", payload, "slot", Some(RightPanel))
+            .dispatch_action_from(PLUGIN, "mf_model_picker", payload, "slot", Some(CommandTab))
             .await
             .unwrap();
-        self.wait_view(RightPanel, |panel| {
+        self.wait_view(CommandTab, |panel| {
             keyed(panel, "mf_model_picker").is_some_and(|picker| {
                 selection
                     .as_object()
@@ -742,12 +734,12 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             json!({"name": GROUP, "workspace_id": self.workspace_id}),
         ));
         self.click_from("new_group", LeftSidebar, None).await;
-        self.expect_member_surfaces(&[(SurfaceMode::Panel, true)])
+        self.expect_member_surfaces(&[(SurfaceMode::Tab, true)])
             .await;
         let panel = self
-            .wait_view(RightPanel, |view| action(view, "add_member").is_some())
+            .wait_view(CommandTab, |view| action(view, "add_member").is_some())
             .await;
-        let tabs = keyed(&panel, "panel-tab").unwrap();
+        let tabs = keyed(&panel, "workspace-tabs").unwrap();
         assert_eq!(tabs["kind"], "segmented");
         assert_eq!(tabs["selected"], "members");
         let tab_values: Vec<_> = tabs["options"]
@@ -756,7 +748,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .iter()
             .map(|option| option["value"].as_str().unwrap())
             .collect();
-        assert_eq!(tab_values, ["canvas", "members"]);
+        assert_eq!(tab_values, ["members", "settings", "history", "canvas"]);
         let group_id = action(&panel, "add_member").unwrap()["payload"]["group_id"]
             .as_str()
             .unwrap()
@@ -768,9 +760,9 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             ("成员 A", RUNNER, "test-model", "high", Some("default")),
             ("成员 B", ALT_RUNNER, "alt-model", "low", None),
         ] {
-            self.click_from("add_member", RightPanel, None).await;
+            self.click_from("add_member", CommandTab, None).await;
             let panel = self
-                .wait_view(RightPanel, |view| action(view, "save_member").is_some())
+                .wait_view(CommandTab, |view| action(view, "save_member").is_some())
                 .await;
             let form = keyed(&panel, "panel-member-form").unwrap();
             let picker = keyed(form, "mf_model_picker").unwrap();
@@ -785,14 +777,14 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             self.pick_model(runner, model, thinking, tier).await;
             self.click_from(
                 "save_member",
-                RightPanel,
+                CommandTab,
                 Some(json!({
                     "mf_display_name": name,
                     "mf_role_prompt": format!("处理 {name} 的分工"),
                 })),
             )
             .await;
-            self.wait_view(RightPanel, |view| {
+            self.wait_view(CommandTab, |view| {
                 keyed(view, "panel-member-form").is_none() && has_text(view, name)
             })
             .await;
@@ -813,7 +805,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         }
 
         let panel = self
-            .wait_view(RightPanel, |view| has_text(view, "成员 B"))
+            .wait_view(CommandTab, |view| has_text(view, "成员 B"))
             .await;
         assert!(!panel.to_string().contains("本群累计 Token"));
         assert!(!panel.to_string().contains("跟随全局"));
@@ -826,26 +818,30 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             ("成员 A", RUNNER, "test-model", "high", Some("default")),
             ("成员 B", ALT_RUNNER, "alt-model", "low", None),
         ]) {
+            let card = keyed(&panel, &format!("panel-member-{}", member["id"].as_str().unwrap()))
+                .unwrap();
+            let edit = action(card, "edit_member").unwrap();
+            assert_eq!(edit["payload"]["group_id"], group_id);
+            assert_eq!(edit["payload"]["member_id"], member["id"]);
             let menu = keyed(
-                &panel,
+                card,
                 &format!("member-menu-{}", member["id"].as_str().unwrap()),
             )
             .unwrap();
             assert_eq!(menu["kind"], "button");
             assert_eq!(menu["icon"], "ellipsis");
             let actions = menu["menu_items"].as_array().unwrap();
-            assert_eq!(actions.len(), 3);
-            for (item, expected) in
-                actions
-                    .iter()
-                    .zip(["edit_member", "save_member_as_template", "remove_member"])
+            assert_eq!(actions.len(), 2);
+            for (item, expected) in actions
+                .iter()
+                .zip(["save_member_as_template", "remove_member"])
             {
                 assert_eq!(item["action_id"], expected);
                 assert_eq!(item["payload"]["group_id"], group_id);
                 assert_eq!(item["payload"]["member_id"], member["id"]);
                 assert_ne!(item["disabled"], true);
             }
-            assert_eq!(actions[2]["tone"], "danger");
+            assert_eq!(actions[1]["tone"], "danger");
             assert!(member.get("alias").is_none());
             assert_eq!(member["display_name"], name);
             assert_eq!(member["role_prompt"], format!("处理 {name} 的分工"));
@@ -1023,12 +1019,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                             && button["icon"].is_string()
                             && button["icon_only"] == true
                             && (button["label"].as_str().is_none_or(str::is_empty)
-                                || (button["tooltip"] != button["label"]
-                                    && !(button["action_id"] == "view_options"
-                                        && button["tooltip"].as_str().is_some_and(|tip| {
-                                            tip.starts_with("协作画布（当前筛选：")
-                                                && tip.ends_with('）')
-                                        }))))
+                                || button["tooltip"] != button["label"])
                     })
                     .is_none(),
                     "图标按钮应提供可读的标签和提示：{node}",
@@ -1224,10 +1215,15 @@ async fn empty_main_header_can_toggle_view_options() {
     let tools = group
         .wait_view(HeaderTools, |view| action(view, "view_options").is_some())
         .await;
-    assert_eq!(
-        action(&tools, "view_options").unwrap()["popover_trigger"],
-        true
-    );
+    assert!(find_node(&tools, &|n| {
+        n["kind"] == "button" && n["action_id"] == "view_options"
+    })
+    .is_none());
+    let overview = keyed(&tools, "member-overview").unwrap();
+    assert_eq!(overview["action_id"], "view_options");
+    assert_eq!(overview["popover_trigger"], true);
+    assert_eq!(overview["right_panel_trigger"], true);
+    assert!(has_text(overview, "0 成员"));
     group.click_from("view_options", HeaderTools, None).await;
     let filters = group
         .wait_view(Popover, |view| keyed(view, "group-view-options").is_some())
@@ -1241,13 +1237,15 @@ async fn empty_main_header_can_toggle_view_options() {
     );
     group
         .wait_view(HeaderTools, |header| {
-            action(header, "view_options").is_some_and(|button| button["tone"] == "secondary")
+            keyed(header, "member-overview")
+                .is_some_and(|capsule| capsule["node_style"]["bg"] == "$tint.selected")
         })
         .await;
     group.click_from("view_options", HeaderTools, None).await;
     group
         .wait_view(HeaderTools, |header| {
-            action(header, "view_options").is_some_and(|button| button["tone"] == "ghost")
+            keyed(header, "member-overview")
+                .is_some_and(|capsule| capsule["node_style"]["bg"] == "$tint.soft")
         })
         .await;
     group
@@ -1264,29 +1262,28 @@ async fn empty_main_header_can_toggle_view_options() {
 }
 
 #[tokio::test]
-async fn roster_and_canvas_share_filter_but_keep_composers_and_modal_pages_separate() {
+async fn roster_and_canvas_share_selection_and_keep_composers_and_workspace_tabs_separate() {
     let mut group = AgentGroup::start().await;
     let gid = group.create_group().await;
     let state = group.group_state(&gid).await;
     let mid = state["members"][0]["id"].as_str().unwrap();
-    let key = format!("filter-member-{mid}");
-    let switch = async |mode: SurfaceMode| {
-        group
-            .bridge
-            .call_app(
-                PLUGIN,
-                "ui.set_surface",
-                json!({"entry_id":"view_options","mode":mode,"open":true}),
-            )
-            .await
-            .unwrap();
-    };
+    let key = format!("select-member-{mid}");
+    group.set_surface(SurfaceMode::Panel, true).await;
+    let panel = group
+        .wait_view(RightPanel, |v| keyed(v, &key).is_some())
+        .await;
+    group
+        .click_node(keyed(&panel, &key).unwrap(), RightPanel, None)
+        .await;
+    group
+        .wait_view(RightPanel, |v| action(v, "mention_member").is_some())
+        .await;
     group.click_from("mention_member", RightPanel, None).await;
     let main = group
         .wait_main(|v| keyed(v, "composer_input").is_some_and(|c| c["value"] == "@成员 A "))
         .await;
     let original = keyed(&main, "composer_input").unwrap();
-    switch(SurfaceMode::Card).await;
+    group.set_surface(SurfaceMode::Card, true).await;
     let roster = group.wait_view(Popover, |v| keyed(v, &key).is_some()).await;
     assert!(keyed(&roster, "member-roster").is_some());
     assert!(keyed(&roster, "collaboration-canvas").is_none());
@@ -1294,12 +1291,26 @@ async fn roster_and_canvas_share_filter_but_keep_composers_and_modal_pages_separ
         .click_node(keyed(&roster, &key).unwrap(), Popover, None)
         .await;
     group
-        .wait_main(|v| keyed(v, "filter-banner").is_some())
+        .expect_member_surfaces(&[
+            (SurfaceMode::Tab, true),
+            (SurfaceMode::Panel, true),
+            (SurfaceMode::Card, true),
+            (SurfaceMode::Panel, true),
+        ])
         .await;
-    switch(SurfaceMode::Tab).await;
+    group
+        .wait_view(RightPanel, |v| keyed(v, "canvas-detail").is_some())
+        .await;
+    let main = group
+        .wait_main(|v| keyed(v, "composer_input").is_some())
+        .await;
+    assert!(keyed(&main, "filter-banner").is_none());
+    assert!(keyed(&main, "show-collaborative-replies").is_none());
+    group.set_surface(SurfaceMode::Tab, true).await;
     let full = group
-        .wait_view(Modal, |v| keyed(v, "canvas-detail").is_some())
+        .wait_view(CommandTab, |v| keyed(v, "canvas-detail").is_some())
         .await;
+    assert!(keyed(&full, "canvas-full").is_some());
     assert!(keyed(&full, "collaboration-canvas").is_some());
     assert_eq!(
         keyed(&full, "canvas_input").unwrap()["input_key"],
@@ -1309,16 +1320,16 @@ async fn roster_and_canvas_share_filter_but_keep_composers_and_modal_pages_separ
         keyed(&full, "canvas-send").unwrap()["include_input_keys"],
         json!(["canvas_input"])
     );
-    group.click_from("mention_member", Modal, None).await;
+    group.click_from("mention_member", CommandTab, None).await;
     let full = group
-        .wait_view(Modal, |v| {
+        .wait_view(CommandTab, |v| {
             keyed(v, "canvas_input").is_some_and(|c| c["value"] == "@成员 A ")
         })
         .await;
     group
         .click_node(
             keyed(&full, "canvas-send").unwrap(),
-            Modal,
+            CommandTab,
             Some(json!({"canvas_input":"@成员 A 快捷发送"})),
         )
         .await;
@@ -1330,35 +1341,39 @@ async fn roster_and_canvas_share_filter_but_keep_composers_and_modal_pages_separ
     let draft = keyed(&rendered, "composer_input").unwrap();
     assert_eq!(draft["revision"], original["revision"]);
     assert_eq!(draft["value"], original["value"]);
-    let full = group
-        .wait_view(Modal, |v| {
+    group
+        .wait_view(CommandTab, |v| {
             keyed(v, "canvas_input").is_some_and(|c| c["value"] == "")
-                && action(v, "open_history").is_some()
+                && keyed(v, "workspace-tabs").is_some()
         })
         .await;
+    group.select_in(CommandTab, "switch_tab", "history").await;
     group
-        .click_node(action(&full, "open_history").unwrap(), Modal, None)
-        .await;
-    group
-        .wait_view(Modal, |v| {
-            action(v, "return_canvas").is_some() && keyed(v, "canvas_input").is_none()
+        .wait_view(CommandTab, |v| {
+            keyed(v, "history").is_some() && keyed(v, "canvas_input").is_none()
         })
         .await;
-    group.click_from("return_canvas", Modal, None).await;
+    group.select_in(CommandTab, "switch_tab", "canvas").await;
     group
-        .wait_view(Modal, |v| keyed(v, "canvas_input").is_some())
+        .wait_view(CommandTab, |v| keyed(v, "canvas_input").is_some())
         .await;
     group
         .click_from("open_member_templates", LeftSidebar, None)
         .await;
     group
-        .wait_view(Modal, |v| {
-            action(v, "return_canvas").is_some() && action(v, "add_member_template").is_some()
+        .wait_view(CommandTab, |v| {
+            keyed(v, "templates").is_some() && action(v, "add_member_template").is_some()
         })
         .await;
-    group.click_from("return_canvas", Modal, None).await;
+    group.select_in(CommandTab, "switch_tab", "canvas").await;
     group
-        .wait_view(Modal, |v| keyed(v, "canvas_input").is_some())
+        .wait_view(CommandTab, |v| {
+            keyed(v, "canvas_input").is_some() && action(v, "return_to_panel").is_some()
+        })
+        .await;
+    group.click_from("return_to_panel", CommandTab, None).await;
+    group
+        .wait_view(RightPanel, |v| keyed(v, "canvas-detail").is_some())
         .await;
     assert!(!group
         .wire_frames()
@@ -1396,13 +1411,16 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(strip["items"][0]["id"], strip["active_id"]);
     assert_eq!(strip["items"][0]["label"], "新话题");
     assert_eq!(strip["items"][0]["closable"], false);
-    let actions = &tools["children"];
-    assert_eq!(actions[0]["children"][0]["action_id"], "view_options");
-    assert_eq!(actions[0]["children"][1]["kind"], "context_actions");
+    let actions = tools["children"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["kind"], "context_actions");
     assert_eq!(actions[1]["key"], "member-overview");
     assert_eq!(strip["rename_action_id"], "rename_topic");
     assert!(action(&header, "open_history").is_none());
-    assert_eq!(action(&tools, "view_options").unwrap()["label"], "协作画布");
+    assert!(find_node(&tools, &|n| {
+        n["kind"] == "button" && n["action_id"] == "view_options"
+    })
+    .is_none());
     assert!(keyed(&view, "chat-filter-bar").is_none());
     assert!(action(&view, "filter_member").is_none());
     assert_eq!(header["direction"], "row");
@@ -1412,8 +1430,9 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(header["wrap"], false);
     assert!(action(&tools, "members").is_none());
     let overview = keyed(&tools, "member-overview").unwrap();
-    assert_ne!(overview["right_panel_trigger"], true);
-    assert_ne!(overview["popover_trigger"], true);
+    assert_eq!(overview["action_id"], "view_options");
+    assert_eq!(overview["right_panel_trigger"], true);
+    assert_eq!(overview["popover_trigger"], true);
     assert_eq!(overview["padding_x"], "sm");
     assert_eq!(overview["padding_y"], "xs");
     let avatars = &overview["children"][0];
@@ -1450,7 +1469,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         keyed(settings, "gs_workspace").unwrap()["selected"],
         group.workspace_id
     );
-    assert!(has_text(settings, "历史话题与记录"));
+    assert!(has_text(settings, "当前话题摘要"));
     for (id, label) in [
         ("save_group_settings", "保存群聊设置"),
         ("archive_group", "归档此群聊"),
@@ -1463,12 +1482,12 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     group
         .click_from(
             "save_group_settings",
-            RightPanel,
+            CommandTab,
             Some(json!({"gs_name": renamed, "gs_context_warn_percent": "80", "gs_watchdog_idle_seconds": "90", "gs_watchdog_tool_seconds": "300"})),
         )
         .await;
     group
-        .wait_view(RightPanel, |panel| {
+        .wait_view(CommandTab, |panel| {
             keyed(panel, "gs_name").is_some_and(|field| field["value"] == renamed)
         })
         .await;
@@ -1479,7 +1498,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         "steer"
     );
     let updated = group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, "gs_context_warn_percent").is_some_and(|node| node["value"] == "80")
         })
         .await;
@@ -1615,9 +1634,9 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
 async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_cards() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     group
-        .wait_view(RightPanel, |view| keyed(view, "mf_is_lead").is_some())
+        .wait_view(CommandTab, |view| keyed(view, "mf_is_lead").is_some())
         .await;
     group
         .host
@@ -1626,34 +1645,34 @@ async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_c
             "mf_is_lead",
             json!({"checked": true}),
             "slot",
-            Some(RightPanel),
+            Some(CommandTab),
         )
         .await
         .unwrap();
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({"mf_display_name": "成员 A", "mf_role_prompt": "协调发布"})),
         )
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, "panel-member-form").is_none()
         })
         .await;
 
-    group.click_from("add_member", RightPanel, None).await;
+    group.click_from("add_member", CommandTab, None).await;
     group.pick_model(ALT_RUNNER, "alt-model", "low", None).await;
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({"mf_display_name": "成员 C", "mf_role_prompt": "核对变更"})),
         )
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             has_text(view, "成员 C") && keyed(view, "panel-member-form").is_none()
         })
         .await;
@@ -1737,7 +1756,7 @@ async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_c
         .to_owned();
     group
         .click_node(
-            keyed(&filters, &format!("filter-member-{lead}")).unwrap(),
+            keyed(&filters, &format!("select-member-{lead}")).unwrap(),
             RightPanel,
             None,
         )
@@ -1745,16 +1764,31 @@ async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_c
     let filters = group
         .wait_view(RightPanel, |view| {
             keyed(view, &format!("canvas-ring-{lead}")).is_some()
+                && keyed(view, "member-speeches").is_some()
         })
         .await;
     let reset = keyed(&filters, "canvas-background").unwrap();
-    assert_eq!(reset["action_id"], "set_view_mode");
-    assert_eq!(reset["payload"]["value"], "all");
-    let main = group
+    assert_eq!(reset["action_id"], "clear_selection");
+    let speech = find_node(&filters, &|node| node["action_id"] == "jump_to_message").unwrap();
+    let jumped_msg = format!("msg-{}", speech["payload"]["msg_id"]);
+    group.click_node(speech, RightPanel, None).await;
+    group
         .wait_main(|view| {
-            has_text(view, "三轮核对全部结束")
-                && keyed(view, "show-collaborative-replies").is_some()
+            keyed(view, "chat_scroll").is_some_and(|timeline| {
+                timeline["scroll_to_item"] == jumped_msg
+                    && timeline["scroll_to_revision"].as_u64().is_some_and(|r| r > 0)
+            }) && keyed(view, &jumped_msg).is_some_and(|card| card["highlighted"] == true)
+                && keyed(view, "show-collaborative-replies").is_none()
         })
+        .await;
+    group.click_node(reset, RightPanel, None).await;
+    group
+        .wait_view(RightPanel, |view| {
+            keyed(view, &format!("canvas-ring-{lead}")).is_none()
+        })
+        .await;
+    let main = group
+        .wait_main(|view| has_text(view, "三轮核对全部结束"))
         .await;
     assert!(!has_text(&main, "群聊看门狗"));
     assert_eq!(group.group_state(&group_id).await["relay_runs"], json!([]));
@@ -1937,7 +1971,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
         })
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             has_text(view, "合成执行器 · test-model · 最大 high")
         })
         .await;
@@ -1978,14 +2012,14 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
         .wait_main_stopped(|view| has_text(view, "以原默认档位完成"))
         .await;
 
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     group
         .pick_model(RUNNER, "test-model", "xhigh", Some("priority"))
         .await;
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({
                 "mf_display_name": "成员 A",
                 "mf_role_prompt": "处理 成员 A 的分工",
@@ -1993,7 +2027,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
         )
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             has_text(view, "合成执行器 · test-model · 最大 xhigh")
                 && find_node(view, &|node| {
                     node["kind"] == "badge" && node["label"] == "Fast"
@@ -2033,19 +2067,19 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
 async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     group
         .pick_model(RUNNER, "test-model", "xhigh", Some("default"))
         .await;
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({"mf_display_name": "成员 A", "mf_role_prompt": "审核发布说明"})),
         )
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             has_text(view, "合成执行器 · test-model · 最大 xhigh")
         })
         .await;
@@ -2097,19 +2131,19 @@ async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() 
 async fn round_robin_bare_delegation_replaces_an_earlier_thinking_override() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
-    group.click_from("add_member", RightPanel, None).await;
+    group.click_from("add_member", CommandTab, None).await;
     group
-        .wait_view(RightPanel, |view| action(view, "save_member").is_some())
+        .wait_view(CommandTab, |view| action(view, "save_member").is_some())
         .await;
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({"mf_display_name": "执行成员", "mf_role_prompt": "复核发布说明"})),
         )
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             has_text(view, "执行成员") && has_text(view, "合成执行器 · test-model · 最大 xhigh")
         })
         .await;
@@ -2288,15 +2322,15 @@ async fn host_queue_removal_and_resume_update_the_group_composer() {
 }
 
 #[tokio::test]
-async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
+async fn main_view_cancels_a_queued_follow_up_and_canvas_jumps_to_messages() {
     const REPORT: &str =
         "发布回执\n登录\n权限\n搜索\n排序\n同步\n缓存\n重试\n归档\n回滚\n清理\n回执末尾";
     const ERROR: &str = "合成连接异常\nrequest_id=preview-42";
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
     let state = group.group_state(&group_id).await;
-    let a_filter = format!(
-        "filter-member-{}",
+    let a_select = format!(
+        "select-member-{}",
         state["members"][0]["id"].as_str().unwrap()
     );
 
@@ -2311,10 +2345,10 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
                 .is_some_and(|items| !items.is_empty())
     })
     .is_none());
-    assert!(keyed(&streaming, &a_filter).is_none());
+    assert!(keyed(&streaming, &a_select).is_none());
     assert!(action(&streaming, "toggle_message").is_none());
     let filters = group.open_filters().await;
-    let target = keyed(&filters, &a_filter).unwrap();
+    let target = keyed(&filters, &a_select).unwrap();
     assert!(target["tooltip"].as_str().unwrap().contains("生成中"));
     let avatar = find_node(target, &|n| n["kind"] == "avatar").unwrap();
     assert_eq!(avatar["shape"], "squircle");
@@ -2324,23 +2358,24 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     assert_eq!(message["sender"]["avatar_seed"], avatar["seed"]);
     assert_eq!(message["sender"]["avatar_shape"], "squircle");
     group.click_node(target, RightPanel, None).await;
-    group
-        .wait_view(HeaderTools, |header| {
-            action(header, "view_options")
-                .is_some_and(|button| button["tooltip"] == "协作画布（当前筛选：成员 A）")
+    let selected_panel = group
+        .wait_view(RightPanel, |view| {
+            keyed(view, "canvas-detail").is_some() && keyed(view, "member-speeches").is_some()
         })
         .await;
-    assert_eq!(
-        group
-            .host
-            .snapshot(PLUGIN)
-            .unwrap()
-            .view_context
-            .unwrap()
-            .session_id
-            .as_deref(),
-        Some(active.request.session_id.as_str())
-    );
+    assert!(group
+        .host
+        .snapshot(PLUGIN)
+        .unwrap()
+        .view_context
+        .unwrap()
+        .session_id
+        .is_none());
+    assert!(find_node(&selected_panel, &|node| {
+        node["kind"] == "badge" && node["label"] == "生成中"
+    })
+    .is_some());
+    group.click_from("mention_member", RightPanel, None).await;
     let busy = group
         .wait_main(|view| keyed(view, "composer-send-alternate").is_some())
         .await;
@@ -2353,7 +2388,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     assert_eq!(main["include_input_keys"], json!(["composer_input"]));
     assert_eq!(queue["include_input_keys"], json!(["composer_input"]));
     group
-        .click_node(queue, MainView, Some(json!({"composer_input": "稍后处理"})))
+        .click_node(queue, MainView, Some(json!({"composer_input": "@成员 A 稍后处理"})))
         .await;
     let queued = group
         .wait_main(|view| {
@@ -2387,52 +2422,27 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     );
     group.click("toggle_message").await;
     group.wait_main(|view| has_text(view, REPORT)).await;
-    let lead = &state["members"][1]["id"];
+    let panel_with_speech = group
+        .wait_view(RightPanel, |view| {
+            find_node(view, &|n| n["action_id"] == "jump_to_message").is_some()
+        })
+        .await;
+    let speech =
+        find_node(&panel_with_speech, &|n| n["action_id"] == "jump_to_message").unwrap();
+    let jumped_msg = format!("msg-{}", speech["payload"]["msg_id"]);
+    group.click_node(speech, RightPanel, None).await;
     group
-        .tool(
-            ToolTarget::Bots,
-            "update_group",
-            json!({"group_id":group_id,"lead_member_id":lead}),
-        )
+        .wait_main(|view| {
+            keyed(view, "chat_scroll").is_some_and(|timeline| {
+                timeline["scroll_to_item"] == jumped_msg
+                    && timeline["scroll_to_revision"].as_u64().is_some_and(|r| r > 0)
+            }) && keyed(view, &jumped_msg).is_some_and(|card| card["highlighted"] == true)
+                && keyed(view, "show-collaborative-replies").is_none()
+        })
         .await;
-    group
-        .click_node(
-            keyed(
-                &filters,
-                &format!("filter-member-{}", lead.as_str().unwrap()),
-            )
-            .unwrap(),
-            RightPanel,
-            None,
-        )
-        .await;
-    let mainline = group
-        .wait_main(|view| keyed(view, "show-collaborative-replies").is_some())
-        .await;
-    assert!(group
-        .host
-        .snapshot(PLUGIN)
-        .unwrap()
-        .view_context
-        .unwrap()
-        .session_id
-        .is_none());
-    assert!(has_text(&mainline, "@成员 A 核对发布"));
-    assert!(!has_text(&mainline, REPORT));
-    let summary = keyed(&mainline, "show-collaborative-replies").unwrap();
-    assert_eq!(summary["label"], "已折叠 2 条协作回执");
-    group.click_node(summary, MainView, None).await;
-    group.wait_main(|view| has_text(view, REPORT)).await;
     group.click("toggle_message").await;
     group.wait_main(|view| !has_text(view, REPORT)).await;
 
-    group
-        .tool(
-            ToolTarget::Bots,
-            "update_group",
-            json!({"group_id":group_id,"lead_member_id":null}),
-        )
-        .await;
     group.send("@成员 B 复核发布").await;
     let verifier = group.next_turn("成员 B").await;
     verifier.delta(REPORT);
@@ -2453,13 +2463,13 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
             && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))
     })
     .is_some());
-    let b_filter = format!(
-        "filter-member-{}",
+    let b_select = format!(
+        "select-member-{}",
         state["members"][1]["id"].as_str().unwrap()
     );
     group
         .wait_view(RightPanel, |view| {
-            keyed(view, &b_filter)
+            keyed(view, &b_select)
                 .is_some_and(|chip| chip["tooltip"].as_str().is_some_and(|s| s.contains("失败")))
         })
         .await;
@@ -2663,9 +2673,9 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
     let new_group = action(&sidebar, "new_group").unwrap();
     assert_eq!(new_group["label"], "新建群聊");
     assert_eq!(new_group["icon"], "plus");
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     let form = group
-        .wait_view(RightPanel, |view| keyed(view, "mf_is_lead").is_some())
+        .wait_view(CommandTab, |view| keyed(view, "mf_is_lead").is_some())
         .await;
     assert_eq!(keyed(&form, "mf_is_lead").unwrap()["label"], "设为群 Lead");
     group
@@ -2675,19 +2685,19 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
             "mf_is_lead",
             json!({"checked": true}),
             "slot",
-            Some(RightPanel),
+            Some(CommandTab),
         )
         .await
         .unwrap();
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({"mf_display_name": "成员 A", "mf_role_prompt": "协调发布"})),
         )
         .await;
     group
-        .wait_view(RightPanel, |panel| {
+        .wait_view(CommandTab, |panel| {
             find_node(panel, &|node| {
                 node["kind"] == "badge" && node["label"] == "Lead"
             })
@@ -2875,7 +2885,7 @@ for line in sys.stdin:
     f = json.loads(line)
     if f.get("event") == "host.init":
         print(json.dumps({"id":1,"method":"plugins.dispatch_action","params":{
-            "plugin_id":"agent-group","surface_id":"mobile","action_id":"avatar_pick","slot":"right_panel",
+            "plugin_id":"agent-group","surface_id":"mobile","action_id":"avatar_pick","slot":"command_tab",
             "source":"slot","origin":"desktop","payload":{"origin":"desktop"}
         }}), flush=True)
     elif f.get("event") == "plugins.surface_event":
@@ -2888,9 +2898,9 @@ for line in sys.stdin:
 
     let group = AgentGroup::start_in(temp).await;
     group.create_group().await;
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     group
-        .wait_view(RightPanel, |v| action(v, "avatar_pick").is_some())
+        .wait_view(CommandTab, |v| action(v, "avatar_pick").is_some())
         .await;
     let mut changes = group.host.subscribe();
     group.host.start_plugin("phone").await.unwrap();
@@ -2912,7 +2922,7 @@ for line in sys.stdin:
         .any(|f| f["method"] == "ui.pick_path"));
 
     // 保持远端在线，通过桌面通道点击同一表单按钮，桥接层模拟用户取消。
-    group.click_from("avatar_pick", RightPanel, None).await;
+    group.click_from("avatar_pick", CommandTab, None).await;
     timeout(WAIT, group.bridge.avatar_picker.notified())
         .await
         .expect("桌面选图请求没有送达");
@@ -2933,13 +2943,13 @@ async fn changing_avatar_preserves_live_session_and_updates_stream_and_completio
     let gid = group.create_group().await;
     group.send("@成员 A 更新头像").await;
     let turn = group.next_turn("成员 A").await;
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     let form = group
-        .wait_view(RightPanel, |v| keyed(v, "avatar-editor").is_some())
+        .wait_view(CommandTab, |v| keyed(v, "avatar-editor").is_some())
         .await;
     group.select_panel("avatar_variant", "pixel").await;
     let updated = group
-        .wait_view(RightPanel, |v| {
+        .wait_view(CommandTab, |v| {
             find_node(v, &|n| n["kind"] == "avatar" && n["variant"] == "pixel").is_some()
         })
         .await;
@@ -2949,15 +2959,15 @@ async fn changing_avatar_preserves_live_session_and_updates_stream_and_completio
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({
                 "mf_display_name":"成员 A", "mf_role_prompt":"处理 成员 A 的分工"
             })),
         )
         .await;
     let panel = group
-        .wait_view(RightPanel, |v| {
-            keyed(v, "panel-members").is_some()
+        .wait_view(CommandTab, |v| {
+            keyed(v, "members").is_some()
                 && find_node(v, &|n| {
                     n["kind"] == "avatar" && n["size"] == 28 && n["variant"] == "pixel"
                 })
@@ -2994,9 +3004,9 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         .as_str()
         .unwrap()
         .to_owned();
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     let form = group
-        .wait_view(RightPanel, |view| keyed(view, "mf_allow_multi").is_some())
+        .wait_view(CommandTab, |view| keyed(view, "mf_allow_multi").is_some())
         .await;
     let switch = keyed(&form, "mf_allow_multi").unwrap();
     assert_eq!(switch["kind"], "switch");
@@ -3008,12 +3018,12 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             "mf_allow_multi",
             json!({"checked": true}),
             "slot",
-            Some(RightPanel),
+            Some(CommandTab),
         )
         .await
         .unwrap();
     let form = group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, "mf_max_concurrency").is_some()
         })
         .await;
@@ -3025,13 +3035,13 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     group
         .click_from(
             "save_member",
-            RightPanel,
+            CommandTab,
             Some(json!({"mf_display_name": "执行者", "mf_role_prompt": "处理分派任务"})),
         )
         .await;
     let card_key = format!("panel-member-{member_id}");
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, &card_key)
                 .is_some_and(|card| has_text(card, "合成执行器 · test-model · 最大 xhigh · ×2"))
         })
@@ -3079,8 +3089,8 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert_eq!(filters["key"], "group-view-options");
     let topic_id = group.group_state(&group_id).await["group"]["topic_id"].clone();
     for slot in [1, 2] {
-        let chip = keyed(filters, &format!("filter-member-{member_id}#{slot}")).unwrap();
-        assert_eq!(chip["action_id"], "filter_member");
+        let chip = keyed(filters, &format!("select-member-{member_id}#{slot}")).unwrap();
+        assert_eq!(chip["action_id"], "select_member");
         assert!(has_text(chip, &format!("执行者-{slot}")));
         assert!(chip["tooltip"].as_str().unwrap().contains("生成中"));
         let avatar = find_node(chip, &|n| n["kind"] == "avatar").unwrap();
@@ -3095,8 +3105,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert!(action(&header, "stop_group").is_none());
     let controls = header["children"].as_array().unwrap();
     assert_eq!(controls.len(), 2);
-    assert_eq!(controls[0]["children"][0]["action_id"], "view_options");
-    assert_eq!(controls[0]["children"][1]["kind"], "context_actions");
+    assert_eq!(controls[0]["kind"], "context_actions");
     assert_eq!(controls[1]["key"], "member-overview");
     for key in ["track-rail", "track-focus-bar", "concurrent-runners"] {
         assert!(keyed(&view, key).is_none());
@@ -3112,17 +3121,9 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             .is_some()
         })
         .await;
-    let chip = keyed(filters, &format!("filter-member-{member_id}#1")).unwrap();
+    let chip = keyed(filters, &format!("select-member-{member_id}#1")).unwrap();
     group.click_node(chip, RightPanel, None).await;
-    let focused = group
-        .wait_main(|view| {
-            keyed(view, "composer_input").is_some_and(|composer| {
-                composer["placeholder"] == "发给 执行者-1，输入 @ 提及成员…"
-            })
-        })
-        .await;
-    let status_key = format!("filter-member-{member_id}#1");
-    assert!(keyed(&focused, &status_key).is_none());
+    let status_key = format!("select-member-{member_id}#1");
     let updated = group
         .wait_view(RightPanel, |view| {
             keyed(view, &status_key).is_some_and(|row| {
@@ -3132,16 +3133,22 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             })
         })
         .await;
-    group.select_panel("switch_panel_tab", "members").await;
+    group.set_surface(SurfaceMode::Tab, true).await;
+    group
+        .wait_view(CommandTab, |panel| {
+            keyed(panel, "workspace-tabs").is_some_and(|tabs| tabs["selected"] == "canvas")
+        })
+        .await;
+    group.select_in(CommandTab, "switch_tab", "members").await;
     let panel = group
-        .wait_view(RightPanel, |panel| {
+        .wait_view(CommandTab, |panel| {
             keyed(panel, &format!("panel-instance-{member_id}#1"))
                 .is_some_and(|row| has_text(row, "待审批"))
         })
         .await;
     for (slot, session) in [(1, &first_session), (2, &second_session)] {
         let row = keyed(&panel, &format!("panel-instance-{member_id}#{slot}")).unwrap();
-        let chip = keyed(filters, &format!("filter-member-{member_id}#{slot}")).unwrap();
+        let chip = keyed(filters, &format!("select-member-{member_id}#{slot}")).unwrap();
         assert_eq!(
             action(row, "open_session").unwrap()["payload"]["session_id"],
             session.as_str()
@@ -3162,7 +3169,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         keyed(&updated, &status_key).unwrap()["payload"],
         stop["payload"]
     );
-    group.click_node(stop, RightPanel, None).await;
+    group.click_node(stop, CommandTab, None).await;
     group
         .wait_main(|view| {
             has_text(view, "已停止")
@@ -3181,7 +3188,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     slot2.delta("文档核对完成");
     slot2.complete();
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, &format!("panel-instance-{member_id}#2"))
                 .is_some_and(|row| action(row, "reset_member").is_some())
         })
@@ -3325,54 +3332,54 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
     );
 
     let canvas = group.open_filters().await;
-    let archive_key = format!("archive-{}", old_topic.as_str().unwrap());
-    let card = keyed(&canvas, &archive_key).unwrap();
-    assert!(has_text(card, "@成员 A 旧话题任务"));
-    let restore = action(card, "restore_archive").unwrap();
-    assert_eq!(restore["payload"]["topic_id"], current_topic);
-    assert_eq!(restore["payload"]["target_topic_id"], old_topic);
-    group
-        .click_node(action(card, "open_history").unwrap(), RightPanel, None)
-        .await;
-    let browser = group
-        .wait_view(RightPanel, |view| action(view, "archive_back").is_some())
-        .await;
-    assert!(has_text(&browser, "旧话题历史回复"));
-    assert!(action(&browser, "reply").is_none());
-    assert_eq!(
-        group.group_state(&group_id).await["group"]["topic_id"],
-        current_topic
-    );
-    group.select_panel("switch_panel_tab", "members").await;
-    let settings = group.open_settings().await;
-    assert!(has_text(&settings, "共 1 个归档"));
-    group.click_from("open_history", RightPanel, None).await;
+    assert!(keyed(&canvas, &format!("archive-{}", old_topic.as_str().unwrap())).is_none());
+    group.set_surface(SurfaceMode::Tab, true).await;
+    group.select_in(CommandTab, "switch_tab", "history").await;
     let archived_key = format!("history-topic-{}", old_topic.as_str().unwrap());
     let history = group
-        .wait_view(Modal, |view| keyed(view, &archived_key).is_some())
+        .wait_view(CommandTab, |view| keyed(view, &archived_key).is_some())
         .await;
     let archived = keyed(&history, &archived_key).unwrap();
     assert!(has_text(archived, "已归档"));
     assert!(has_text(archived, "@成员 A 旧话题任务"));
     let archived_entry = action(archived, "history_open_topic").unwrap();
-    group.click_node(archived_entry, Modal, None).await;
+    group.click_node(archived_entry, CommandTab, None).await;
     let expanded = group
-        .wait_view(Modal, |view| has_text(view, "旧话题历史回复"))
+        .wait_view(CommandTab, |view| {
+            keyed(view, "history-topic-view").is_some() && has_text(view, "旧话题历史回复")
+        })
         .await;
+    let preview = keyed(&expanded, "history-topic-view").unwrap();
+    assert!(action(preview, "reply").is_none());
+    assert!(action(preview, "history_continue").is_some());
     assert_eq!(
-        action(&expanded, "open_session").unwrap()["payload"]["session_id"],
+        action(preview, "open_session").unwrap()["payload"]["session_id"],
         old_session
     );
-    group.click_from("history_back", Modal, None).await;
+    assert_eq!(
+        group.group_state(&group_id).await["group"]["topic_id"],
+        current_topic
+    );
     group
         .click_from(
             "history_search",
-            Modal,
+            CommandTab,
             Some(json!({"history-query": "旧话题任务"})),
         )
         .await;
+    let topic_results = group
+        .wait_view(CommandTab, |view| {
+            keyed(view, "history-mode").is_some_and(|node| node["selected"] == "topics")
+                && keyed(view, &archived_key).is_some()
+        })
+        .await;
+    assert_eq!(
+        action(keyed(&topic_results, &archived_key).unwrap(), "history_open_topic").unwrap()["payload"]["topic_id"],
+        old_topic
+    );
+    group.select_in(CommandTab, "history_mode", "search").await;
     let results = group
-        .wait_view(Modal, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, "history-mode").is_some_and(|node| node["selected"] == "search")
                 && action(view, "history_open_topic").is_some()
         })
@@ -3427,7 +3434,7 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
 }
 
 #[tokio::test]
-async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
+async fn member_permissions_reach_runner_and_templates_use_the_command_tab() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
     group
@@ -3435,13 +3442,13 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         .set_permission_mode(PermissionMode::AutoExecute);
     let member_inputs =
         json!({"mf_display_name": "成员 A", "mf_role_prompt": "处理 成员 A 的分工"});
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     group.select_panel("mf_permission_mode", "read_only").await;
     group
-        .click_from("save_member", RightPanel, Some(member_inputs.clone()))
+        .click_from("save_member", CommandTab, Some(member_inputs.clone()))
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, "panel-member-form").is_none()
         })
         .await;
@@ -3465,10 +3472,12 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         .await;
 
     group
-        .click_from("save_member_as_template", RightPanel, None)
+        .click_from("save_member_as_template", CommandTab, None)
         .await;
     let modal = group
-        .wait_view(Modal, |view| action(view, "save_member_template").is_some())
+        .wait_view(CommandTab, |view| {
+            action(view, "save_member_template").is_some()
+        })
         .await;
     assert_eq!(keyed(&modal, "mf_display_name").unwrap()["value"], "成员 A");
     assert_eq!(
@@ -3480,26 +3489,32 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         "处理 成员 A 的分工"
     );
     group
-        .select_in(Modal, "mf_permission_mode", "full_access")
+        .select_in(CommandTab, "mf_permission_mode", "full_access")
         .await;
     let template_inputs = json!({"mf_display_name": "通用模版", "mf_role_prompt": "处理部署任务"});
     group
-        .click_from("save_member_template", Modal, Some(template_inputs.clone()))
+        .click_from(
+            "save_member_template",
+            CommandTab,
+            Some(template_inputs.clone()),
+        )
         .await;
     group
-        .wait_view(Modal, |view| {
-            keyed(view, "templates-modal").is_some() && has_text(view, "通用模版")
+        .wait_view(CommandTab, |view| {
+            keyed(view, "templates").is_some() && has_text(view, "通用模版")
         })
         .await;
-    group.click_from("edit_member_template", Modal, None).await;
     group
-        .select_in(Modal, "mf_permission_mode", "auto_execute")
+        .click_from("edit_member_template", CommandTab, None)
         .await;
     group
-        .click_from("save_member_template", Modal, Some(template_inputs))
+        .select_in(CommandTab, "mf_permission_mode", "auto_execute")
         .await;
     group
-        .wait_view(Modal, |view| {
+        .click_from("save_member_template", CommandTab, Some(template_inputs))
+        .await;
+    group
+        .wait_view(CommandTab, |view| {
             find_node(view, &|node| {
                 node["kind"] == "badge" && node["label"] == "工作区自动"
             })
@@ -3514,26 +3529,28 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         .unwrap()
         .push_back(("删除模版 通用模版？", json!({})));
     group
-        .click_from("delete_member_template", Modal, None)
+        .click_from("delete_member_template", CommandTab, None)
         .await;
     group
-        .wait_view(Modal, |view| has_text(view, "还没有成员模版"))
+        .wait_view(CommandTab, |view| has_text(view, "还没有成员模版"))
         .await;
-    group.host.set_slot_visible(PLUGIN, Modal, false).unwrap();
+    group.set_surface(SurfaceMode::Tab, false).await;
     group
         .click_from("open_member_templates", LeftSidebar, None)
         .await;
     group
-        .wait_view(Modal, |view| action(view, "add_member_template").is_some())
+        .wait_view(CommandTab, |view| {
+            action(view, "add_member_template").is_some()
+        })
         .await;
-
-    group.click_from("edit_member", RightPanel, None).await;
+    group.click_from("switch_tab", CommandTab, None).await;
+    group.click_from("edit_member", CommandTab, None).await;
     group.select_panel("mf_permission_mode", "global").await;
     group
-        .click_from("save_member", RightPanel, Some(member_inputs))
+        .click_from("save_member", CommandTab, Some(member_inputs))
         .await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             keyed(view, "panel-member-form").is_none()
         })
         .await;
@@ -3554,7 +3571,7 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
     );
     // 等待成员 A 的运行帧，不能把上一轮的空闲顶栏当作本轮完成。
     group
-        .wait_view(RightPanel, |panel| {
+        .wait_view(CommandTab, |panel| {
             keyed(panel, &menu).is_some_and(|node| action(node, "remove_member").is_none())
         })
         .await;
@@ -3569,14 +3586,14 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         .unwrap()
         .push_back(("移除成员 成员 A？", json!({})));
     let panel = group
-        .wait_view(RightPanel, |panel| {
+        .wait_view(CommandTab, |panel| {
             keyed(panel, &menu).is_some_and(|node| action(node, "remove_member").is_some())
         })
         .await;
     let remove = action(keyed(&panel, &menu).unwrap(), "remove_member").unwrap();
-    group.click_node(remove, RightPanel, None).await;
+    group.click_node(remove, CommandTab, None).await;
     group
-        .wait_view(RightPanel, |view| {
+        .wait_view(CommandTab, |view| {
             has_text(view, "成员 B") && !has_text(view, "成员 A")
         })
         .await;
