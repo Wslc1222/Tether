@@ -115,7 +115,7 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
-**应用更新。** `tether-app::updater` 独立处理 macOS v1 清单，按 arm64 / x64 分发，以应用束的构建号判新。启动延迟 5 秒检查，用户在「设置 → 通用与对话」决定下载和安装。偏好保存在 `~/Library/Application Support/dev.tether.app/updater.json`，缓存位于 `~/Library/Caches/dev.tether.app/updates`。预览用 `TETHER_UPDATE_CONFIG_PATH`、`TETHER_UPDATE_CACHE_DIR` 隔离。切源取消任务，按来源代次和任务号丢弃过期回调。插件只收到脱敏的 `updates` 事件，详见[插件契约](PLUGIN_CONTRACT.md)。
+**应用更新。** `tether-app::updater` 独立处理 macOS v1 清单，以应用束的构建号判新。开源构建不预设更新源。打包时可通过环境变量 `TETHER_DEFAULT_UPDATE_URL` 注入对应架构的 HTTPS 清单地址，用户保存的自定义源优先。未配置时跳过启动检查，已配置并启用自动检查时在启动 5 秒后检查。用户在「设置 → 通用与对话」决定下载和安装。偏好保存在 `~/Library/Application Support/dev.tether.app/updater.json`，缓存位于 `~/Library/Caches/dev.tether.app/updates`。预览用 `TETHER_UPDATE_CONFIG_PATH`、`TETHER_UPDATE_CACHE_DIR` 隔离。切源取消任务，按来源代次和任务号丢弃过期回调。插件只收到脱敏的 `updates` 事件，详见[插件契约](PLUGIN_CONTRACT.md)。
 
 更新请求继承系统代理与 NO_PROXY，禁用重定向，仅显式回环 HTTP 源允许回环 HTTP 下载。清单限 128 KiB，安装包限 512 MiB。核对大小及 SHA-256，预检 ZIP（最多一万项、解压 1 GiB），再由 ditto 解压到私有目录。检查应用标识、构建号、最低系统、宿主和移动桥接的 Mach-O 架构。当前宿主缺少 Apple 可信团队签名时只能在 Finder 显示安装包。原地安装要求同团队 Apple 签名，草稿确认通过后才在目标同卷暂存并复验。独立进程组的助手最多等待旧进程 30 秒，原子交换应用束，注册并启动新版，跟踪新 PID 存活 5 秒。启动失败换回旧版，日志在更新缓存的 logs 子目录，成功备份留待后续启动清理。
 

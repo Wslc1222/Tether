@@ -1529,7 +1529,12 @@ impl TetherWindow {
 
     pub(super) fn start_update(&mut self, download: bool, cx: &mut Context<Self>) -> bool {
         let Some(job) = self.updater.begin(download) else {
-            return false;
+            if self.updater.busy() || download {
+                return false;
+            }
+            // 未配置更新源时检查已同步完成，RPC 直接返回带 invalid_source 的快照。
+            self.update_changed(cx);
+            return true;
         };
         let id = job.id.clone();
         self.update_changed(cx);
@@ -1619,6 +1624,9 @@ impl TetherWindow {
                             .label("检查更新")
                             .disabled(u.busy())
                             .on_click(cx.listener(|view, _, _, cx| {
+                                if view.updater.source().is_none() {
+                                    view.update_source_open = true;
+                                }
                                 view.start_update(false, cx);
                             })),
                     ),
@@ -1792,7 +1800,11 @@ impl TetherWindow {
                             Button::new("reset-update-source")
                                 .small()
                                 .ghost()
-                                .label("恢复默认")
+                                .label(if crate::updater::DEFAULT_SOURCE.is_some() {
+                                    "恢复默认"
+                                } else {
+                                    "清除"
+                                })
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.save_update_source(true, window, cx)
                                 })),

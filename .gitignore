@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target
 Cargo.lock
+plugins/mobile-bridge/tether-mobile-bridge
 
 # macOS
 /dist

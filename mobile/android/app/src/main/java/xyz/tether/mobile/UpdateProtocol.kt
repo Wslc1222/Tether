@@ -17,7 +17,7 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-internal const val DEFAULT_UPDATE_URL = "https://updates.example.com/apps/tether-android/update.json"
+internal val DEFAULT_UPDATE_URL: String? = BuildConfig.DEFAULT_UPDATE_URL.takeIf { it.isNotBlank() }
 private const val MAX_MANIFEST = 128L * 1024
 private const val MAX_APK = 256L * 1024 * 1024
 private val digestPattern = Regex("[a-fA-F0-9]{64}")

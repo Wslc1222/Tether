@@ -14,10 +14,13 @@ use std::{env, fs, io, path::PathBuf, sync::Arc};
 use tokio::sync::oneshot;
 use url::Url;
 
-const DEFAULT_SOURCE: &str = if cfg!(target_arch = "aarch64") {
-    "https://updates.example.com/apps/tether-macos-arm64/update.json"
-} else {
-    "https://updates.example.com/apps/tether-macos-x64/update.json"
+pub(crate) const DEFAULT_SOURCE: Option<&str> = {
+    let url = env!("TETHER_COMPILED_DEFAULT_UPDATE_URL");
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
+    }
 };
 const APP_ID: &str = "dev.tether.app";
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
@@ -278,8 +281,8 @@ impl Updater {
     pub fn custom_url(&self) -> Option<&str> {
         self.config.custom_url.as_deref()
     }
-    pub fn source(&self) -> &str {
-        self.custom_url().unwrap_or(DEFAULT_SOURCE)
+    pub fn source(&self) -> Option<&str> {
+        self.custom_url().or(DEFAULT_SOURCE)
     }
 
     pub fn configure(&mut self, auto_check: bool, source: Option<&str>) -> Result<(), Error> {
@@ -318,6 +321,10 @@ impl Updater {
         if self.busy() {
             return None;
         }
+        let Some(source_url) = self.source().and_then(|source| Url::parse(source).ok()) else {
+            self.error = Some(Error::Source);
+            return None;
+        };
         let download = if download {
             Some(self.available.clone()?)
         } else {
@@ -341,7 +348,7 @@ impl Updater {
             id: JobId {
                 generation: self.generation,
                 task_id: self.task_id,
-                source_url: Url::parse(self.source()).unwrap(),
+                source_url,
             },
             local: self.local.clone(),
             download,
@@ -414,6 +421,13 @@ impl Updater {
         self.error = Some(error);
     }
     pub fn summary(&self) -> &'static str {
+        if self.source().is_none() && self.phase == Phase::Idle {
+            return if self.error == Some(Error::Source) {
+                "未配置更新源，请先在设置中填写自定义更新源"
+            } else {
+                "未配置更新源"
+            };
+        }
         if let Some(e) = self.error {
             return e.message();
         }

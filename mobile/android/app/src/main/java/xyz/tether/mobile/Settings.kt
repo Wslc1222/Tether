@@ -268,7 +268,7 @@ private fun UpdateCard(
         UpdateState.Idle -> "尚未检查更新"
         UpdateState.Checking -> "正在检查更新…"
         UpdateState.Current -> "已是最新版本"
-        UpdateState.Failed -> "检查失败，请检查网络或更新源"
+        is UpdateState.Failed -> current.message
         is UpdateState.Available -> current.error ?: "发现新版本"
         is UpdateState.Downloading -> if (current.percent == 100) "正在验证安装包…" else "正在下载 ${current.percent}%"
         is UpdateState.Verifying -> "正在复核安装包…"
@@ -321,7 +321,7 @@ private fun UpdateCard(
                 ActionPill("检查更新", enabled = current !is UpdateState.Downloading &&
                     current !is UpdateState.Verifying && current != UpdateState.Checking) { updater.check() }
                 ActionPill(if (customUrl == null) "自定义更新源" else "修改更新源") {
-                    sourceDraft = customUrl ?: DEFAULT_UPDATE_URL
+                    sourceDraft = customUrl ?: DEFAULT_UPDATE_URL.orEmpty()
                 }
             }
         }
@@ -335,9 +335,10 @@ private fun UpdateCard(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedTextField(draft, { sourceDraft = it }, Modifier.fillMaxWidth(),
-                        label = { Text("更新清单地址") }, isError = !valid, maxLines = 4,
+                        label = { Text("更新清单地址") }, isError = draft.isNotEmpty() && !valid, maxLines = 4,
+                        placeholder = { Text("https://updates.example.com/apps/tether-android/update.json") },
                         supportingText = { Text("请使用 HTTPS，仅本机回环地址支持 HTTP。切换后将清除已下载的更新。") })
-                    ActionPill("恢复默认") {
+                    ActionPill(if (DEFAULT_UPDATE_URL == null) "清除自定义源" else "恢复默认") {
                         onSource(null)
                         sourceDraft = null
                     }

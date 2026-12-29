@@ -1,3 +1,5 @@
+import java.net.URI
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -39,12 +41,29 @@ android {
         }
     }
 
+    val defaultUpdateUrl = providers.environmentVariable("TETHER_ANDROID_DEFAULT_UPDATE_URL").orNull
+        ?: providers.gradleProperty("tether.defaultUpdateUrl").orNull
+        ?: listOf(file("local.properties"), rootProject.file("local.properties")).firstNotNullOfOrNull { local ->
+            if (!local.isFile) return@firstNotNullOfOrNull null
+            val properties = Properties()
+            local.inputStream().use { properties.load(it) }
+            properties.getProperty("tether.defaultUpdateUrl")
+        }.orEmpty()
+    if (defaultUpdateUrl.isNotEmpty()) {
+        val url = runCatching { URI(defaultUpdateUrl) }.getOrNull()
+        require(defaultUpdateUrl.startsWith("https://") && url?.host != null &&
+            url.rawUserInfo == null && url.rawFragment == null && url.port in -1..65535 && url.port != 0 &&
+            defaultUpdateUrl.none { it == '"' || it == '\'' || it.isWhitespace() || it.isISOControl() }
+        ) { "默认更新源必须是有效的 HTTPS 地址，不能含凭据、片段、引号、空白或控制字符" }
+    }
+
     defaultConfig {
         applicationId = "xyz.tether.mobile"
         minSdk = 26
         targetSdk = 36
         versionCode = 2
         versionName = "0.1.0"
+        buildConfigField("String", "DEFAULT_UPDATE_URL", "\"$defaultUpdateUrl\"")
     }
 
     buildFeatures {

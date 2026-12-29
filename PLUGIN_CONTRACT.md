@@ -285,6 +285,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 ### macOS 应用更新
 
 - `app.get_update_state({})` 查询当前状态。`app.check_for_updates({})` 启动异步检查，已有检查、下载或安装任务时返回 `unavailable`。`app.set_auto_check_updates({enabled})` 持久化布尔值，默认开启。三个方法均返回当前 `UpdateState`，参数缺失、类型不匹配或包含未知字段时返回 `invalid_params`。
+- 没有自定义源时，`source_kind` 为 `default`。若构建时也未注入默认源，启动跳过自动检查。此时 `app.check_for_updates({})` 不发起网络请求，直接返回 `phase="idle"`、`error_code="invalid_source"` 和配置提示。
 - 子进程与活跃 WebView 各自显式订阅 `updates` 后收到 `app.update_changed`，`params` 为同一快照，`*` 不含此主题。初值由查询取得。下载进度约每 250 毫秒推送一次，完成时立即更新。
 - `UpdateState` 提供本地 `version_name`、`version_code`、`source_kind`（default 或 custom）、`auto_check`、`phase`（idle、checking、current、available、downloading、ready、installing）、可空的 `available_version_code` 和 `file_size`、已收字节数 `received`、`can_install`、可空的 `error_code` 和安全文案 `summary`。失败时检查回到 idle，下载回到 available，安装准备回到 ready。ready 且 can_install 为 false 时只提供手动核实入口。
 - 安全豁免：`custom_url` 和 `effective_url` 可能含私有地址或访问参数，插件不能读取或改写更新源。快照省略下载地址、清单自由文本、本地路径与原始错误。下载、在 Finder 显示安装包、安装及重启仅由用户在桌面确认，避免插件替换运行中的宿主或触发退出。

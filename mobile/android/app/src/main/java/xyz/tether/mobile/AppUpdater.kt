@@ -17,7 +17,7 @@ internal sealed class UpdateState(val manifest: UpdateManifest? = null) {
     data object Idle : UpdateState()
     data object Checking : UpdateState()
     data object Current : UpdateState()
-    data object Failed : UpdateState()
+    class Failed(val message: String) : UpdateState()
     class Available(val update: UpdateManifest, val error: String? = null) : UpdateState(update)
     class Downloading(val update: UpdateManifest, val percent: Int) : UpdateState(update)
     class Verifying(update: UpdateManifest) : UpdateState(update)
@@ -38,6 +38,7 @@ internal class AppUpdater(
     private val verify: (File, UpdateManifest) -> Unit,
     private val canInstall: () -> Boolean,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultUrl: String? = DEFAULT_UPDATE_URL,
 ) {
     private val mutableState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state = mutableState.asStateFlow()
@@ -52,7 +53,7 @@ internal class AppUpdater(
     fun startup(enabled: Boolean) {
         if (startupHandled) return
         startupHandled = true
-        if (enabled) check()
+        if (enabled) check(silent = true)
     }
 
     fun changeSource(url: String?) {
@@ -70,18 +71,22 @@ internal class AppUpdater(
         (state.value as? UpdateState.Ready)?.file?.delete()
     }
 
-    fun check() {
+    fun check(silent: Boolean = false) {
         when (state.value) {
             is UpdateState.Downloading, is UpdateState.Verifying, UpdateState.Checking -> return
             else -> Unit
         }
+        val source = customUrl ?: defaultUrl
+        if (source == null) {
+            if (!silent) mutableState.value = UpdateState.Failed("未配置更新源，请先设置自定义更新源")
+            return
+        }
         invalidate()
         val id = generation
-        val source = customUrl
         mutableState.value = UpdateState.Checking
         job = scope.launch {
             try {
-                val request = updateCall(updateUrl(source ?: DEFAULT_UPDATE_URL, allowLocalHttp = source != null))
+                val request = updateCall(updateUrl(source, allowLocalHttp = customUrl != null))
                 call = request
                 val update = withContext(io) { request.execute().use { it.readUpdate() } }
                 if (id == generation) {
@@ -90,7 +95,7 @@ internal class AppUpdater(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (id == generation) mutableState.value = UpdateState.Failed
+                if (id == generation) mutableState.value = UpdateState.Failed("检查失败，请检查网络或更新源")
             }
         }
     }

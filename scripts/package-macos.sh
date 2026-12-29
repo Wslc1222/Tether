@@ -99,28 +99,28 @@ PY
 )
 
 # 单源读取构建号：优先 TETHER_VERSION_CODE，缺省读取根目录 BUILD_NUMBER。
-if [[ -n "${TETHER_VERSION_CODE+x}" ]]; then
-    version_code="$TETHER_VERSION_CODE"
-    version_code_source="环境变量 TETHER_VERSION_CODE"
-else
-    if [[ ! -f BUILD_NUMBER ]]; then
-        printf '错误: 未设置 TETHER_VERSION_CODE 且找不到根目录 BUILD_NUMBER 文件。\n' >&2
-        exit 1
-    fi
-    version_code=$(tr -d '[:space:]' < BUILD_NUMBER)
-    version_code_source="BUILD_NUMBER"
-fi
+version_code=$(python3 - <<'PYCODE'
+import os, re, sys
+from pathlib import Path
 
-if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
-    printf '错误: %s 必须为正整数（当前值: %q）。\n' "$version_code_source" "$version_code" >&2
-    exit 1
-fi
+value = os.environ.get("TETHER_VERSION_CODE")
+if value is None:
+    path = Path("BUILD_NUMBER")
+    if not path.is_file():
+        sys.exit("错误: 未设置 TETHER_VERSION_CODE 且找不到根目录 BUILD_NUMBER 文件。")
+    value = re.sub(r"\r?\n\Z", "", path.read_bytes().decode("utf-8"))
+if not re.fullmatch(r"[1-9][0-9]{0,15}", value) or int(value) > 9007199254740991:
+    sys.exit("错误: TETHER_VERSION_CODE / BUILD_NUMBER 必须是单行正整数，且不超过 9007199254740991。")
+print(value)
+PYCODE
+)
 
 printf '版本: %s (构建号: %s)\n' "$short_version" "$version_code"
 
 # 使用 Cargo 报告的路径，兼容自定义的构建目录。
 binary=$(
     MACOSX_DEPLOYMENT_TARGET=14.0 TETHER_VERSION_CODE="$version_code" \
+        TETHER_DEFAULT_UPDATE_URL="${TETHER_DEFAULT_UPDATE_URL:-}" \
         cargo build --release -p tether-app --message-format=json-render-diagnostics |
         python3 -c '
 import json

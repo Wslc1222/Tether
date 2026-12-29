@@ -14,7 +14,7 @@ fn manifest() -> Value {
 
 #[test]
 fn manifest_identity_limits_and_transport_policy() {
-    let source = Url::parse(DEFAULT_SOURCE).unwrap();
+    let source = Url::parse("https://updates.example.com/update.json").unwrap();
     let parse = |m: &Value| transfer::parse(&serde_json::to_vec(m).unwrap(), &source);
     assert!(parse(&manifest()).is_ok());
     for (key, value) in [
@@ -69,9 +69,42 @@ fn manifest_identity_limits_and_transport_policy() {
 }
 
 #[test]
+fn unconfigured_source_is_idle_until_manual_check_and_recovers_on_save() {
+    let root = tempfile::tempdir().unwrap();
+    let mut updater = Updater::load(root.path().join("config.json"));
+    assert_eq!(updater.source(), DEFAULT_SOURCE);
+    assert_eq!(updater.phase, Phase::Idle);
+    assert!(updater.snapshot()["error_code"].is_null());
+    if DEFAULT_SOURCE.is_none() {
+        assert_eq!(updater.summary(), "未配置更新源");
+        assert!(updater.begin(false).is_none());
+        let state = updater.snapshot();
+        assert_eq!(state["phase"], "idle");
+        assert_eq!(state["source_kind"], "default");
+        assert_eq!(state["error_code"], "invalid_source");
+        assert!(updater.summary().contains("自定义更新源"));
+    } else {
+        assert!(updater.begin(false).is_some());
+    }
+    updater
+        .configure(true, Some("https://example.com/custom"))
+        .unwrap();
+    let job = updater.begin(false).unwrap();
+    assert_eq!(job.id.source_url.as_str(), "https://example.com/custom");
+    assert!(updater.snapshot()["error_code"].is_null());
+    updater.configure(true, None).unwrap();
+    assert_eq!(updater.source(), DEFAULT_SOURCE);
+    assert_eq!(updater.phase, Phase::Idle);
+    assert!(!updater.snapshot().to_string().contains("https://"));
+}
+
+#[test]
 fn changing_source_invalidates_pending_and_ready_artifacts() {
     let root = tempfile::tempdir().unwrap();
     let mut updater = Updater::load(root.path().join("config.json"));
+    updater
+        .configure(true, Some("https://updates.example.com/update.json"))
+        .unwrap();
     let mut old = updater.begin(false).unwrap();
     updater
         .configure(false, Some("http://localhost:1234/secret"))

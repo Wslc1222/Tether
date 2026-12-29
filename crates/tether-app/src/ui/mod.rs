@@ -576,6 +576,7 @@ impl TetherWindow {
                     #[cfg(target_os = "macos")]
                     view.updater.cleanup_backup();
                     if view.updater.auto_check()
+                        && view.updater.source().is_some()
                         && view.updater.phase == crate::updater::Phase::Idle
                     {
                         view.start_update(false, cx);

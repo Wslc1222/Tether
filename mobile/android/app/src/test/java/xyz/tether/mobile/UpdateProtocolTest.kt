@@ -17,7 +17,7 @@ import org.junit.rules.TemporaryFolder
 @OptIn(ExperimentalCoroutinesApi::class)
 class UpdateProtocolTest {
     @get:Rule val temp = TemporaryFolder()
-    private val source = DEFAULT_UPDATE_URL.toHttpUrl()
+    private val source = "https://updates.example.com/apps/tether-android/update.json".toHttpUrl()
     private val hash = "abc".encodeUtf8().sha256().hex()
     private val manifest = """{"schemaVersion":1,"applicationId":"xyz.tether.mobile","platform":"android",
         "versionCode":3,"versionName":"1","downloadUrl":"https://host/app.apk","fileSize":3,"sha256":"$hash"}"""
@@ -26,6 +26,17 @@ class UpdateProtocolTest {
     private val localManifest = manifest.replace("https://host", root)
 
     @After fun close() = server.shutdown()
+
+    @Test fun missingSourceSkipsStartupAndExplainsManualCheck() = runTest {
+        val updater = AppUpdater(this, temp.root, null, { _, _ -> }, { false },
+            StandardTestDispatcher(testScheduler), defaultUrl = null)
+        updater.startup(true)
+        runCurrent()
+        assertSame(UpdateState.Idle, updater.state.value)
+        updater.check()
+        runCurrent()
+        assertEquals("未配置更新源，请先设置自定义更新源", (updater.state.value as UpdateState.Failed).message)
+    }
 
     @Test fun identityTypesAndBounds() {
         for ((key, bad) in listOf(
