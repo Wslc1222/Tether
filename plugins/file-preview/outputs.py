@@ -1,4 +1,6 @@
 """仅消费结构化会话记录。消息正文和工具摘要不提供文件权限。"""
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from pathlib import Path
 
