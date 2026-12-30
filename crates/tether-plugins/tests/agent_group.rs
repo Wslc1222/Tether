@@ -2477,6 +2477,57 @@ async fn main_view_cancels_a_queued_follow_up_and_canvas_jumps_to_messages() {
 }
 
 #[tokio::test]
+async fn bound_lead_can_reset_a_worker_and_dispatch_to_a_fresh_session() {
+    let mut group = AgentGroup::start().await;
+    let gid = group.create_group().await;
+    group
+        .tool(
+            ToolTarget::Bots,
+            "update_member",
+            json!({"group_id":gid,"member_name":"成员 B","is_lead":true}),
+        )
+        .await;
+    group.send("@成员 A 第一项任务").await;
+    let worker = group.next_turn("成员 A").await;
+    let old = worker.request.session_id.clone();
+    worker.delta("旧任务结果");
+    worker.complete();
+    group.wait_main_stopped(|v| has_text(v, "旧任务结果")).await;
+
+    group.send("@成员 B 切换任务").await;
+    let lead = group.next_turn("成员 B").await;
+    let reset = group
+        .runtime
+        .bot_tools
+        .get_for(ToolTarget::Runners, "agent-group.reset_member")
+        .unwrap();
+    let args = json!({"group_id":gid,"member_name":"成员 A"});
+    for caller in [old.as_str(), RUNNER] {
+        let denied = (reset.call)(caller.into(), args.as_object().unwrap().clone()).await;
+        assert!(matches!(denied, Err(ToolError::Execution(msg)) if msg.contains("Lead")));
+    }
+    let reply = (reset.call)(
+        lead.request.session_id.clone(),
+        args.as_object().unwrap().clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.structured.unwrap()["reset"], true);
+    assert!(group.runtime.get_session(&old).unwrap().is_some());
+    lead.delta("已切换任务");
+    lead.complete();
+    group.wait_main_stopped(|v| has_text(v, "已切换任务")).await;
+    group.send("@成员 A 第二项任务").await;
+    let fresh = group.next_turn("成员 A").await;
+    assert_ne!(fresh.request.session_id, old);
+    assert!(!fresh.request.prompt.contains("旧任务结果"));
+    fresh.delta("第二项完成");
+    fresh.complete();
+    group.wait_main_stopped(|v| has_text(v, "第二项完成")).await;
+    group.finish().await;
+}
+
+#[tokio::test]
 async fn both_mcp_targets_can_discover_models_and_update_members() {
     let group = AgentGroup::start().await;
     let group_id = group.create_group().await;
@@ -3697,13 +3748,14 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
         "remove_member",
         "archive_topic",
         "stop_member",
+        "reset_member",
         "stop_group_relay",
     ];
     let open_world = ["post_group_message", "respond_approval"];
     let bot_tools = dir.list_for(Bots);
     let runner_tools = dir.list_for(Runners);
-    assert_eq!(bot_tools.len(), 25);
-    assert_eq!(runner_tools.len(), 15);
+    assert_eq!(bot_tools.len(), 26);
+    assert_eq!(runner_tools.len(), 16);
     for name in read_only
         .into_iter()
         .chain(destructive)

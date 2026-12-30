@@ -364,6 +364,24 @@ class StoreTests(unittest.TestCase):
                 "SELECT lead_activity_at_ms FROM groups WHERE id = ?", (gid,),
             ).fetchone()[0], other["created_at_ms"] + 10)
 
+    def test_clear_migrates_existing_bindings_and_rolls_back_all_slots_on_failure(self):
+        mid = self.store.add_member(self.group_id, "开发", "runner", max_concurrency=2)["id"]
+        for slot in (1, 2):
+            instance = self.store.get_or_create_instance(mid, slot)
+            self.store.update_instance(instance["id"], session_id=f"s{slot}")
+        for column in ("skip_history_restore", "reset_boundary_json"):
+            self.store.connection.execute(f"ALTER TABLE topic_member_sessions DROP COLUMN {column}")
+        with closing(Store(self.directory)) as migrated:
+            self.assertIs(migrated.member_for_session("s1")["skip_history_restore"], False)
+            migrated.connection.execute("""
+                CREATE TEMP TRIGGER fail_second BEFORE UPDATE ON topic_member_sessions
+                WHEN OLD.slot_index = 2 BEGIN SELECT RAISE(ABORT, 'second'); END
+            """)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "second"):
+                migrated.clear_member_sessions(self.group_id, self.group["topic_id"], [(mid, 1, 1), (mid, 2, 2)])
+            for slot in (1, 2):
+                self.assertEqual(migrated.get_execution(mid, slot)["session_id"], f"s{slot}")
+
     def test_reset_keeps_original_session_and_summary(self):
         member = self.store.add_member(self.group_id, "开发", "runner")
         self.store.update_member(member["id"], session_id="original", prompt_seeded=True)
@@ -763,6 +781,8 @@ class PromptTests(unittest.TestCase):
             "- 所有群聊 MCP 工具（查群历史、`post_group_message`、`stop_member`、`request_user_decision` 等）"
             '仅使用本地 `tether` MCP（原生挂载的 `tether` 工具或 `mcp-cli -c "$TETHER_MCP_CONFIG"`），'
             "严禁通过 `codex_apps` 等云端桥接调用 Tether。\n"
+            "- 用 `get_group` 查看成员及槽位的 `context_percent`。"
+            "切换无关任务、上下文偏高或需干净重跑时，可用 `reset_member` 即时清空指定成员或槽位的上下文，仅 Lead 或 Bot 可调用，不改写话题交接摘要。\n"
             "- 遇到需要用户拍板的方案/权衡选择时，在群消息中说清背景与选项后，"
             "调用 `request_user_decision`（传入稳定的 `idempotency_key`）提交结构化选项，"
             "以便外部助手向用户弹出选择卡片；普通进度汇报和已拍板决策不要调用。",
@@ -1515,6 +1535,248 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIn("继续当前工作", sent["prompt"])
         self.assertNotIn("permission_mode", sent)
         self.assertIsNone(session["permission_mode"])
+
+    def test_clear_keeps_summary_usage_explicit_quote_and_preview(self):
+        gid = self.group_id
+        worker = self.member("开发")
+        mid, sid = worker["id"], worker["session_id"]
+        quoted = self.store.append_message(gid, "user", "你", "显式引用")
+        self.store.reset_member_session(mid, "交接进度", quoted["id"])
+        self.store.update_member(mid, session_id=sid)
+        self.relay.post_message(gid, "@开发 旧任务")
+        self.assertNotIn("reset_member", self.accept(worker)["prompt"])
+        old = self.finish(worker, "旧任务回复")
+        self.store.update_member(mid, delegated_thinking_level="low")
+        self.relay.usages[sid] = {"session_total": {"total_tokens": 123}}
+        watchdog = self.store.append_message(gid, "system", "群聊看门狗", "待关注")
+        key = (self.group["topic_id"], mid)
+        self.relay._seen_ahead[key] = {old["id"]}
+        caches = [self.relay._option_waiters, self.relay._pending_option_sync, self.relay._queued_option_writeback]
+        for cache in caches:
+            cache[sid] = {}
+        with patch.object(self.host, "forget_session_unread") as forget:
+            result = self.relay.reset_member_context(gid, mid, actor_name="规划", reason="切换任务")
+            forget.assert_called_once_with(sid)
+        self.assertNotIn(key, self.relay._seen_ahead)
+        self.assertFalse(any(sid in cache for cache in caches))
+        self.assertEqual(result["reset_targets"], ["开发"])
+        self.assertEqual(self.relay.group_token_total(gid), 123)
+        self.assertIsNone(self.store.member_for_session(sid))
+        self.assertEqual(self.store.get_message(old["id"])["session_id"], sid)
+        member = self.store.get_member(mid)
+        for field in ("session_id", "identity_prompt_hash", "delegated_thinking_level"):
+            self.assertIsNone(member[field])
+        self.assertFalse(member["prompt_seeded"])
+        self.assertIs(member["skip_history_restore"], True)
+        self.assertEqual(member["last_seen_msg_id"], watchdog["id"])
+        group = self.store.get_group(gid)
+        self.assertEqual((group["summary"], group["summary_until_msg_id"]), ("交接进度", quoted["id"]))
+        for row in (self.store.list_groups()[0], self.store.topic_messages_summary(gid)[0]):
+            self.assertEqual(row["last_message_preview"], "待关注")
+        self.assertEqual(self.store.context_messages(gid, "", old["id"]), [watchdog])
+        again = self.relay.reset_member_context(gid, mid)
+        self.assertFalse(again["reset"])
+        self.assertEqual(again["skipped_targets"], ["开发"])
+        notice, = self.store.list_messages(gid, after_id=watchdog["id"])
+        self.assertEqual((notice["sender_type"], notice["sender_name"]), ("system", "上下文重置"))
+        for text in ("规划", "开发", "切换任务"):
+            self.assertIn(text, notice["content"])
+        self.relay.post_message(gid, "@开发 新任务", reply_to_msg_id=quoted["id"])
+        _, created = self.host.take("core.create_session")
+        created(True, {"id": "fresh"}, None)
+        prompt = self.accept(worker)["prompt"]
+        for text in ("交接进度", "显式引用", "新任务"):
+            self.assertIn(text, prompt)
+        self.assertNotIn("旧任务回复", prompt)
+        self.assertIs(self.store.get_member(mid)["skip_history_restore"], False)
+
+    def test_clear_zero_cursor_filters_completed_history_and_keeps_late_round_robin_messages(self):
+        gid = self.group_id
+        worker = self.member("开发")
+        mid = worker["id"]
+        late = self.store.append_message(gid, "member", "甲", "晚完成", sender_id="a", status="streaming")
+        run = self.store.create_run(gid, late["id"], "round_robin")
+        self.store.update_message(late["id"], relay_run_id=run["id"])
+        self.store.append_message(gid, "member", "开发", "旧结果", sender_id=mid, session_id=worker["session_id"])
+        self.store.append_message(gid, "user", "你", "旧背景", relay_run_id=run["id"])
+        self.relay.reset_member_context(gid, mid)
+        self.assertEqual(self.store.get_member(mid)["last_seen_msg_id"], 0)
+        self.assertFalse(self.store.run_context_messages(gid, run["id"], mid, 0))
+        self.store.update_message(late["id"], status="completed")
+        self.store.append_message(gid, "user", "你", "新背景", relay_run_id=run["id"])
+        messages = self.store.run_context_messages(gid, run["id"], mid, 0)
+        self.assertEqual([m["content"] for m in messages], ["晚完成", "新背景"])
+        self.relay.post_message(gid, "@开发 新任务")
+        _, created = self.host.take("core.create_session")
+        created(True, {"id": "fresh"}, None)
+        prompt = self.accept(worker)["prompt"]
+        self.assertNotIn("[恢复话题历史]", prompt)
+        self.assertNotIn("旧背景", prompt)
+
+    def test_round_robin_delivers_late_reply_once_when_direct_task_precedes_reset(self):
+        self.check_late_reply_after_direct_task(reset_first=False)
+
+    def test_round_robin_delivers_late_reply_once_when_direct_task_follows_reset(self):
+        self.check_late_reply_after_direct_task(reset_first=True)
+
+    def check_late_reply_after_direct_task(self, *, reset_first):
+        a, b, c = self.member("甲"), self.member("乙"), self.member("丙")
+        run = self.relay.post_message(self.group_id, "@all 共同任务")["relay_run_id"]
+        self.accept(a)
+        self.finish(a, "甲的旧回复")
+        self.accept(b)
+        self.store.append_message(self.group_id, "user", "你", "重置前已完成的背景", relay_run_id=run)
+
+        if reset_first:
+            self.relay.reset_member_context(self.group_id, a["id"])
+        self.relay.post_message(self.group_id, "@甲 独立任务")
+        if reset_first:
+            _, created = self.host.take("core.create_session")
+            created(True, {"id": "fresh"}, None)
+        self.accept(a)
+        self.finish(a, "独立任务完成")
+        if not reset_first:
+            self.relay.reset_member_context(self.group_id, a["id"])
+
+        late = self.finish(b, "乙的晚完成结论")
+        self.accept(c)
+        self.finish(c, "@甲 请汇总")
+        if not reset_first:
+            _, created = self.host.take("core.create_session")
+            created(True, {"id": "fresh"}, None)
+        cursor = self.store.get_member(a["id"])["last_seen_msg_id"]
+        self.assertGreater(cursor, late["id"])
+        pending = self.store.run_context_messages(self.group_id, run, a["id"], cursor)
+        self.assertEqual(pending[0]["id"], late["id"])
+        prompt = self.accept(a)["prompt"]
+        self.assertEqual(prompt.count("乙的晚完成结论"), 1, prompt)
+        self.assertLess(prompt.index("乙的晚完成结论"), prompt.index("请汇总"))
+        self.assertNotIn("重置前已完成的背景", prompt)
+        self.assertNotIn("甲的旧回复", prompt)
+        self.assertNotIn("独立任务完成", prompt)
+        remaining = self.store.run_context_messages(self.group_id, run, a["id"], cursor)
+        self.assertNotIn(late["id"], [m["id"] for m in remaining])
+        self.finish(a, "@丙 请确认")
+        self.accept(c)
+        self.finish(c, "@甲 再次汇总")
+        self.assertNotIn("乙的晚完成结论", self.accept(a)["prompt"])
+
+    def test_clear_aggregate_rejects_creating_slot_and_busy_bindings_before_any_change(self):
+        mid = self.member("开发")["id"]
+        self.store.update_member(mid, max_concurrency=3)
+        self.relay.post_message(self.group_id, "@开发-2 新任务")
+        _, created = self.host.take("core.create_session")
+        with self.assertRaisesRegex(ValueError, "开发-2 忙碌"):
+            self.relay.reset_member_context(self.group_id, mid)
+        self.assertIsNotNone(self.store.member_for_session("session-开发"))
+        created(True, {"id": "second"}, None)
+        self.accept(self.store.get_member(mid), 2)
+        self.finish(self.store.get_member(mid), "已完成", 2)
+        for status in ("running", "idle"):
+            session = self.host.sessions["second"]
+            session["status"] = status
+            self.relay.handle_event("core.session_updated", {"session": session})
+            if status == "running":
+                with self.assertRaisesRegex(ValueError, "忙碌"):
+                    self.relay.reset_member_context(self.group_id, mid)
+        for pending in (self.relay.approvals, self.relay.questions, self.relay.host_queues):
+            pending["second"] = [{"id": "q"}] if pending is self.relay.host_queues else {}
+            with self.assertRaisesRegex(ValueError, "忙碌"):
+                self.relay.reset_member_context(self.group_id, mid)
+            self.assertIsNotNone(self.store.member_for_session("session-开发"))
+            del pending["second"]
+        result = self.relay.reset_member_context(self.group_id, mid)
+        self.assertEqual(result["reset_targets"], ["开发-1", "开发-2"])
+        self.assertEqual(result["skipped_targets"], ["开发-3"])
+        self.assertEqual(self.store.session_bindings, {})
+
+    def test_lead_clear_preserves_pending_returns_and_runs_them_in_new_session(self):
+        lead, first, last = self.member("规划", lead=True), self.member("甲"), self.member("乙")
+        run_id = self.relay.post_message(self.group_id, "分工")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@甲 构建\n@乙 文档")
+        self.accept(first)
+        self.accept(last)
+        self.finish(first, "构建完成")
+        before = self.store.get_run(run_id)
+        self.relay.reset_member_context(self.group_id, lead["id"])
+        self.assertEqual(before, self.store.get_run(run_id))
+        self.finish(last, "文档完成")
+        _, created = self.host.take("core.create_session")
+        created(True, {"id": "new-lead"}, None)
+        prompt = self.accept(lead)["prompt"]
+        for text in ("构建完成", "文档完成", "[接力汇回]"):
+            self.assertIn(text, prompt)
+
+    def test_active_lead_must_target_own_slot_for_scheduled_clear(self):
+        lead = self.member("规划", lead=True)
+        mid, sid = lead["id"], lead["session_id"]
+        self.store.update_member(mid, max_concurrency=2)
+        self.relay.post_message(self.group_id, "@规划-1 开始")
+        self.accept(lead, 1)
+        for slot, caller in ((None, sid), (1, None), (1, "other")):
+            with self.assertRaisesRegex(ValueError, "忙碌"):
+                self.relay.reset_member_context(self.group_id, mid, slot, caller_session_id=caller)
+        self.assertIsNone(next(iter(self.relay.turns.values())).pending_reset)
+        result = self.relay.reset_member_context(self.group_id, mid, 1, caller_session_id=sid)
+        self.assertTrue(result["scheduled"])
+        self.finish(lead, "本轮结束", 1)
+        self.assertIsNone(self.store.member_for_session(sid))
+
+    def test_lead_scheduled_clear_blocks_steer_queue_and_watchdog_until_finish(self):
+        gid = self.group_id
+        lead, worker = self.member("规划", lead=True), self.member("开发")
+        sid = lead["session_id"]
+        self.relay.post_message(gid, "原任务")
+        self.accept(lead)
+        turn = next(iter(self.relay.turns.values()))
+        for pending in (self.relay.host_queues, self.relay.questions, self.relay.approvals, self.relay.follow_ups):
+            pending[sid] = [{"id": "q"}] if pending is self.relay.host_queues else turn
+            with self.assertRaisesRegex(ValueError, "忙碌"):
+                self.relay.reset_member_context(gid, lead["id"], caller_session_id=sid)
+            self.assertIsNone(turn.pending_reset)
+            del pending[sid]
+        result = self.relay.reset_member_context(gid, lead["id"], caller_session_id=sid, actor_name="规划")
+        self.assertEqual((result["reset"], result["scheduled"], result["when"]), (False, True, "after_turn"))
+        self.relay.post_message(gid, "@规划 新请求", delivery_mode="steer")
+        self.relay.post_message(gid, "@规划 排队")
+        self.relay.post_message(gid, "@开发 检查")
+        self.accept(worker)
+        self.finish(worker, "")
+        self.assertEqual(len(self.relay.queued_for_member(gid, lead["id"])), 3)
+        self.assertFalse(self.host.requests)
+        self.assertIsNotNone(self.store.member_for_session(sid))
+        self.finish(lead, "原任务已完成")
+        self.assertIsNone(self.store.member_for_session(sid))
+        _, created = self.host.take("core.create_session")
+        created(True, {"id": "new-lead"}, None)
+        self.assertIn("新请求", self.accept(lead)["prompt"])
+
+    def test_lead_scheduled_clear_is_cancelled_on_failure_cancel_rebind_or_archive(self):
+        for case in ("failed", "cancelled", "rebind", "group", "topic"):
+            with self.subTest(case=case):
+                gid = self.store.create_group(case, "ws")["id"]
+                mid = self.store.add_member(gid, "规划", "runner", is_lead=True)["id"]
+                self.store.update_member(mid, session_id=case)
+                self.host.sessions[case] = {"status": "idle"}
+                self.relay.post_message(gid, "任务")
+                self.accept(self.store.get_member(mid))
+                self.relay.reset_member_context(gid, mid, caller_session_id=case)
+                turn = next(t for t in self.relay.turns.values() if t.group_id == gid)
+                if case == "rebind":
+                    self.store.update_member(mid, session_id="replacement")
+                elif case == "group":
+                    self.store.update_group(gid, archived=True)
+                elif case == "topic":
+                    self.store.archive_topic(gid, turn.topic_id)
+                self.relay._finish(turn, case if case in ("failed", "cancelled") else "completed")
+                self.assertIsNone(turn.pending_reset)
+                self.assertIsNotNone(self.store.member_for_session("replacement" if case == "rebind" else case))
+                self.assertFalse(any(m["sender_name"] == "上下文重置" for m in
+                                     self.store.list_messages(gid, topic_id=turn.topic_id)))
+                if case in ("topic", "group"):
+                    with self.assertRaisesRegex(ValueError, "归档"):
+                        self.relay.reset_member_context(gid, mid, topic_id=turn.topic_id)
 
     def test_context_cursor_keeps_late_completed_replies_and_usage_reset(self):
         a, b = self.member("a"), self.member("b")
@@ -2962,7 +3224,7 @@ class ProtocolTests(unittest.TestCase):
             [
                 "list_groups", "list_runners", "update_member", "get_group",
                 "read_group_messages", "search_group_messages",
-                "post_group_message", "start_new_topic", "stop_group_relay", "stop_member",
+                "post_group_message", "start_new_topic", "stop_group_relay", "stop_member", "reset_member",
                 "list_topics", "create_topic", "archive_topic", "reopen_topic",
                 "list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
                 "add_member", "remove_member", "rename_topic", "mark_topic_read",
@@ -6977,7 +7239,7 @@ class ProtocolTests(unittest.TestCase):
         idempotent = readonly | {"mark_topic_read", "request_user_decision", "resolve_user_decision"}
         external = {"post_group_message", "respond_approval"}
         destructive = external | {"update_member", "update_group", "remove_member", "archive_topic",
-                                  "stop_member", "stop_group_relay"}
+                                  "stop_member", "stop_group_relay", "reset_member"}
         for tool in mcp.TOOLS:
             name = tool["name"]
             expected_targets = ["bots"] if name in private else (["runners"] if name in runner_only else None)
@@ -7341,6 +7603,80 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in all_runners["runners"]], ["runner", "offline"])
         self.assertEqual(all_runners["runners"][1]["models"], [])
 
+    def test_mcp_clear_is_topic_scoped_and_reports_zero_and_max_context(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        gid, tid = group["id"], group["topic_id"]
+        lead = store.add_member(gid, "规划", "runner", is_lead=True)
+        store.update_member(lead["id"], session_id="lead")
+        mid = store.add_member(gid, "开发", "runner", max_concurrency=2)["id"]
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(mid, slot)
+            store.update_instance(instance["id"], session_id=f"dev{slot}")
+        usages = self.plugin.orchestrator.usages
+        for used in (None, 0, 72):
+            if used is not None:
+                usages["dev2"] = {"context": {"used_tokens": used, "window_tokens": 100}}
+            state, _ = self.mcp_call("get_group", group_id=gid)
+            self.assertIsNone(state["members"][0]["context_percent"])
+            dev = state["members"][1]
+            self.assertEqual(dev["context_percent"], used)
+            self.assertEqual(dev["instances"][1]["context_percent"], used)
+            if used == 0:
+                usages["dev1"] = usages["dev2"]
+        other = store.create_topic(gid)["id"]
+        instance = store.get_or_create_instance(mid, 2, topic_id=other)
+        store.update_instance(instance["id"], session_id="other")
+        foreign = store.create_group("其他", "ws")["id"]
+        foreign_lead = store.add_member(foreign, "组长", "runner", is_lead=True)
+        store.update_member(foreign_lead["id"], session_id="foreign")
+        args = dict(group_id=gid, member_name="开发-2")
+        for caller, topic in (("dev1", tid), ("unbound", tid), ("bot", tid), ("foreign", tid), ("lead", other)):
+            with self.subTest(caller=caller), self.assertRaisesRegex(ValueError, "Lead"):
+                mcp.call_tool(self.plugin, dict(tool_name="reset_member", caller=caller, caller_target="runners",
+                                                arguments=dict(args, topic_id=topic)))
+        with self.assertRaisesRegex(ValueError, "topic_id"):
+            mcp.call_tool(self.plugin, dict(tool_name="reset_member", caller="bot", caller_target="bots", arguments=args))
+        result, _ = self.mcp_call("reset_member", caller="lead", **args, reason="切换任务")
+        self.assertEqual(result["reset_targets"], ["开发-2"])
+        self.assertIsNotNone(store.member_for_session("dev1"))
+        self.assertIsNone(store.member_for_session("dev2"))
+        self.assertIsNotNone(store.member_for_session("other"))
+        history, _ = self.mcp_call("read_group_messages", group_id=gid, topic_id=tid)
+        notice = history["messages"][-1]
+        self.assertEqual(notice["sender_name"], "上下文重置")
+        self.assertIn("规划", notice["content"])
+        result = mcp.call_tool(self.plugin, dict(tool_name="reset_member", caller="bot", caller_target="bots",
+                                                arguments=dict(args, topic_id=other)))
+        self.assertTrue(result["structured_content"]["reset"])
+        self.assertIsNone(store.member_for_session("other"))
+
+    def test_mcp_member_update_requires_lead_only_when_bindings_would_be_lost(self):
+        store = self.plugin.store
+        gid = store.create_group("研发", "ws")["id"]
+        lead = store.add_member(gid, "规划", "runner", is_lead=True)
+        store.update_member(lead["id"], session_id="lead")
+        mid = store.add_member(gid, "开发", "runner", max_concurrency=3, thinking_level="high")["id"]
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(mid, slot)
+            store.update_instance(instance["id"], session_id=f"dev{slot}")
+        store.create_topic(gid)
+        args = dict(group_id=gid, member_id=mid)
+        for caller in ("lead", "dev1", "unbound"):
+            for change in ({"is_lead": True}, {"model": "model"}, {"runner_id": "alt"}, {"max_concurrency": 1}):
+                if caller == "lead" and "is_lead" not in change:
+                    continue
+                with self.subTest(caller=caller, change=change), self.assertRaisesRegex(ValueError, "Bot"):
+                    mcp.call_tool(self.plugin, dict(tool_name="update_member", caller=caller, caller_target="runners",
+                                                    arguments=dict(args, **change)))
+        self.mcp_call("update_member", caller="unbound", **args, max_concurrency=2, role_prompt="审核")
+        self.assertIsNotNone(store.member_for_session("dev2"))
+        self.mcp_call("update_member", caller="lead", **args, max_concurrency=1)
+        self.assertIsNone(store.member_for_session("dev2"))
+        self.assertIsNotNone(store.member_for_session("dev1"))
+        self.mcp_call("update_member", caller="lead", **args, model="model")
+        self.assertIsNone(store.member_for_session("dev1"))
+
     def test_mcp_member_patch_adapts_options_and_resets_bound_topics_in_another_group(self):
         store = self.plugin.store
         other = store.create_group("前台", "ws")["id"]
@@ -7358,7 +7694,7 @@ class ProtocolTests(unittest.TestCase):
         store.update_member(member["id"], session_id="first")
         store.create_topic(group_id)
         store.update_member(member["id"], session_id="second")
-        result, _ = self.mcp_call("update_member", caller="local-runner", group_id=group_id, member_name="dEV",
+        result, _ = self.mcp_call("update_member", caller="bot", group_id=group_id, member_name="dEV",
                                   model="mini", is_lead=True, max_concurrency=3, role_prompt="负责开发")
         self.assertTrue(result["sessions_reset"])
         self.assertEqual(result["changed_fields"], [
@@ -7459,7 +7795,7 @@ class ProtocolTests(unittest.TestCase):
             pending["busy"] = [{"id": "q"}] if pending is relay.host_queues else {"status": "running"}
             for change in ({"member_name": "规划", "role_prompt": "新角色"}, {"member_id": dev["id"], "is_lead": True}):
                 with self.subTest(change=change), self.assertRaisesRegex(ValueError, "正在运行或等待处理"):
-                    mcp.call_tool(self.plugin, {"tool_name": "update_member", "caller": "busy",
+                    mcp.call_tool(self.plugin, {"tool_name": "update_member", "caller": "bot" if "is_lead" in change else "busy",
                                                 "arguments": dict(change, group_id=group_id)})
             del pending["busy"]
         self.assertEqual(store.get_group(group_id)["lead_member_id"], lead["id"])

@@ -221,6 +221,7 @@ class Turn:
     queued_options: dict[str, str] | None = None
     effective_thinking_level: str | None = None
     effective_service_tier: str | None = None
+    pending_reset: dict | None = None
     posted_to_group: bool = False
     delegated_via_post: bool = False
     posted_return_ids: list[int] = field(default_factory=list)
@@ -975,6 +976,9 @@ class Orchestrator:
                     slots = self._entry_slots(member, candidate)
                     busy_slots = []
                     for slot in slots:
+                        active = self.turns.get(execution_key(member["id"], slot, topic_id=topic_id))
+                        if active is not None and active.pending_reset is not None:
+                            continue
                         if self._slot_available(member, slot):
                             entry = candidate
                             break
@@ -983,7 +987,6 @@ class Orchestrator:
                             continue
                         session_id = execution["session_id"]
                         waiting |= self._has_control(session_id)
-                        active = self.turns.get(execution_key(member["id"], slot, topic_id=topic_id))
                         if session_id in self._terminal_sessions and not (active and active.started):
                             continue
                         if active and ((not active.started and not active.queued) or active.cancelled or active.trigger_id is None):
@@ -1198,7 +1201,7 @@ class Orchestrator:
                 messages.append({**trigger, "content": directed} if directed is not None else trigger)
             turn.next_cursor = max(cursor, trigger_id)
 
-        turn.delivered = tuple(message["id"] for message in messages if message["id"] > turn.next_cursor)
+        turn.delivered = tuple(message["id"] for message in messages if message["status"] == "completed")
         if member["is_lead"]:
             for message in messages:
                 if message["relay_run_id"] and message["status"] == "completed":
@@ -1234,9 +1237,8 @@ class Orchestrator:
         notices = [f"[当前运行状态] {'；'.join(activity)}"] if activity else []
         if turn.auto_return:
             notices.append("[接力汇回] 本轮分派的成员任务已全部结束，请结合以上回复决定继续派单或向用户汇报。")
-        if cursor == 0 and not member["prompt_seeded"] and self.store.has_previous_session(
-            turn.topic_id, member["id"], turn.instance_slot, turn.session_id,
-        ):
+        if (cursor == 0 and not member["prompt_seeded"] and not member.get("skip_history_restore")
+                and self.store.has_previous_session(turn.topic_id, member["id"], turn.instance_slot, turn.session_id)):
             history = self._restored_history(turn, group, member, trigger_id, included_ids)
             if history:
                 notices.append("[恢复话题历史]\n" + history)
@@ -1741,9 +1743,9 @@ class Orchestrator:
             if turn.identity_prompt and turn.identity_prompt == self._identity_prompt(
                 self.store.get_group(turn.group_id, turn.topic_id), member,
             ):
-                changes["prompt_seeded"] = True
+                changes.update(prompt_seeded=True, skip_history_restore=False)
                 changes["identity_prompt_hash"] = sha256(turn.identity_prompt.encode()).hexdigest()
-            self.store.update_execution(member, **changes)
+            self.store.update_execution(member, delivered=turn.delivered, **changes)
             if member["is_lead"]:
                 for run_id, message_ids in turn.lead_deliveries.items():
                     run = self.store.get_run(run_id)
@@ -1823,6 +1825,11 @@ class Orchestrator:
                 and not turn.submitting_follow_up and status in ("failed", "cancelled")):
             turn.dispatch.resolve(None, hint or "分派已取消")
 
+        reset, turn.pending_reset = turn.pending_reset, None
+        if (reset and status == "completed" and member and member["session_id"] == reset["session_id"]
+                and (group := self.store.get_group(turn.group_id, turn.topic_id)) and not group["archived"]
+                and self.store.get_topic(turn.topic_id)["status"] == "active"):
+            self._clear_contexts(group, [member], reset["actor_name"], reset["reason"])
         if pump:
             self._pump(turn.group_id, turn.topic_id)
         self._flush_pending_option_sync(turn.session_id)
@@ -2230,6 +2237,77 @@ class Orchestrator:
         self._pump(group_id, topic_id)
         self.app.group_changed(group_id)
         return len(stopped)
+
+    def reset_member_context(
+        self, group_id: str, member_id: str, instance_slot: int | None = None, *,
+        topic_id=None, caller_session_id=None, actor_name="", reason="",
+    ) -> dict:
+        group = self.store.get_group(group_id, topic_id)
+        if not group or group["archived"]:
+            raise ValueError("群聊不存在或已归档，不能重置上下文")
+        topic_id = group["topic_id"]
+        if self.store.get_topic(topic_id)["status"] != "active":
+            raise ValueError("已归档话题不能重置上下文")
+        member = self.store.get_member(member_id, topic_id=topic_id)
+        if not member or member["group_id"] != group_id:
+            raise ValueError("在群聊中未找到该成员")
+        targets = self.group_executions(group_id, [member], include_unused=True, topic_id=topic_id)
+        if instance_slot is not None:
+            targets = [item for item in targets if item.get("instance_slot") == instance_slot]
+            if not targets:
+                raise ValueError("成员实例槽位不可用")
+
+        bound, skipped = [], []
+        result = {"topic_id": topic_id, "target": execution_name(member, instance_slot),
+                  "reset": False, "scheduled": False, "reset_targets": [], "skipped_targets": skipped}
+        for item in targets:
+            slot, sid = item.get("instance_slot"), item["session_id"]
+            name = execution_name(item, slot)
+            key = execution_key(member_id, slot, topic_id=topic_id)
+            turn = self.turns.get(key)
+            state = self.member_state(item, live=True)
+            blocked = (self.host_queues.get(sid) or self._has_control(sid) or state["queued_count"]
+                       or any(other.key == key for other in self.follow_ups.values()))
+            if (len(targets) == 1 and member["is_lead"] and sid and sid == caller_session_id
+                    and turn and turn.trigger_id is not None and turn.session_id == sid
+                    and not turn.cancelled and not turn.queued and not blocked):
+                turn.pending_reset = dict(session_id=sid, actor_name=actor_name, reason=reason)
+                return {**result, "scheduled": True, "when": "after_turn"}
+            if turn or blocked or state["status"] != "idle":
+                raise ValueError(f"{name} 忙碌，正在运行、排队或等待处理，未重置任何会话")
+            if sid:
+                bound.append(item)
+            else:
+                skipped.append(name)
+        if bound:
+            result["reset_targets"] = self._clear_contexts(group, bound, actor_name, reason)
+            result["reset"] = True
+            self.app.group_changed(group_id)
+        return result
+
+    def _clear_contexts(self, group, members, actor_name, reason):
+        group_id, topic_id = group["id"], group["topic_id"]
+        newest = self.store.latest_message_id(topic_id)
+        targets, names = [], []
+        for member in members:
+            mid, slot = member["id"], member.get("instance_slot")
+            safe = max(member["last_seen_msg_id"], group["summary_until_msg_id"],
+                       self.store.context_watermark(group_id, mid, newest, slot, topic_id=topic_id))
+            targets.append((mid, slot, safe))
+            names.append(execution_name(member, slot))
+        self.store.clear_member_sessions(group_id, topic_id, targets)
+        for member in members:
+            sid = member["session_id"]
+            self._seen_ahead.pop(execution_key(member["id"], member.get("instance_slot"), topic_id=topic_id), None)
+            self._pending_option_sync.pop(sid, None)
+            self._option_waiters.pop(sid, None)
+            self._queued_option_writeback.pop(sid, None)
+            self.app.forget_session_unread(sid)
+        notice = f"{actor_name or '系统'} 重置了 {'、'.join(names)} 的上下文"
+        self.store.append_message(group_id, "system", "上下文重置", notice + (f"（{reason}）" if reason else ""),
+                                  topic_id=topic_id)
+        self.app.sync_session_tags()
+        return names
 
     def reset_member(
         self, member_id: str, instance_slot: int | None = None, *, topic_id: str | None = None,

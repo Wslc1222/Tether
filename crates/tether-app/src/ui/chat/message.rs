@@ -121,7 +121,7 @@ impl<'a> Message<'a> {
         let palette = Palette::current(cx);
         let user_bubble =
             self.role == ChatMessageRole::User && self.appearance == ChatMessageAppearance::Plain;
-        let system_separator = self.surface.is_none()
+        let is_system_separator = self.surface.is_none()
             && self.card_tone.is_none()
             && self.role == ChatMessageRole::System
             && self.appearance == ChatMessageAppearance::Plain
@@ -129,7 +129,6 @@ impl<'a> Message<'a> {
             && self.header.is_none()
             && self.status.is_none()
             && !self.streaming_placeholder
-            && self.content.is_some_and(|text| !text.trim().is_empty())
             && self.directions.is_empty()
             && self.quote.is_none()
             && self.images.is_empty()
@@ -145,16 +144,11 @@ impl<'a> Message<'a> {
             ChatMessageAppearance::Warning => Some(palette.status_warning),
             _ => None,
         };
-        if system_separator {
-            return h_flex()
-                .gap_2()
-                .child(div().flex_1().h(px(1.)).bg(palette.hairline))
-                .children(
-                    self.content.map(|text| {
-                        badge("system-message-label", text, palette.text_secondary, false)
-                    }),
-                )
-                .child(div().flex_1().h(px(1.)).bg(palette.hairline));
+        if let Some(text) = self
+            .content
+            .filter(|text| is_system_separator && !text.trim().is_empty())
+        {
+            return system_separator(text, palette);
         }
 
         self.compose_blocks(user_bubble, compact, cx);
@@ -405,6 +399,32 @@ pub(in crate::ui) fn thinking_indicator(text: &str, color: Hsla, cx: &App) -> Di
             color,
             cx,
         ))
+}
+
+fn system_separator(text: &str, palette: Palette) -> Div {
+    let line = || div().flex_1().min_w(px(12.)).h(px(1.)).bg(palette.hairline);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(line())
+        .child(
+            div()
+                .id("system-message-label")
+                .debug_selector(|| "system-message-label".into())
+                .min_w_0()
+                .max_w(relative(0.88))
+                .px_1p5()
+                .py_0p5()
+                .rounded(RADIUS_MICRO)
+                .bg(palette.text_secondary.opacity(0.10))
+                .text_color(palette.text_secondary)
+                .text_xs()
+                .text_center()
+                .whitespace_normal()
+                .child(text.to_owned()),
+        )
+        .child(line())
 }
 
 pub(in crate::ui) fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {
@@ -884,5 +904,40 @@ impl TetherWindow {
             }
         }
         row.child(message.render(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{system_separator, Palette};
+    use gpui_kit::{
+        px, size, Context, IntoElement, Render, TestAppContext, VisualTestContext, Window,
+    };
+
+    #[gpui_kit::test]
+    fn system_separator_wraps_long_notices_and_centers_short_labels(cx: &mut TestAppContext) {
+        struct Notice(String);
+        impl Render for Notice {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                system_separator(&self.0, Palette::current(cx))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let width = px(514.);
+        let mut heights = Vec::new();
+        for text in [
+            "今天".to_owned(),
+            format!("已重置上下文（{}）", "切换任务".repeat(40)),
+        ] {
+            let handle = cx.open_window(size(width, px(480.)), |_, _| Notice(text));
+            let mut visual = VisualTestContext::from_window(handle.into(), cx);
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let label = visual.debug_bounds("system-message-label").unwrap();
+            assert!(label.left() >= px(20.) && label.right() <= width - px(20.));
+            assert!((label.center().x - width / 2.).abs() <= px(1.));
+            heights.push(label.size.height);
+        }
+        assert!(heights[1] > heights[0] * 2.);
     }
 }

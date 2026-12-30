@@ -43,7 +43,8 @@ MEMBER_CONFIG_FIELDS = {
     *MEMBER_SELECTION_FIELDS, "role_prompt", "is_lead", "permission_mode", "max_concurrency",
 }
 TEMPLATE_FIELDS = MEMBER_CONFIG_FIELDS | {"name", "sort_order", "can_edit_files"}
-EXECUTION_FIELDS = ("session_id", "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "delegated_thinking_level")
+LEGACY_EXECUTION_FIELDS = ("session_id", "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "delegated_thinking_level")
+EXECUTION_FIELDS = (*LEGACY_EXECUTION_FIELDS, "skip_history_restore")
 MEMBER_FIELDS = MEMBER_CONFIG_FIELDS | {
     *EXECUTION_FIELDS, "display_name", "color_tone", "can_edit_files", "sort_order",
 }
@@ -51,7 +52,7 @@ MESSAGE_FIELDS = {
     "content", "mentions", "relay_run_id", "request_id", "session_id", "status", "tool_hint", "thinking_level",
 }
 RUN_FIELDS = {"pending_queue", "status", "watchdog_wakeups", "auto_returns", "lead_delivered", "return_results"}
-EMPTY_EXECUTION = dict(session_id=None, last_seen_msg_id=0, prompt_seeded=0,
+EMPTY_EXECUTION = dict(skip_history_restore=False, session_id=None, last_seen_msg_id=0, prompt_seeded=0,
                        identity_prompt_hash=None, delegated_thinking_level=None)
 OPEN_RUNS = ("active", "paused_by_control")
 _AVATAR_TABLES = {
@@ -201,6 +202,8 @@ CREATE TABLE IF NOT EXISTS topic_member_sessions (
     prompt_seeded INTEGER NOT NULL DEFAULT 0,
     identity_prompt_hash TEXT,
     delegated_thinking_level TEXT,
+    skip_history_restore INTEGER NOT NULL DEFAULT 0,
+    reset_boundary_json TEXT,
     created_at_ms INTEGER NOT NULL,
     UNIQUE(topic_id, member_id, slot_index)
 );
@@ -277,6 +280,9 @@ def _record(row: sqlite3.Row, directory=None) -> dict[str, Any]:
         else:
             scope, entity_name = "group", record["name"]
         record["avatar"] = avatars.decode(record.pop("avatar_json"), directory, scope, record["id"], entity_name)
+    record.pop("reset_boundary_json", None)
+    if "skip_history_restore" in record:
+        record["skip_history_restore"] = bool(record["skip_history_restore"])
     if "allow_freeform" in record:
         record["allow_freeform"] = bool(record["allow_freeform"])
     return record
@@ -339,6 +345,8 @@ class Store:
             END
         """)
         for table, column, column_type in (
+            ("topic_member_sessions", "skip_history_restore", "INTEGER NOT NULL DEFAULT 0"),
+            ("topic_member_sessions", "reset_boundary_json", "TEXT"),
             ("groups", "lead_activity_at_ms", "INTEGER"),
             ("groups", "avatar_json", "TEXT"),
             ("group_members", "avatar_json", "TEXT"),
@@ -587,6 +595,7 @@ class Store:
                LEFT JOIN group_messages AS m ON m.id = (
                    SELECT id FROM group_messages WHERE group_id = g.id
                    AND topic_id IN (SELECT id FROM group_topics WHERE group_id = g.id AND status = 'active')
+                   AND NOT (sender_type = 'system' AND sender_name = '上下文重置')
                    AND (status != 'streaming' OR content != '' OR images_json != '[]')
                    ORDER BY id DESC LIMIT 1
                )
@@ -619,7 +628,7 @@ class Store:
     def _migrate_topics(self) -> None:
         groups = self._many("SELECT * FROM groups WHERE active_topic_id IS NULL")
         archived_topics = []
-        fields = ", ".join(EXECUTION_FIELDS)
+        fields = ", ".join(LEGACY_EXECUTION_FIELDS)
         with self.connection:
             for group in groups:
                 group_id = group["id"]
@@ -758,6 +767,7 @@ class Store:
                       m.created_at_ms AS last_message_at_ms
                FROM group_topics t LEFT JOIN group_messages m ON m.id = (
                    SELECT max(id) FROM group_messages WHERE topic_id = t.id AND status != 'streaming'
+                   AND NOT (sender_type = 'system' AND sender_name = '上下文重置')
                ) WHERE t.group_id = ? ORDER BY t.rowid""", (group_id,),
         )
 
@@ -1220,11 +1230,20 @@ class Store:
         with self.connection:
             return self._insert_execution(member, slot_index)
 
-    def update_instance(self, instance_id: str, **changes: Any) -> dict[str, Any]:
+    def update_instance(self, instance_id: str, *, delivered=(), **changes: Any) -> dict[str, Any]:
         if "session_id" in changes:
             changes.update(prompt_seeded=False, identity_prompt_hash=None, delegated_thinking_level=None)
         with self.connection:
-            self._update("topic_member_sessions", instance_id, changes, set(EXECUTION_FIELDS))
+            if delivered:
+                boundary = self.connection.execute(
+                    "SELECT reset_boundary_json FROM topic_member_sessions WHERE id = ?", (instance_id,),
+                ).fetchone()[0]
+                if boundary:
+                    newest, pending = json.loads(boundary)
+                    remaining = [mid for mid in pending if mid not in delivered]
+                    if remaining != pending:
+                        changes["reset_boundary_json"] = json.dumps([newest, remaining])
+            self._update("topic_member_sessions", instance_id, changes, {*EXECUTION_FIELDS, "reset_boundary_json"})
         if "session_id" in changes:
             self._refresh_session_bindings()
         return self._one("SELECT * FROM topic_member_sessions WHERE id = ?", (instance_id,))
@@ -1304,6 +1323,32 @@ class Store:
             self._invalidate_roster(member["group_id"])
         self._refresh_session_bindings()
         return member
+
+    def latest_message_id(self, topic_id: str) -> int:
+        return self.connection.execute(
+            "SELECT coalesce(max(id), 0) FROM group_messages WHERE topic_id = ?", (topic_id,),
+        ).fetchone()[0]
+
+    def streaming_message_ids(self, topic_id: str) -> list[int]:
+        return [row[0] for row in self.connection.execute(
+            "SELECT id FROM group_messages WHERE topic_id = ? AND status = 'streaming'", (topic_id,),
+        )]
+
+    def clear_member_sessions(self, group_id, topic_id, targets):
+        newest = self.latest_message_id(topic_id)
+        # 定向任务可能已把游标推过仍在生成的轮转消息。
+        pending = self.streaming_message_ids(topic_id)
+        boundary = json.dumps([newest, pending]) if pending else None
+        with self.connection:
+            self.connection.executemany(
+                """UPDATE topic_member_sessions SET session_id = NULL, prompt_seeded = 0,
+                   identity_prompt_hash = NULL, delegated_thinking_level = NULL,
+                   last_seen_msg_id = ?, skip_history_restore = 1, reset_boundary_json = ?
+                   WHERE group_id = ? AND topic_id = ? AND member_id = ? AND slot_index = ?""",
+                [(cursor, boundary, group_id, topic_id, mid, slot or 0)
+                 for mid, slot, cursor in targets],
+            )
+        self._refresh_session_bindings()
 
     def reset_member_session(
         self, member_id: str, summary: str, summary_until_msg_id: int, instance_slot: int | None = None,
@@ -1711,11 +1756,19 @@ class Store:
     def run_context_messages(
         self, group_id: str, relay_run_id: str, member_id: str, after_id: int, instance_slot: int | None = None,
     ) -> list[dict[str, Any]]:
+        row = self.connection.execute(
+            """SELECT reset_boundary_json FROM topic_member_sessions
+               WHERE topic_id = (SELECT topic_id FROM relay_runs WHERE id = ?) AND member_id = ? AND slot_index = ?""",
+            (relay_run_id, member_id, instance_slot or 0),
+        ).fetchone()
+        newest, pending = json.loads(row[0]) if row and row[0] else (0, [])
+        # 普通历史从重置边界和游标中较新的一处开始，待补发消息独立于游标。
+        late = f" OR id IN ({','.join('?' for _ in pending)})" if pending else ""
         return self._many(
-            """SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ? AND id > ?
-               AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ? AND instance_slot IS ?)
-               ORDER BY id""",
-            (group_id, relay_run_id, after_id, member_id, instance_slot),
+            f"""SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ? AND (id > ?{late})
+                AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ? AND instance_slot IS ?)
+                ORDER BY id""",
+            (group_id, relay_run_id, max(after_id, newest), *pending, member_id, instance_slot),
         )
 
     def unread_run_messages(self, run: dict, lead_id: str) -> list[dict[str, Any]]:
@@ -1735,6 +1788,7 @@ class Store:
     ) -> list[dict[str, Any]]:
         return self._many(
             """SELECT * FROM group_messages WHERE group_id = ? AND id > ? AND status = 'completed'
+               AND NOT (sender_type = 'system' AND sender_name = '上下文重置')
                AND NOT (sender_type = 'member' AND sender_id IS ?)
                AND topic_id = coalesce(?, (SELECT active_topic_id FROM groups WHERE id = ?)) ORDER BY id""",
             (group_id, after_id, member_id, topic_id, group_id),

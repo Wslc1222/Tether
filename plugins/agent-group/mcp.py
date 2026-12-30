@@ -18,14 +18,17 @@ MIME_TYPE = "application/json"
 GROUP_ID = {"type": "string", "minLength": 1, "description": "群聊 ID"}
 TOPIC_ID = {"type": "string", "minLength": 1, "description": "话题 ID"}
 TOPIC_TITLE = {"type": "string", "minLength": 1, "maxLength": 80, "description": "话题标题"}
-TOPIC_WRITES = {"post_group_message", "stop_member", "stop_group_relay", "mark_topic_read", "answer_question", "respond_approval"}
+TOPIC_WRITES = {
+    "reset_member", "post_group_message", "stop_member", "stop_group_relay",
+    "mark_topic_read", "answer_question", "respond_approval",
+}
 HISTORY_TOOLS = {"read_group_messages", "search_group_messages"}
 TOPIC_TOOLS = TOPIC_WRITES | HISTORY_TOOLS | {"get_group", "request_user_decision"}
 ALL_TOPICS = {
     "type": "boolean", "default": False,
     "description": "读取全部话题，含已归档话题。与 topic_id 和 current_topic_only=true 互斥。",
 }
-STATUS_FIELDS = ("status", "status_hint", "running_seconds", "idle_seconds", "queued_count")
+STATUS_FIELDS = ("context_percent", "status", "status_hint", "running_seconds", "idle_seconds", "queued_count")
 MAX_PENDING_DECISIONS_PER_TOPIC = 3
 EVENT_ID_INVALID_CHARS = re.compile(r"[^A-Za-z0-9._:-]")
 
@@ -43,6 +46,7 @@ READ_ONLY = HISTORY_TOOLS | {
 IDEMPOTENT = READ_ONLY | {"mark_topic_read", "request_user_decision", "resolve_user_decision"}
 OPEN_WORLD = {"post_group_message", "respond_approval"}
 DESTRUCTIVE = OPEN_WORLD | {
+    "reset_member",
     "update_member", "update_group", "remove_member", "archive_topic", "stop_member", "stop_group_relay",
 }
 ID = {"type": "string", "minLength": 1}
@@ -210,7 +214,7 @@ TOOLS = [
         "include_unavailable": {"type": "boolean", "default": False},
     }),
     _tool("update_member", "按 member_id 或成员显示名局部更新群成员配置，影响所有话题。"
-          "切换执行器或模型会重置该成员的会话。请先用 list_runners 查询可选值。", {
+          "仅 Bot 可修改 is_lead。涉及解绑会话的执行器、模型或并发变更仅限本群 Lead 或 Bot。请先用 list_runners 查询可选值。", {
         "group_id": GROUP_ID,
         "member_id": {"type": "string", "minLength": 1},
         "member_name": {"type": "string", "minLength": 1, "description": "当前显示名，不含槽位后缀"},
@@ -268,6 +272,13 @@ TOOLS = [
     _tool("stop_member", "停止指定成员或槽位的当前轮次和排队项。", {
         "group_id": GROUP_ID, "topic_id": TOPIC_ID,
         "member_name": {"type": "string", "minLength": 1, "description": "显示名或显示名-槽位"},
+    }, ("group_id", "member_name")),
+    _tool("reset_member", "仅当前绑定话题的群聊 Lead 或外部 Bot 可调用。即时清空成员全部槽位或指定槽位的会话上下文，"
+          "下次派单新建会话，保留原会话记录，不改写话题交接摘要。目标忙碌时整批拒绝。"
+          "Lead 运行中单独重置自身且无排队或控制卡时延迟至本轮成功结束，进程重启不保证保留未落盘请求。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
+        "member_name": {"type": "string", "minLength": 1, "description": "显示名或显示名-槽位"},
+        "reason": {"type": "string", "maxLength": 160},
     }, ("group_id", "member_name")),
     _tool("list_topics", "列出群聊中进行中和已归档的话题。", {
         "group_id": GROUP_ID,
@@ -545,7 +556,7 @@ def _resolve_member(app, group, args):
     return by_id or by_name
 
 
-def _update_member(app, group, args):
+def _update_member(app, group, args, *, is_bot, is_group_lead):
     member = _resolve_member(app, group, args)
     patch = {key: args[key] for key in args.keys() & (MEMBER_CONFIG_FIELDS | {"display_name"})}
     if not patch:
@@ -553,6 +564,14 @@ def _update_member(app, group, args):
     if "max_concurrency" in patch:
         # JSON Schema integer 也接受 2.0 这样的整数值。
         patch["max_concurrency"] = int(patch["max_concurrency"])
+    if not is_bot and "is_lead" in patch:
+        raise ValueError("仅 Bot 可修改 is_lead")
+    if not is_bot and not is_group_lead:
+        switch = any(key in patch and patch[key] != member[key] for key in ("runner_id", "model"))
+        maximum = patch.get("max_concurrency", member["max_concurrency"])
+        if any(mid == member["id"] and (switch or (slot or 1) > maximum)
+               for _, mid, slot in app.store.session_bindings.values()):
+            raise ValueError("仅本群 Lead 或 Bot 可修改会解绑会话的成员配置")
     return app.apply_member_changes(group["id"], member, patch, strict_idle=True)
 
 
@@ -792,8 +811,8 @@ def call_tool(app, params, reply=None):
     args = params["arguments"]
     store = app.store
     caller = params.get("caller")
-    if "caller_target" in params:
-        is_bot = params["caller_target"] == "bots"
+    if "caller_target" in params or tool == "reset_member":
+        is_bot = params.get("caller_target") == "bots"
     else:
         is_bot = caller in app.bots and caller not in app.runners
     if not is_bot and (tool in BOT_ONLY or (tool == "update_member" and "permission_mode" in args)):
@@ -841,13 +860,15 @@ def call_tool(app, params, reply=None):
         group = store.get_group(args["group_id"])
         if group is None:
             raise KeyError("未找到群聊")
-        if tool == "update_member":
-            return _tool_result(_update_member(app, group, args))
         group_id = group["id"]
+        caller_member = None if is_bot else store.member_for_session(caller)
+        caller_topic = caller_member["topic_id"] if caller_member and caller_member["group_id"] == group_id else None
+        is_group_lead = caller_topic is not None and caller_member["is_lead"]
+        if tool == "update_member":
+            return _tool_result(_update_member(app, group, args, is_bot=is_bot, is_group_lead=is_group_lead))
         if tool in {"respond_approval", "answer_question"}:
             return _respond(app, group, tool, args, reply)
-        member = None if is_bot else store.member_for_session(caller)
-        caller_topic = member["topic_id"] if member and member["group_id"] == group_id else None
+        member = caller_member
         topic_id = group["topic_id"]
         if tool in TOPIC_TOOLS or tool in {"archive_topic", "reopen_topic", "rename_topic"}:
             topic_id = _resolve_topic(store, group, tool, args, caller_topic, is_bot=is_bot)
@@ -937,6 +958,8 @@ def call_tool(app, params, reply=None):
                     "running_seconds": max((item["running_seconds"] for item in slots), default=0),
                     "idle_seconds": min((item["idle_seconds"] for item in slots if item["session_id"]), default=0)
                     if status == "idle" else 0,
+                    "context_percent": max((item["context_percent"] for item in slots
+                                            if item["context_percent"] is not None), default=None),
                     "queued_count": queued_count,
                 })
             result = {
@@ -1034,7 +1057,9 @@ def call_tool(app, params, reply=None):
                 on_dispatched=(lambda message: reply(_post_result(message))) if reply is not None else None,
             )
             return None if reply is not None else _post_result(posted)
-        elif tool == "stop_member":
+        elif tool in {"stop_member", "reset_member"}:
+            if tool == "reset_member" and not (is_bot or (is_group_lead and caller_topic == topic_id)):
+                raise ValueError("仅当前话题的群聊 Lead 或 Bot 可重置成员上下文")
             name = args["member_name"].strip().casefold()
             targets = {}
             for member in store.list_members(group_id, topic_id=topic_id):
@@ -1045,6 +1070,14 @@ def call_tool(app, params, reply=None):
             if name not in targets:
                 raise KeyError("在群聊中未找到该成员或槽位")
             member, slot = targets[name]
+            if tool == "reset_member":
+                actor = app.bots.get(caller, caller or "Bot") if is_bot else execution_name(
+                    caller_member, caller_member.get("instance_slot"),
+                )
+                return _tool_result(app.orchestrator.reset_member_context(
+                    group_id, member["id"], slot, topic_id=topic_id, caller_session_id=None if is_bot else caller,
+                    actor_name=actor, reason=args.get("reason", "").strip(),
+                ))
             app.orchestrator.stop_member(group_id, member["id"], slot, topic_id=topic_id)
             result = {"stopped": True, "target": execution_name(member, slot)}
         elif tool == "request_user_decision":

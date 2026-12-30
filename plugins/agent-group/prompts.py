@@ -99,6 +99,11 @@ def build_identity_prompt(
         '仅使用本地 `tether` MCP（原生挂载的 `tether` 工具或 `mcp-cli -c "$TETHER_MCP_CONFIG"`），'
         "严禁通过 `codex_apps` 等云端桥接调用 Tether。",
     ])
+    if member.get("is_lead"):
+        rules.append(
+            "- 用 `get_group` 查看成员及槽位的 `context_percent`。"
+            "切换无关任务、上下文偏高或需干净重跑时，可用 `reset_member` 即时清空指定成员或槽位的上下文，仅 Lead 或 Bot 可调用，不改写话题交接摘要。"
+        )
     if topic:
         rules.append("- 通过 MCP 调用群聊工具时请显式传入当前 `topic_id`（工具支持该参数时）。")
     rules.append(
