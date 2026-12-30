@@ -5,9 +5,10 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use gpui_kit::{
     base::{
         h_flex,
@@ -21,6 +22,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         label::Label,
         scroll::{Scrollbar, ScrollbarMode},
+        tooltip::Tooltip,
         ActiveTheme,
     },
     prelude::FluentBuilder,
@@ -102,7 +104,11 @@ impl<K: Eq + Hash + Clone, V> RenderCache<K, V> {
     }
 }
 
-type PreparedMarkdown = (SharedString, Arc<HashMap<String, Link>>);
+type PreparedMarkdown = (
+    SharedString,
+    Arc<HashMap<String, Link>>,
+    Arc<HashMap<String, Link>>,
+);
 
 fn prepare_markdown(source: &str) -> PreparedMarkdown {
     thread_local! {
@@ -118,17 +124,19 @@ fn prepare_markdown(source: &str) -> PreparedMarkdown {
             Cow::Borrowed(_) => original.clone(),
             Cow::Owned(text) => text.into(),
         };
-        let references = Arc::new(reference_links(source));
-        // 引用标签、URL 与标题都从原文提取，也计入预算。
-        let bytes = source.len()
-            + normalized.len()
-            + references
-                .iter()
-                .map(|(label, link)| {
-                    label.len() + link.url.len() + link.title.as_deref().map_or(0, str::len)
+        let (references, definitions) = reference_links(source);
+        let references = Arc::new(references);
+        let definitions = Arc::new(definitions);
+        let map_bytes = |map: &HashMap<String, Link>| {
+            map.iter()
+                .map(|(key, link)| {
+                    key.len() + link.url.len() + link.title.as_deref().map_or(0, str::len)
                 })
-                .sum::<usize>();
-        let prepared = (normalized, references);
+                .sum::<usize>()
+        };
+        // 引用标签、定义标识符、URL 与标题都从原文提取，也计入预算。
+        let bytes = source.len() + normalized.len() + map_bytes(&references) + map_bytes(&definitions);
+        let prepared = (normalized, references, definitions);
         cache.insert(original, prepared.clone(), bytes);
         prepared
     })
@@ -387,15 +395,15 @@ fn parse_wide_table(
     )
 }
 
-fn reference_links(source: &str) -> HashMap<String, Link> {
+fn reference_links(source: &str) -> (HashMap<String, Link>, HashMap<String, Link>) {
     if !source.contains("]:") {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     }
     let mut options = markdown::ParseOptions::gfm();
     options.constructs.html_flow = false;
     options.constructs.html_text = false;
     let Ok(document) = markdown::to_mdast(source, &options) else {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     };
     let mut pending = vec![&document];
     let mut definitions = HashMap::new();
@@ -412,18 +420,26 @@ fn reference_links(source: &str) -> HashMap<String, Link> {
         }
         pending.extend(node.children().into_iter().flatten().rev());
     }
-    references
+    let to_link = |definition: &markdown_ast::Definition| {
+        let mut link = Link::new(definition.url.clone());
+        if let Some(title) = &definition.title {
+            link = link.title(title.clone());
+        }
+        link
+    };
+    let link_refs = references
         .into_iter()
         .filter_map(|reference| {
             let label = reference.label.clone()?;
             let definition = definitions.get(&reference.identifier)?;
-            let mut link = Link::new(definition.url.clone());
-            if let Some(title) = &definition.title {
-                link = link.title(title.clone());
-            }
-            Some((label, link))
+            Some((label, to_link(definition)))
         })
-        .collect()
+        .collect();
+    let definition_map = definitions
+        .into_iter()
+        .map(|(identifier, definition)| (identifier.clone(), to_link(definition)))
+        .collect();
+    (link_refs, definition_map)
 }
 
 // 显式来源失效时，绝对路径仍可打开，但不能借用当前焦点的会话和工作区。
@@ -446,8 +462,12 @@ impl TetherWindow {
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.weak_entity();
         let link_view = view.clone();
+        let image_view = view.clone();
         let workspace = workspace.map(PathBuf::from);
+        let image_workspace = workspace.clone();
+        let standalone_workspace = workspace.clone();
         let file_source = file_source.clone();
+        let image_file_source = file_source.clone();
         let open_link =
             move |href: &SharedString, event: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let activate = match event {
@@ -480,6 +500,12 @@ impl TetherWindow {
                     }
                 }
             };
+        let image_source = move |uri: &SharedUri| {
+            markdown_image_source(uri, image_workspace.as_deref())
+        };
+        let wide_image_source = image_source.clone();
+        let standalone_image_source = image_source.clone();
+        let standalone_open_link = open_link.clone();
         let message_id = SharedString::from(message_id.to_owned());
         let table = StyleRefinement::default()
             .rounded(RADIUS_CONTROL)
@@ -544,7 +570,7 @@ impl TetherWindow {
         let wide_style = style.clone().with_table(scrollable_table);
         let wide_open_link = open_link.clone();
         // gpui-kit 0.10 的 TextView 会把引用标签留在 title，绘制时可能丢失解析出的 URL。
-        let (normalized, references) = prepare_markdown(text);
+        let (normalized, references, definitions) = prepare_markdown(text);
         let resolve_link = move |link: &Link, _: &App| {
             Some(if link.url.is_empty() {
                 link.title
@@ -558,6 +584,7 @@ impl TetherWindow {
         };
         let wide_resolve_link = resolve_link.clone();
         let table_view = view.clone();
+        let image_message_id = message_id.clone();
         let extensions = code_cards(
             RichBlockRegistry::default_registry(),
             message_id.clone(),
@@ -572,6 +599,66 @@ impl TetherWindow {
         // 长粗体在窄列中会溢出，并被表格单元格的内容遮罩裁掉。
         .raw_html(false)
         .block_parser(parse_wide_table)
+        .block_parser(move |node, cx| parse_standalone_image(node, &definitions, cx))
+        .block_renderer("standalone-image", move |node, _, cx| {
+            let data = node
+                .data::<StandaloneImageData>()
+                .expect("独立图片来自 Markdown 解析");
+            let mut hasher = DefaultHasher::new();
+            (&image_message_id, data.offset, &data.url).hash(&mut hasher);
+            let key = hasher.finish();
+            let source = standalone_image_source(&data.url);
+            let local_path = if is_data_url(data.url.as_ref()) {
+                None
+            } else {
+                resolve_local_image_path(data.url.as_ref(), standalone_workspace.as_deref())
+            };
+            let click_handler = if let Some(href) = data.link.clone() {
+                let open_link = standalone_open_link.clone();
+                Some(Rc::new(move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    open_link(&href, event, window, cx);
+                }) as ImageClickHandler)
+            } else if let Some(local) = local_path {
+                let image_view = image_view.clone();
+                let image_file_source = image_file_source.clone();
+                Some(Rc::new(move |event: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let activate = match event {
+                        ClickEvent::Mouse(click) => {
+                            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                        }
+                        ClickEvent::Keyboard(_) => true,
+                        ClickEvent::Touch(touch) => !touch.long_press,
+                    };
+                    if !activate {
+                        return;
+                    }
+                    if let Some(path) = local.existing_file() {
+                        let _ = image_view.update(cx, |view, cx| {
+                            view.open_conversation_file(
+                                path,
+                                None,
+                                &image_file_source,
+                                |cx, path| cx.open_with_system(path),
+                                cx,
+                            );
+                        });
+                    }
+                }) as ImageClickHandler)
+            } else {
+                None
+            };
+            div()
+                .w_full()
+                .min_w_0()
+                .child(SizedMarkdownImage {
+                    key,
+                    source,
+                    alt: data.alt.clone(),
+                    title: data.title.clone(),
+                    palette: Palette::current(cx),
+                    on_click: click_handler,
+                })
+        })
         .block_renderer("wide-table", move |node, _, cx| {
             let source = node
                 .data::<SharedString>()
@@ -602,6 +689,7 @@ impl TetherWindow {
                     TextView::markdown(("wide-table", offset), source.clone())
                         .style(wide_style.clone().with_paragraph_gap(rems(0.)))
                         .markdown_raw_html(false)
+                        .image_source(wide_image_source.clone())
                         .link(wide_resolve_link.clone())
                         .on_link_click(wide_open_link.clone()),
                 )
@@ -617,6 +705,7 @@ impl TetherWindow {
                 TextView::markdown(message_id, normalized)
                     .style(style)
                     .markdown_extensions(extensions)
+                    .image_source(image_source)
                     .link(resolve_link)
                     .on_link_click(open_link),
             )
@@ -1018,6 +1107,590 @@ pub(super) fn code_body(
         .into_any_element()
 }
 
+const DATA_IMAGE_CACHE_CAPACITY: usize = 128;
+const DATA_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MARKDOWN_IMAGE_MAX_HEIGHT: Pixels = px(480.);
+
+static DATA_IMAGE_CACHE: LazyLock<Mutex<RenderCache<SharedString, Option<Arc<Image>>>>> =
+    LazyLock::new(|| {
+        Mutex::new(RenderCache::new(
+            DATA_IMAGE_CACHE_CAPACITY,
+            DATA_IMAGE_CACHE_BYTES,
+        ))
+    });
+
+fn is_data_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_data_image_url(url: &str) -> Option<Arc<Image>> {
+    if !is_data_url(url) {
+        return None;
+    }
+    let (header, payload) = url[5..].split_once(',')?;
+    let mut segments = header.split(';');
+    let mime = segments.next()?.trim().to_ascii_lowercase();
+    let format = ImageFormat::from_mime_type(&mime)?;
+    let is_base64 = segments
+        .next_back()
+        .is_some_and(|param| param.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_base64 {
+        let payload = payload.split('#').next().unwrap_or(payload);
+        let raw: Cow<'_, [u8]> = if payload.contains('%') {
+            Cow::Owned(percent_decode_bytes(payload))
+        } else {
+            Cow::Borrowed(payload.as_bytes())
+        };
+        let cleaned: Cow<'_, [u8]> = if raw.iter().any(|b| b.is_ascii_whitespace()) {
+            Cow::Owned(
+                raw.iter()
+                    .copied()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .collect(),
+            )
+        } else {
+            raw
+        };
+        BASE64_STANDARD.decode(cleaned.as_ref()).ok()?
+    } else {
+        percent_decode_bytes(payload)
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+fn cached_data_image(url: &SharedUri) -> Option<Arc<Image>> {
+    let key: &SharedString = url;
+    if let Some(entry) = DATA_IMAGE_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get_mut(key.as_ref())
+    {
+        return entry.clone();
+    }
+    let decoded = decode_data_image_url(key.as_ref());
+    let bytes = key.len() + decoded.as_ref().map_or(0, |image| image.bytes.len());
+    DATA_IMAGE_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key.clone(), decoded.clone(), bytes);
+    decoded
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalImagePath {
+    Direct(PathBuf),
+    Candidates(Vec<PathBuf>),
+}
+
+impl LocalImagePath {
+    fn existing_file(&self) -> Option<PathBuf> {
+        match self {
+            Self::Direct(path) => path.is_file().then(|| path.clone()),
+            Self::Candidates(paths) => paths.iter().find(|path| path.is_file()).cloned(),
+        }
+    }
+}
+
+fn resolve_local_image_path(raw: &str, workspace: Option<&Path>) -> Option<LocalImagePath> {
+    let home = raw.starts_with("~/").then(std::env::home_dir).flatten();
+    resolve_local_image_path_with_home(raw, workspace, home.as_deref())
+}
+
+fn resolve_local_image_path_with_home(
+    raw: &str,
+    workspace: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<LocalImagePath> {
+    if raw.is_empty() || raw.trim().is_empty() || raw.starts_with(['#', '?']) {
+        return None;
+    }
+    if raw
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        let url = Url::parse(raw).ok()?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        return url.to_file_path().ok().map(LocalImagePath::Direct);
+    }
+    if Url::parse(raw).is_ok() || raw.starts_with("//") {
+        return None;
+    }
+    let (base, relative_part, literal_path) = if raw.starts_with('/') {
+        (PathBuf::from("/"), raw, PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return None;
+        }
+        let home = home_dir?;
+        (home.to_path_buf(), rest, home.join(rest))
+    } else {
+        let workspace = workspace?;
+        (workspace.to_path_buf(), raw, workspace.join(raw))
+    };
+    if !relative_part.contains(['%', '?', '#']) {
+        return Some(LocalImagePath::Direct(literal_path));
+    }
+    let decoded = Url::from_directory_path(&base)
+        .ok()
+        .and_then(|url| url.join(relative_part).ok())
+        .and_then(|url| url.to_file_path().ok());
+    if let Some(decoded) = decoded {
+        if decoded != literal_path {
+            return Some(LocalImagePath::Candidates(vec![literal_path, decoded]));
+        }
+    }
+    Some(LocalImagePath::Direct(literal_path))
+}
+
+#[derive(Clone)]
+enum ImagePathProbe {}
+
+impl Asset for ImagePathProbe {
+    type Source = Vec<PathBuf>;
+    type Output = Option<PathBuf>;
+
+    #[allow(clippy::manual_async_fn)]
+    fn load(
+        source: Self::Source,
+        _: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        async move { source.into_iter().find(|path| path.is_file()) }
+    }
+}
+
+fn broken_image_source(reason: impl Into<SharedString>) -> ImageSource {
+    let reason = reason.into();
+    ImageSource::Custom(Arc::new(move |_, _| {
+        Some(Err(ImageCacheError::Asset(reason.clone())))
+    }))
+}
+
+#[derive(Clone)]
+enum MarkdownImageDecoder {}
+
+impl Asset for MarkdownImageDecoder {
+    type Source = Arc<Image>;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move { source.to_image_data(renderer).map_err(Into::into) }
+    }
+}
+
+fn use_image_data(
+    source: &ImageSource,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    match source {
+        ImageSource::Resource(resource) => window.use_asset::<ImageAssetLoader>(resource, cx),
+        ImageSource::Custom(loading_fn) => loading_fn(window, cx),
+        ImageSource::Render(data) => Some(Ok(data.clone())),
+        ImageSource::Image(image) => window.use_asset::<MarkdownImageDecoder>(image, cx),
+    }
+}
+
+fn candidate_image_source(candidates: Vec<PathBuf>) -> ImageSource {
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        match window.use_asset::<ImagePathProbe>(&candidates, cx) {
+            None => None,
+            Some(Some(path)) => {
+                let resource = Resource::Path(Arc::from(path));
+                window.use_asset::<ImageAssetLoader>(&resource, cx)
+            }
+            Some(None) => Some(Err(ImageCacheError::Asset("本地图片不存在".into()))),
+        }
+    }))
+}
+
+fn markdown_image_source(uri: &SharedUri, workspace: Option<&Path>) -> ImageSource {
+    if is_data_url(uri.as_ref()) {
+        return match cached_data_image(uri) {
+            Some(image) => ImageSource::Image(image),
+            None => broken_image_source("无效的内嵌图片"),
+        };
+    }
+    match resolve_local_image_path(uri.as_ref(), workspace) {
+        Some(LocalImagePath::Direct(path)) => {
+            ImageSource::Resource(Resource::Path(Arc::from(path)))
+        }
+        Some(LocalImagePath::Candidates(candidates)) => candidate_image_source(candidates),
+        None => broken_image_source("不支持的图片地址"),
+    }
+}
+
+fn fit_image_size(intrinsic: Size<Pixels>, max_width: Pixels, max_height: Pixels) -> Size<Pixels> {
+    if intrinsic.width <= px(0.) || intrinsic.height <= px(0.) {
+        return size(px(0.), px(0.));
+    }
+    let scale_w = if max_width > px(0.) && intrinsic.width > max_width {
+        max_width / intrinsic.width
+    } else {
+        1.
+    };
+    let scale_h = if max_height > px(0.) && intrinsic.height > max_height {
+        max_height / intrinsic.height
+    } else {
+        1.
+    };
+    let scale = scale_w.min(scale_h).min(1.);
+    size(intrinsic.width * scale, intrinsic.height * scale)
+}
+
+#[derive(Clone)]
+struct StandaloneImageData {
+    url: SharedUri,
+    alt: SharedString,
+    title: Option<SharedString>,
+    link: Option<SharedString>,
+    offset: usize,
+}
+
+fn resolve_ast_image(
+    node: &markdown_ast::Node,
+    definitions: &HashMap<String, Link>,
+) -> Option<(String, String, Option<String>)> {
+    match node {
+        markdown_ast::Node::Image(image) => {
+            Some((image.url.clone(), image.alt.clone(), image.title.clone()))
+        }
+        markdown_ast::Node::ImageReference(reference) => {
+            let def = definitions.get(&reference.identifier)?;
+            Some((
+                def.url.to_string(),
+                reference.alt.clone(),
+                def.title.as_ref().map(ToString::to_string),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_standalone_image(
+    node: &markdown_ast::Node,
+    definitions: &HashMap<String, Link>,
+    cx: &MarkdownParseContext<'_>,
+) -> Option<MarkdownNode> {
+    let markdown_ast::Node::Paragraph(paragraph) = node else {
+        return None;
+    };
+    let [child] = paragraph.children.as_slice() else {
+        return None;
+    };
+    let (url, alt, title, link) = match child {
+        markdown_ast::Node::Image(_) | markdown_ast::Node::ImageReference(_) => {
+            let (url, alt, title) = resolve_ast_image(child, definitions)?;
+            (url, alt, title, None)
+        }
+        markdown_ast::Node::Link(link) => {
+            let [inner] = link.children.as_slice() else {
+                return None;
+            };
+            let (url, alt, title) = resolve_ast_image(inner, definitions)?;
+            (url, alt, title, Some(link.url.clone()))
+        }
+        markdown_ast::Node::LinkReference(link_ref) => {
+            let def = definitions.get(&link_ref.identifier)?;
+            let [inner] = link_ref.children.as_slice() else {
+                return None;
+            };
+            let (url, alt, title) = resolve_ast_image(inner, definitions)?;
+            (url, alt, title, Some(def.url.to_string()))
+        }
+        _ => return None,
+    };
+    let source = cx.node_source(node).unwrap_or_default();
+    let offset = cx.offset() + paragraph.position.as_ref().map_or(0, |pos| pos.start.offset);
+    let data = StandaloneImageData {
+        url: url.into(),
+        alt: alt.into(),
+        title: title.map(Into::into),
+        link: link.map(Into::into),
+        offset,
+    };
+    Some(
+        MarkdownNode::new("standalone-image", data)
+            .text("")
+            .markdown(source),
+    )
+}
+
+type ImageClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+struct SizedMarkdownImage {
+    key: u64,
+    source: ImageSource,
+    alt: SharedString,
+    title: Option<SharedString>,
+    palette: Palette,
+    on_click: Option<ImageClickHandler>,
+}
+
+enum SizedImageLayout {
+    Loaded {
+        intrinsic: Size<Pixels>,
+        display_source: ImageSource,
+    },
+    Replacement(AnyElement),
+}
+
+enum SizedImagePaint {
+    Loaded(AnyElement),
+    Replacement(AnyElement),
+}
+
+impl SizedMarkdownImage {
+    fn broken_element(&self) -> AnyElement {
+        let color = self.palette.text_secondary;
+        let alt = self.alt.clone();
+        h_flex()
+            .debug_selector(|| "markdown-broken-image".into())
+            .h(px(21.))
+            .max_w_full()
+            .items_center()
+            .gap(px(4.))
+            .overflow_hidden()
+            .text_size(px(13.))
+            .text_color(color)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let side = bounds.size.width.min(bounds.size.height);
+                        let stroke = (side / 12.).max(px(1.));
+                        let inset = side * 0.125;
+                        let at = |x: f32, y: f32| {
+                            point(
+                                bounds.origin.x + inset + (side - inset * 2.) * x,
+                                bounds.origin.y + inset + (side - inset * 2.) * y,
+                            )
+                        };
+                        let mut builder = PathBuilder::stroke(stroke);
+                        builder.add_polygon(&[at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.)], true);
+                        builder.add_polygon(
+                            &[at(0.15, 0.75), at(0.38, 0.48), at(0.58, 0.7), at(0.85, 0.4)],
+                            false,
+                        );
+                        builder.move_to(at(-0.1, -0.1));
+                        builder.line_to(at(1.1, 1.1));
+                        if let Ok(path) = builder.build() {
+                            window.paint_path(path, color.opacity(0.85));
+                        }
+                    },
+                )
+                .flex_none()
+                .size(px(14.)),
+            )
+            .when(!alt.is_empty(), |el| {
+                el.child(div().min_w_0().truncate().child(alt))
+            })
+            .into_any_element()
+    }
+
+    fn pending_element(&self) -> AnyElement {
+        div()
+            .debug_selector(|| "markdown-image-loading".into())
+            .size(px(16.))
+            .rounded(px(3.))
+            .bg(self.palette.soft_bg)
+            .into_any_element()
+    }
+
+    fn loaded_element(&self, fitted: Size<Pixels>, display_source: ImageSource) -> AnyElement {
+        let tip = self
+            .title
+            .clone()
+            .filter(|text| !text.is_empty())
+            .or_else(|| (!self.alt.is_empty()).then(|| self.alt.clone()));
+        div()
+            .id(("md-img", self.key))
+            .debug_selector(|| "markdown-image".into())
+            .w(fitted.width)
+            .h(fitted.height)
+            .rounded(RADIUS_CONTROL)
+            .overflow_hidden()
+            .when_some(self.on_click.clone(), |el, handler| {
+                el.cursor_pointer()
+                    .when_some(tip, |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        handler(event, window, cx);
+                    })
+            })
+            .child(
+                img(display_source)
+                    .id(("md-img-el", self.key))
+                    .size_full()
+                    .rounded(RADIUS_CONTROL)
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element()
+    }
+}
+
+impl Element for SizedMarkdownImage {
+    type RequestLayoutState = SizedImageLayout;
+    type PrepaintState = SizedImagePaint;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(("md-img-wrap", self.key).into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        match use_image_data(&self.source, window, cx) {
+            None => {
+                let mut el = self.pending_element();
+                let id = el.request_layout(window, cx);
+                (id, SizedImageLayout::Replacement(el))
+            }
+            Some(Err(_)) => {
+                let mut el = self.broken_element();
+                let id = el.request_layout(window, cx);
+                (id, SizedImageLayout::Replacement(el))
+            }
+            Some(Ok(data)) => {
+                // 复用已解码的 RenderImage（含多帧 GIF 全部帧），避免与 img() 私有缓存键重复解码。
+                let display_source = ImageSource::Render(data);
+                // 复用 Img 原生布局测量以使用 pub(crate) 的 render_size(0)（兼容 SVG 2x 光栅化缩放）。
+                let mut probe = img(display_source.clone()).into_any_element();
+                let intrinsic = probe.layout_as_root(AvailableSpace::min_size(), window, cx);
+                if intrinsic.width <= px(0.) || intrinsic.height <= px(0.) {
+                    let mut el = self.broken_element();
+                    let id = el.request_layout(window, cx);
+                    return (id, SizedImageLayout::Replacement(el));
+                }
+                let mut style = Style::default();
+                style.max_size.width = Length::Definite(relative(1.));
+                let layout_id = window.request_measured_layout(
+                    style,
+                    move |known, available, _, _| {
+                        let max_width = known
+                            .width
+                            .or(match available.width {
+                                AvailableSpace::Definite(width) => Some(width),
+                                _ => None,
+                            })
+                            .unwrap_or(intrinsic.width);
+                        fit_image_size(intrinsic, max_width, MARKDOWN_IMAGE_MAX_HEIGHT)
+                    },
+                );
+                (
+                    layout_id,
+                    SizedImageLayout::Loaded {
+                        intrinsic,
+                        display_source,
+                    },
+                )
+            }
+        }
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        match layout_state {
+            SizedImageLayout::Loaded {
+                intrinsic,
+                display_source,
+            } => {
+                let fitted = fit_image_size(
+                    *intrinsic,
+                    bounds.size.width.max(px(0.)),
+                    MARKDOWN_IMAGE_MAX_HEIGHT,
+                );
+                let mut el = self.loaded_element(fitted, display_source.clone());
+                el.prepaint_as_root(
+                    bounds.origin,
+                    size(
+                        AvailableSpace::Definite(fitted.width),
+                        AvailableSpace::Definite(fitted.height),
+                    ),
+                    window,
+                    cx,
+                );
+                SizedImagePaint::Loaded(el)
+            }
+            SizedImageLayout::Replacement(el) => {
+                let mut el = std::mem::replace(el, div().into_any_element());
+                el.prepaint(window, cx);
+                SizedImagePaint::Replacement(el)
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match prepaint {
+            SizedImagePaint::Loaded(el) | SizedImagePaint::Replacement(el) => {
+                el.paint(window, cx);
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum LinkTarget {
     External(Url),
@@ -1139,11 +1812,13 @@ mod render_cache_tests {
     #[::core::prelude::v1::test]
     fn prepared_markdown_reuses_references_and_normalized_source() {
         let text = "[参考][ref]\n\n[ref]: https://example.com\n\n<agent-embed src=\"file:///test.html\"></agent-embed>";
-        let (first, links) = prepare_markdown(text);
-        let (again, same_links) = prepare_markdown(text);
+        let (first, links, defs) = prepare_markdown(text);
+        let (again, same_links, same_defs) = prepare_markdown(text);
         assert!(Arc::ptr_eq(&links, &same_links));
+        assert!(Arc::ptr_eq(&defs, &same_defs));
         assert_eq!(first.as_ptr(), again.as_ptr());
         assert!(first.contains("~~~agent-embed"));
         assert_eq!(links["ref"].url.as_ref(), "https://example.com");
+        assert_eq!(defs["ref"].url.as_ref(), "https://example.com");
     }
 }

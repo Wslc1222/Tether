@@ -1139,3 +1139,770 @@ fn code_block_overflow_gutter_converges_without_oscillation_at_critical_width(
         }
     }
 }
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut check = Vec::with_capacity(4 + data.len());
+    check.extend_from_slice(kind);
+    check.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&check).to_be_bytes());
+}
+
+fn make_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let row_len = 1 + width as usize * 4;
+    let mut row = Vec::with_capacity(row_len);
+    row.push(0); // filter: None
+    for _ in 0..width {
+        row.extend_from_slice(&rgba);
+    }
+    let mut raw = Vec::with_capacity(row_len * height as usize);
+    for _ in 0..height {
+        raw.extend_from_slice(&row);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut chunks = raw.chunks(65535).peekable();
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        zlib.push(u8::from(is_last));
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn wait_for_images(visual: &mut VisualTestContext, cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    visual.update(|window, cx| {
+        begin_frame(window);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    visual.update(|window, cx| {
+        begin_frame(window);
+        window.draw(cx).clear(cx);
+    });
+}
+
+struct ImageMarkdownSample {
+    view: Entity<super::TetherWindow>,
+    source: String,
+    workspace: Option<std::path::PathBuf>,
+    width: gpui_kit::Pixels,
+}
+
+impl Render for ImageMarkdownSample {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        use gpui_kit::Styled;
+
+        let content = self.view.update(cx, |_, cx| {
+            super::TetherWindow::markdown(
+                "image-sample",
+                &self.source,
+                self.workspace.as_deref(),
+                &super::FileSource::Focus,
+                cx,
+            )
+        });
+        div().w(self.width).child(content)
+    }
+}
+
+#[test]
+fn data_image_urls_decode_variants_and_reuse_cached_arc() {
+    use gpui_kit::{ImageFormat, SharedUri};
+
+    let png_bytes = make_png(2, 2, [0x20, 0x80, 0xff, 0xff]);
+    let png_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    };
+    let png_url = format!("data:image/png;base64,{png_b64}");
+    let jpg_url = "data:image/jpg;base64,/9j/4A==";
+    let charset_png_url = format!("data:image/png;charset=utf-8;base64,{png_b64}");
+    let svg_url = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3C%2Fsvg%3E";
+    let svg_charset_url = "data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C%2Fsvg%3E";
+
+    let decoded_png = super::decode_data_image_url(&png_url).unwrap();
+    assert_eq!(decoded_png.format(), ImageFormat::Png);
+    assert_eq!(decoded_png.bytes(), png_bytes.as_slice());
+
+    let decoded_jpg = super::decode_data_image_url(jpg_url).unwrap();
+    assert_eq!(decoded_jpg.format(), ImageFormat::Jpeg);
+    assert_eq!(decoded_jpg.bytes(), b"\xff\xd8\xff\xe0");
+
+    let decoded_charset_png = super::decode_data_image_url(&charset_png_url).unwrap();
+    assert_eq!(decoded_charset_png.format(), ImageFormat::Png);
+    assert_eq!(decoded_charset_png.bytes(), png_bytes.as_slice());
+
+    let decoded_svg = super::decode_data_image_url(svg_url).unwrap();
+    assert_eq!(decoded_svg.format(), ImageFormat::Svg);
+    assert_eq!(
+        decoded_svg.bytes(),
+        br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#
+    );
+
+    let decoded_svg_charset = super::decode_data_image_url(svg_charset_url).unwrap();
+    assert_eq!(decoded_svg_charset.format(), ImageFormat::Svg);
+    assert_eq!(decoded_svg_charset.bytes(), b"<svg></svg>");
+
+    for invalid in [
+        "data:text/plain;base64,aGVsbG8=",
+        "data:image/png;base64,not*base64",
+        "data:image/png",
+        "data:image/png;base64,",
+        "data:image/svg+xml,",
+        "https://example.com/a.png",
+    ] {
+        assert!(super::decode_data_image_url(invalid).is_none(), "{invalid}");
+    }
+
+    let uri = SharedUri::from(png_url);
+    let first = super::cached_data_image(&uri).unwrap();
+    let second = super::cached_data_image(&uri).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+
+    let bad_uri = SharedUri::from("data:image/png;base64,***");
+    assert!(super::cached_data_image(&bad_uri).is_none());
+    assert!(super::cached_data_image(&bad_uri).is_none());
+}
+
+#[test]
+fn local_image_path_resolution_handles_all_supported_and_rejected_forms() {
+    use gpui_kit::{ImageSource, Resource, SharedUri};
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("ws");
+    let home = temp.path().join("home");
+    let abs_dir = temp.path().join("中文 目录");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&abs_dir).unwrap();
+
+    let spaced = abs_dir.join("角色 行走.png");
+    let literal_special = abs_dir.join("图 100%?#.png");
+    let literal_percent = abs_dir.join("100%.png");
+    let file_url = url::Url::from_file_path(&spaced).unwrap();
+
+    // 常见路径直接返回 Direct（无 UI 线程 fs I/O）。
+    assert_eq!(
+        super::resolve_local_image_path_with_home(spaced.to_str().unwrap(), None, Some(&home)),
+        Some(super::LocalImagePath::Direct(spaced.clone()))
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home(
+            literal_percent.to_str().unwrap(),
+            None,
+            Some(&home)
+        ),
+        Some(super::LocalImagePath::Direct(literal_percent.clone()))
+    );
+    // 含 %20 / ? / # 的路径生成字面与 URL 解码候选，由后台探针选择。
+    assert_eq!(
+        super::resolve_local_image_path_with_home(
+            literal_special.to_str().unwrap(),
+            None,
+            Some(&home)
+        ),
+        Some(super::LocalImagePath::Candidates(vec![
+            literal_special.clone(),
+            abs_dir.join("图 100%"),
+        ]))
+    );
+    let encoded_spaced = format!(
+        "{}/%E8%A7%92%E8%89%B2%20%E8%A1%8C%E8%B5%B0.png",
+        abs_dir.to_str().unwrap()
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home(&encoded_spaced, None, Some(&home)),
+        Some(super::LocalImagePath::Candidates(vec![
+            std::path::PathBuf::from(&encoded_spaced),
+            spaced.clone(),
+        ]))
+    );
+    // file:// URL（含 file:///、file://localhost、%20、中文、?query 和 #fragment）。
+    assert_eq!(
+        super::resolve_local_image_path_with_home(
+            &format!("{file_url}?v=1#top"),
+            None,
+            Some(&home)
+        ),
+        Some(super::LocalImagePath::Direct(spaced.clone()))
+    );
+    let localhost_url = format!(
+        "file://localhost{}",
+        file_url.as_str().strip_prefix("file://").unwrap()
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home(&localhost_url, None, Some(&home)),
+        Some(super::LocalImagePath::Direct(spaced.clone()))
+    );
+    // 工作区相对路径：./、../、dir/a.png。
+    assert_eq!(
+        super::resolve_local_image_path_with_home("./dir/a.png", Some(&workspace), Some(&home)),
+        Some(super::LocalImagePath::Direct(workspace.join("./dir/a.png")))
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home("../out.png", Some(&workspace), Some(&home)),
+        Some(super::LocalImagePath::Direct(workspace.join("../out.png")))
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home("dir/a.png", Some(&workspace), Some(&home)),
+        Some(super::LocalImagePath::Direct(workspace.join("dir/a.png")))
+    );
+    // 无 workspace 时禁止回退到进程当前目录。
+    assert_eq!(
+        super::resolve_local_image_path_with_home("./dir/a.png", None, Some(&home)),
+        None
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home("dir/a.png", None, Some(&home)),
+        None
+    );
+    // ~/ 家目录路径。
+    assert_eq!(
+        super::resolve_local_image_path_with_home("~/目录/图 1.png", None, Some(&home)),
+        Some(super::LocalImagePath::Direct(home.join("目录/图 1.png")))
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home("~/a.png", None, None),
+        None
+    );
+    assert_eq!(
+        super::resolve_local_image_path_with_home("~//etc/passwd", None, Some(&home)),
+        None
+    );
+    // 远程协议、协议相对、空串与远端 file:// 一律拒绝。
+    for rejected in [
+        "",
+        "   ",
+        "#anchor",
+        "?query=1",
+        "http://example.com/a.png",
+        "https://example.com/a.png",
+        "//example.com/a.png",
+        "ftp://example.com/a.png",
+        "javascript:alert(1)",
+        "file://remote/example.png",
+    ] {
+        assert_eq!(
+            super::resolve_local_image_path_with_home(rejected, Some(&workspace), Some(&home)),
+            None,
+            "{rejected}"
+        );
+    }
+
+    // markdown_image_source 对常见路径直接返回 Resource::Path，对远程 URL 返回 Custom 错误源而非 Resource::Uri。
+    match super::markdown_image_source(&SharedUri::from(spaced.to_string_lossy().into_owned()), None)
+    {
+        ImageSource::Resource(Resource::Path(path)) => assert_eq!(path.as_ref(), spaced.as_path()),
+        _ => panic!("预期返回 ImageSource::Resource(Resource::Path(...))"),
+    }
+    assert!(matches!(
+        super::markdown_image_source(&SharedUri::from("https://example.com/a.png"), None),
+        ImageSource::Custom(_)
+    ));
+}
+
+#[gpui_kit::test]
+fn markdown_standalone_images_preserve_sprite_size_and_scale_wide_and_tall_images(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let sprite = temp.path().join("sprite.png");
+    let wide = temp.path().join("wide.png");
+    let tall = temp.path().join("tall.png");
+    fs::write(&sprite, make_png(64, 64, [0x10, 0x90, 0x40, 0xff])).unwrap();
+    fs::write(&wide, make_png(1200, 600, [0x20, 0x60, 0xe0, 0xff])).unwrap();
+    fs::write(&tall, make_png(400, 2000, [0xd0, 0x40, 0x40, 0xff])).unwrap();
+
+    cx.update(gpui_kit::init);
+    let container_width = px(400.);
+
+    // 1. 小图 64x64 在 400px 容器内保持原始清晰尺寸，不被拉伸。
+    let handle = cx.open_window(size(px(500.), px(600.)), |window, cx| ImageMarkdownSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source: format!("![小图]({})", sprite.display()),
+        workspace: Some(temp.path().to_path_buf()),
+        width: container_width,
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_images(&mut visual, cx);
+    let sprite_bounds = visual.debug_bounds("markdown-image").expect("应渲染小图");
+    assert_eq!(sprite_bounds.size.width, px(64.));
+    assert_eq!(sprite_bounds.size.height, px(64.));
+
+    // 2. 宽图 1200x600 在 400px 容器内等比压缩为 400x200，无上下大片留白。
+    handle
+        .update(&mut visual, |sample, _, cx| {
+            sample.source = format!("![宽图]({})\n\n下方文字", wide.display());
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_images(&mut visual, cx);
+    let wide_bounds = visual.debug_bounds("markdown-image").expect("应渲染宽图");
+    assert_eq!(wide_bounds.size.width, px(400.));
+    assert_eq!(wide_bounds.size.height, px(200.));
+    let drawn = visual.update(|window, _| texts(window));
+    let below = drawn
+        .iter()
+        .find(|text| text.text() == "下方文字")
+        .expect("应绘制宽图下方文字");
+    assert!(
+        below.bounds().top() >= wide_bounds.bottom()
+            && below.bounds().top() < wide_bounds.bottom() + px(24.),
+        "下方文字应紧跟 200px 高宽图，避免原图 600px 高度留白: image={wide_bounds:?}, below={:?}",
+        below.bounds()
+    );
+
+    // 3. 超长图 400x2000 在 400px 容器内受最大高度约束并等比缩放为 96x480。
+    handle
+        .update(&mut visual, |sample, _, cx| {
+            sample.source = format!("![长图]({})", tall.display());
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_images(&mut visual, cx);
+    let tall_bounds = visual.debug_bounds("markdown-image").expect("应渲染长图");
+    assert_eq!(tall_bounds.size.height, super::MARKDOWN_IMAGE_MAX_HEIGHT);
+    assert_eq!(tall_bounds.size.width, px(96.));
+
+    // 4. 对比 gpui-base 默认 TextView::markdown 渲染 1200x600 宽图（无 standalone-image 扩展）的实测高度。
+    // gpui-base 0.13.0 + gpui-pre 0.3.16 已通过 aspect_ratio 等比缩放到 400x200，无 600px 留白。
+    struct RawImageSample {
+        source: String,
+        path: std::path::PathBuf,
+    }
+    impl Render for RawImageSample {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::Styled;
+            let path = self.path.clone();
+            div().w(px(400.)).child(
+                TextView::markdown("raw-wide", self.source.clone()).image_source(move |_| {
+                    gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(
+                        std::sync::Arc::from(path.clone()),
+                    ))
+                }),
+            )
+        }
+    }
+    let raw_handle = cx.open_window(size(px(500.), px(900.)), |_, _| RawImageSample {
+        source: format!("![宽图]({})\n\n下方文字", wide.display()),
+        path: wide.clone(),
+    });
+    let mut raw_visual = VisualTestContext::from_window(raw_handle.into(), cx);
+    wait_for_images(&mut raw_visual, cx);
+    let raw_texts = raw_visual.update(|window, _| texts(window));
+    let raw_below = raw_texts
+        .iter()
+        .find(|text| text.text() == "下方文字")
+        .expect("默认渲染应绘制下方文字");
+    assert!(
+        raw_below.bounds().top() >= px(200.) && raw_below.bounds().top() < px(240.),
+        "gpui-base 0.13.0 默认渲染 1200x600 宽图实测下方文字 top={:?}",
+        raw_below.bounds().top()
+    );
+}
+
+#[gpui_kit::test]
+fn markdown_renders_local_data_ref_and_table_images_and_opens_on_click(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("工作区");
+    let sub = workspace.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let spaced = sub.join("人物 走路.png");
+    let special = sub.join("特殊%?#.png");
+    let dir_path = sub.join("folder");
+    fs::create_dir(&dir_path).unwrap();
+    let png = make_png(48, 32, [0x33, 0xaa, 0xee, 0xff]);
+    fs::write(&spaced, &png).unwrap();
+    fs::write(&special, &png).unwrap();
+    let file_url = url::Url::from_file_path(&spaced).unwrap();
+    let encoded_spaced = spaced
+        .to_string_lossy()
+        .replace(' ', "%20");
+    let data_url = {
+        use base64::Engine as _;
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        )
+    };
+    let wide_headers = ["图1", "图2", "图3", "图4", "图5"].join(" | ");
+    let wide_delim = ["---"; 5].join(" | ");
+    let wide_row = format!(
+        "![w1](<{}>) | ![w2][refimg] | c3 | c4 | c5",
+        spaced.display()
+    );
+
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(640.), px(900.)), |window, cx| ImageMarkdownSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source: format!(
+            "![绝对](<{}>)\n\n\
+             ![编码]({encoded_spaced})\n\n\
+             ![特殊](<{}>)\n\n\
+             ![文件URL]({file_url}?v=1#top)\n\n\
+             ![相对](<./sub/人物 走路.png>)\n\n\
+             ![内嵌]({data_url})\n\n\
+             ![引用][refimg]\n\n\
+             前文 ![混排](<{}>) 后文\n\n\
+             | 项 | 图 |\n| --- | --- |\n| 普通表 | ![t1][refimg] |\n\n\
+             | {wide_headers} |\n| {wide_delim} |\n| {wide_row} |\n\n\
+             [refimg]: <{}>",
+            spaced.display(),
+            special.display(),
+            spaced.display(),
+            spaced.display(),
+        ),
+        workspace: Some(workspace.clone()),
+        width: px(560.),
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_images(&mut visual, cx);
+    assert!(
+        visual.debug_bounds("markdown-broken-image").is_none(),
+        "有效本地/data/引用图片不应降级为 BrokenImage"
+    );
+    let drawn = visual.update(|window, _| texts(window));
+    for alt in ["混排", "t1", "w1", "w2"] {
+        assert!(
+            !drawn.iter().any(|text| text.text() == alt),
+            "内联/表格图片不应退化为 BrokenImage alt 文本: {alt}"
+        );
+    }
+    let first_image = visual.debug_bounds("markdown-image").expect("应渲染独立图片");
+    visual.simulate_click(first_image.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.opened_path().as_deref(), Some(spaced.as_path()));
+
+    // 无 workspace 时相对路径、缺失文件、目录与远程 https URL 均安全降级为 BrokenImage。
+    handle
+        .update(&mut visual, |sample, _, cx| {
+            sample.workspace = None;
+            sample.source = format!(
+                "![相对无工作区](<./sub/人物 走路.png>)\n\n\
+                 ![缺失](<{}>)\n\n\
+                 ![目录](<{}>)\n\n\
+                 ![远程](https://example.com/blocked.png)",
+                workspace.join("missing.png").display(),
+                dir_path.display(),
+            );
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_images(&mut visual, cx);
+    assert!(visual.debug_bounds("markdown-image").is_none());
+    assert!(visual.debug_bounds("markdown-broken-image").is_some());
+
+    // 带链接的独立图片点击走 link_open，不走本地预览。
+    handle
+        .update(&mut visual, |sample, _, cx| {
+            sample.workspace = Some(workspace.clone());
+            sample.source = format!("[![外链图片](<{}>)](https://example.com/target)", spaced.display());
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_images(&mut visual, cx);
+    let linked = visual.debug_bounds("markdown-image").expect("应渲染带链接图片");
+    visual.simulate_click(linked.center(), Default::default());
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/target")
+    );
+}
+
+#[gpui_kit::test]
+fn markdown_wide_table_and_normal_table_render_images_without_broken_fallback(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    // 加强断言：表格真实渲染 64x56 图片，行高至少容纳图片高度（而非 ~20px 单行 BrokenImage）。
+    let img_path = temp.path().join("cell.png");
+    fs::write(&img_path, make_png(64, 56, [0xff, 0x80, 0x20, 0xff])).unwrap();
+    let source = format!(
+        "| 列A | 图 |\n| --- | --- |\n| 普通 | ![normal-cell-alt]({0}) |\n\n\
+         普通表下方\n\n\
+         | C1 | C2 | C3 | C4 | C5 |\n| --- | --- | --- | --- | --- |\n| ![wide-cell-alt]({0}) | ![ref-cell-alt][cell] | v3 | v4 | v5 |\n\n\
+         宽表下方\n\n\
+         [cell]: <{0}>",
+        img_path.display()
+    );
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(720.), px(520.)), |window, cx| ImageMarkdownSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source,
+        workspace: Some(temp.path().to_path_buf()),
+        width: px(640.),
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_images(&mut visual, cx);
+    assert!(visual.debug_bounds("markdown-broken-image").is_none());
+    let drawn = visual.update(|window, _| texts(window));
+    let normal_header = drawn
+        .iter()
+        .find(|text| text.text() == "列A" && text.visible())
+        .expect("应绘制普通表表头");
+    let after_normal = drawn
+        .iter()
+        .find(|text| text.text() == "普通表下方" && text.visible())
+        .expect("应绘制普通表下方锚点");
+    let normal_height = after_normal.bounds().top() - normal_header.bounds().bottom();
+    assert!(
+        normal_height >= px(56.),
+        "普通表应按真实 56px 图片高度展开（而非单行 BrokenImage），实测={normal_height:?}"
+    );
+    let wide_header = drawn
+        .iter()
+        .find(|text| text.text() == "C1" && text.visible())
+        .expect("应绘制宽表表头");
+    let after_wide = drawn
+        .iter()
+        .find(|text| text.text() == "宽表下方" && text.visible())
+        .expect("应绘制宽表下方锚点");
+    let wide_height = after_wide.bounds().top() - wide_header.bounds().bottom();
+    assert!(
+        wide_height >= px(56.),
+        "宽表应按真实 56px 图片高度展开（而非单行 BrokenImage），实测={wide_height:?}"
+    );
+    assert!(drawn.iter().any(|text| text.text() == "普通" && text.visible()));
+    assert!(drawn.iter().any(|text| text.text() == "v3" && text.visible()));
+    for alt in ["normal-cell-alt", "wide-cell-alt", "ref-cell-alt"] {
+        assert!(
+            !drawn.iter().any(|text| text.text() == alt),
+            "表格图片不应退化为 BrokenImage alt 文本: {alt}"
+        );
+    }
+}
+
+fn push_lzw_solid_codes(color: u8, pixel_count: usize) -> Vec<u8> {
+    let mut codes = Vec::with_capacity(pixel_count * 2 + 4);
+    let mut emitted = 0;
+    while emitted < pixel_count {
+        codes.push(4); // Clear code (min_code_size = 2)
+        let batch = (pixel_count - emitted).min(2);
+        for _ in 0..batch {
+            codes.push(color);
+        }
+        emitted += batch;
+    }
+    codes.push(5); // EOI code
+
+    let mut bytes = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for code in codes {
+        acc |= u32::from(code) << bits;
+        bits += 3;
+        while bits >= 8 {
+            bytes.push((acc & 0xff) as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    if bits > 0 {
+        bytes.push((acc & 0xff) as u8);
+    }
+    bytes
+}
+
+fn make_two_frame_gif(width: u16, height: u16, delay_cs: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.push(0x90); // Global color table flag + 2 colors (size = 2^(0+1))
+    out.push(0); // bg color index
+    out.push(0); // pixel aspect ratio
+    // Global color table: 0 = teal, 1 = orange
+    out.extend_from_slice(&[0x10, 0x99, 0x88, 0xf2, 0x70, 0x43]);
+    // Netscape 2.0 application extension (loop forever)
+    out.extend_from_slice(&[0x21, 0xff, 0x0b]);
+    out.extend_from_slice(b"NETSCAPE2.0");
+    out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+
+    let pixels = width as usize * height as usize;
+    for color in [0u8, 1u8] {
+        // Graphic Control Extension
+        out.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00]);
+        out.extend_from_slice(&delay_cs.to_le_bytes());
+        out.extend_from_slice(&[0x00, 0x00]);
+        // Image Descriptor
+        out.push(0x2c);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.push(0x00);
+        // LZW data
+        out.push(2); // min code size
+        let lzw = push_lzw_solid_codes(color, pixels);
+        for chunk in lzw.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00);
+    }
+    out.push(0x3b); // Trailer
+    out
+}
+
+#[gpui_kit::test]
+fn markdown_standalone_svg_and_png_use_logical_size(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let svg_path = temp.path().join("badge.svg");
+    let png_path = temp.path().join("sprite.png");
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#ffd60a"/><circle cx="32" cy="32" r="22" fill="#0000ff"/></svg>"##;
+    fs::write(&svg_path, svg).unwrap();
+    fs::write(&png_path, make_png(64, 64, [0x10, 0x99, 0x88, 0xff])).unwrap();
+
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(500.), px(400.)), |window, cx| ImageMarkdownSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source: format!("![矢量]({})", svg_path.display()),
+        workspace: Some(temp.path().to_path_buf()),
+        width: px(400.),
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_images(&mut visual, cx);
+    let svg_bounds = visual.debug_bounds("markdown-image").expect("应渲染 SVG");
+    assert_eq!(svg_bounds.size.width, px(64.));
+    assert_eq!(svg_bounds.size.height, px(64.));
+
+    // data:image/svg+xml 同样保持逻辑尺寸 64x64。
+    let encoded_svg = svg
+        .replace('%', "%25")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace(' ', "%20")
+        .replace('"', "%22")
+        .replace('#', "%23");
+    handle
+        .update(&mut visual, |sample, _, cx| {
+            sample.source = format!("![内嵌矢量](data:image/svg+xml,{encoded_svg})");
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_images(&mut visual, cx);
+    let data_svg_bounds = visual
+        .debug_bounds("markdown-image")
+        .expect("应渲染 data SVG");
+    assert_eq!(data_svg_bounds.size.width, px(64.));
+    assert_eq!(data_svg_bounds.size.height, px(64.));
+
+    // 普通 64x64 PNG 不得被误缩放。
+    handle
+        .update(&mut visual, |sample, _, cx| {
+            sample.source = format!("![位图]({})", png_path.display());
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_images(&mut visual, cx);
+    let png_bounds = visual.debug_bounds("markdown-image").expect("应渲染 PNG");
+    assert_eq!(png_bounds.size.width, px(64.));
+    assert_eq!(png_bounds.size.height, px(64.));
+}
+
+#[gpui_kit::test]
+fn markdown_standalone_animated_gif_advances_frames(cx: &mut TestAppContext) {
+    use gpui_kit::{ImageAssetLoader, Resource};
+
+    let temp = tempfile::tempdir().unwrap();
+    let gif_path = temp.path().join("anim.gif");
+    fs::write(&gif_path, make_two_frame_gif(32, 32, 2)).unwrap(); // 20ms per frame
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let handle = cx.open_window(size(px(480.), px(320.)), |window, cx| ImageMarkdownSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source: format!("![动图]({})", gif_path.display()),
+        workspace: Some(temp.path().to_path_buf()),
+        width: px(400.),
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_images(&mut visual, cx);
+
+    let bounds = visual.debug_bounds("markdown-image").expect("应渲染 GIF");
+    assert_eq!(bounds.size.width, px(32.));
+    assert_eq!(bounds.size.height, px(32.));
+
+    let resource = Resource::Path(Arc::from(gif_path.clone()));
+    let (image_id, active, delay0) = visual.update(|window, cx| {
+        let rendered = window
+            .get_asset::<ImageAssetLoader>(&resource, cx)
+            .expect("GIF 应已加载")
+            .expect("GIF 解码应成功");
+        assert_eq!(rendered.frame_count(), 2);
+        (rendered.id, window.is_window_active(), std::time::Duration::from(rendered.delay(0)))
+    });
+    assert!(
+        visual.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)),
+        "首帧应已进入图集"
+    );
+    assert!(
+        !visual.update(|window, _| window.has_image_frame_atlas_entry(image_id, 1)),
+        "初始绘制时不应直接跳过首帧绘制第二帧"
+    );
+
+    std::thread::sleep(delay0 + std::time::Duration::from_millis(30));
+    visual.update(|window, cx| {
+        begin_frame(window);
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        visual.update(|window, _| window.has_image_frame_atlas_entry(image_id, 1)),
+        "等待帧间隔并重绘后，独立 GIF 应推进到第 2 帧（active={active}, delay0={delay0:?}）"
+    );
+}
