@@ -183,7 +183,7 @@ class LanRoutingTest {
         val frames = Channel<RelayFrame>(Channel.RENDEZVOUS)
         val dispatched = mutableListOf<RelayFrame>()
         val reader = async {
-            while (true) dispatched.add(old.nextFrame(frames) ?: break)
+            while (true) dispatched.add(old.nextFrame(frames) { it } ?: break)
         }
         runCurrent()
         // 零缓冲通道发送成功证明响应已交给旧读协程，测试调度器尚未恢复它。
@@ -219,7 +219,7 @@ class LanRoutingTest {
         val frames = Channel<RelayFrame>()
         old.beginDrain()
         frames.close(java.io.IOException("中继已断开"))
-        assertNull(old.nextFrame(frames))
+        assertNull(old.nextFrame(frames) { it })
         old.awaitDrain()
         assertTrue(pending.isCancelled)
         assertEquals(0L, currentTime)

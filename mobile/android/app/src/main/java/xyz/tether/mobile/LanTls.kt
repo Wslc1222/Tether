@@ -13,7 +13,7 @@ import javax.net.ssl.X509TrustManager
 import okhttp3.OkHttpClient
 import okio.ByteString.Companion.toByteString
 
-internal const val LAN_CONNECT_MS = 1_500L
+internal const val LAN_CONNECT_MS = 2_500L
 internal val fingerprintPrefix = Regex("[a-f0-9]{16}")
 internal const val PIN_WARNING = "局域网证书指纹不匹配，已阻止直连。请在 Mac 上核实主机身份。"
 

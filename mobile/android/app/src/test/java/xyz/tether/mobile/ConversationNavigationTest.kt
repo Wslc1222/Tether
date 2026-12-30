@@ -108,8 +108,8 @@ class ConversationNavigationTest {
     }
 
     @Test
-    fun currentHostOffersRetryOnlyWhenConnectionIsDown() {
-        assertEquals(setOf(ConnectionPhase.ERROR, ConnectionPhase.DISCONNECTED, ConnectionPhase.HOST_OFFLINE),
+    fun currentHostOffersManualRetryUntilConnected() {
+        assertEquals(ConnectionPhase.entries.toSet() - ConnectionPhase.CONNECTED,
             ConnectionPhase.entries.filter { it.canReconnect }.toSet())
     }
 

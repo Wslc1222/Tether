@@ -62,6 +62,8 @@ data class SessionState(
     val streamId: String? = null,
     val recentCompletions: List<RecentCompletion> = emptyList(),
     val snapshotGeneration: Long = 0,
+    // 刷新中断后，即使重连游标没变也必须使用认证随附的新快照。
+    val snapshotInvalidated: Boolean = false,
     val workspaces: List<Workspace> = emptyList(),
     val workspaceGroups: List<WorkspaceGroup> = emptyList(),
     val sessions: Map<String, Session> = emptyMap(),
@@ -170,7 +172,7 @@ object SessionReducer {
 
     fun authenticate(current: SessionState, auth: AppFrame.Ok, sinceSeq: Long): SessionState {
         val sameStream = auth.streamId != null && current.streamId != null && auth.streamId == current.streamId
-        if (!sameStream || current.latestSeq != sinceSeq || auth.latestSeq < sinceSeq) {
+        if (current.snapshotInvalidated || !sameStream || current.latestSeq != sinceSeq || auth.latestSeq < sinceSeq) {
             return replaceSnapshot(current, auth.snapshot, auth.latestSeq, auth.streamId)
         }
         val recovered = if (auth.latestSeq == sinceSeq) current else {

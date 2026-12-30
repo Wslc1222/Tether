@@ -193,7 +193,7 @@ class MainActivity : ComponentActivity() {
             page = destination
         }
 
-        val onReconnect = hosts.firstOrNull { it.key == hostKey }?.let { host -> { app.connect(host) } }
+        val onReconnect = hosts.firstOrNull { it.key == hostKey }?.let { host -> { app.connect(host, force = true) } }
         LaunchedEffect(hostsLoaded, conversations.sessionTarget) {
             if (!hostsLoaded) return@LaunchedEffect
             val target = conversations.sessionTarget
@@ -203,14 +203,14 @@ class MainActivity : ComponentActivity() {
                 if (host == null) {
                     onError("此通知对应的主机已移除，请重新配对。")
                 } else {
-                    app.connect(host)
+                    app.connect(host, force = false)
                     selectionHost = host.key
                     detailId = target.sessionId
                     resolvedTarget = false
                     navigate(TopTab.Chat)
                 }
             } else if (endpoint.state.value.hostKey == null && !picker && pairingLink == null) {
-                hosts.firstOrNull { it.key == app.selectedHostKey }?.let(app::connect)
+                hosts.firstOrNull { it.key == app.selectedHostKey }?.let { app.connect(it, force = false) }
             }
         }
 
@@ -285,7 +285,7 @@ class MainActivity : ComponentActivity() {
                         onPairingRead = { picker = true; pairingLink = null },
                         onConnect = { host ->
                             pane.clear()
-                            app.connect(host)
+                            app.connect(host, force = false)
                             navigate(TopTab.Chat)
                         },
                         onError = onError,

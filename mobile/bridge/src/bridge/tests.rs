@@ -18,10 +18,17 @@ fn fixture() -> Bridge {
     bridge
 }
 
-fn phone(b: &mut Bridge, id: u64) -> mpsc::Receiver<Value> {
-    let (outgoing, rx) = mpsc::channel(16);
+struct Phone(mpsc::Receiver<lan::Queued>);
+impl Phone {
+    fn try_recv(&mut self) -> Result<Value, mpsc::error::TryRecvError> {
+        Ok(serde_json::from_str(&self.0.try_recv()?.text).unwrap())
+    }
+}
+
+fn phone(b: &mut Bridge, id: u64) -> Phone {
+    let (outgoing, rx) = lan::Outgoing::channel();
     b.relay_event(relay::Event::LanReady { id, outgoing });
-    rx
+    Phone(rx)
 }
 
 fn request(b: &mut Bridge, conn: u64, id: &str) {
@@ -305,6 +312,8 @@ fn tls_only_config_and_no_pin_in_hello() {
                 since_seq: 0,
                 stream_id: None,
                 supports_bots: true,
+                snapshot_sync: false,
+                started: Instant::now(),
                 mode: SnapshotMode::default(),
             });
             let frame = if direct {
@@ -447,7 +456,11 @@ fn revoke_invalidates_both_transports_and_waiting_hello_and_card() {
     b.ui_action("confirm_revoke:pixel");
     assert!(finish_write(&mut b, true).is_empty());
     assert!(b.surfaces.is_empty() && b.snapshot_waiters.is_empty() && b.local.requests.is_empty());
-    for rx in [&mut relay, &mut lan, &mut hello] {
+    assert_eq!(
+        relay.try_recv().unwrap()["payload"]["code"],
+        "invalid_device_token"
+    );
+    for rx in [&mut lan, &mut hello] {
         assert_eq!(
             rx.try_recv().unwrap()["payload"]["code"],
             "invalid_device_token"
@@ -741,4 +754,331 @@ fn sas_preempts_open_pairing_view_and_patches_match_visible_slots() {
         if event == "ui.render_patch" && params["slot"] == "settings_section" && params["key"] == "pair-expiry")));
     assert!(!b.outbox.iter().any(|f| matches!(f, Frame::Event { event, params }
         if event == "ui.render_patch" && params["slot"] == "popover" && params["key"] == "pair-expiry")));
+}
+
+fn hello(b: &mut Bridge, conn: u64, sync: bool) {
+    let capabilities = if sync {
+        json!(["bots", "snapshot_sync"])
+    } else {
+        json!(["bots"])
+    };
+    b.mobile_frame(b.target(ConnKey::Lan(conn)), json!({
+        "type":"auth.hello","device_id":"pixel","device_token":"original","capabilities":capabilities
+    }));
+}
+
+fn finish_queries(b: &mut Bridge, failed: Option<&str>, plugins: Value) {
+    let calls: Vec<_> = b
+        .pending
+        .iter()
+        .filter_map(|(id, (_, call))| {
+            if let Call::Snapshot { method, .. } = call {
+                Some((*id, *method))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(calls.len(), QUERIES.len());
+    for (id, method) in calls {
+        let value = match method {
+            "bots.list" => json!({"bots":[],"statuses":[]}),
+            "plugins.list" => json!({"plugins":plugins}),
+            "core.get_permission_mode" => json!("read_only"),
+            _ => json!({}),
+        };
+        b.host_frame(Frame::Response {
+            id: Id::String(format!("mobile-bridge-{id}")),
+            ok: failed != Some(method),
+            result: Some(value),
+            error: None,
+        });
+    }
+}
+
+#[test]
+fn warm_hello_does_not_wait_for_refresh_and_only_real_changes_invalidate() {
+    let mut b = fixture();
+    b.refresh_snapshot(None);
+    finish_queries(&mut b, None, json!([]));
+    let mut current = phone(&mut b, 1);
+    let mut legacy = phone(&mut b, 2);
+    b.refresh_snapshot(None);
+    hello(&mut b, 1, true);
+    hello(&mut b, 2, false);
+    for rx in [&mut current, &mut legacy] {
+        assert_eq!(rx.try_recv().unwrap()["payload"]["type"], "auth.ok");
+    }
+    assert_eq!(b.snapshot_queries, 6);
+    finish_queries(&mut b, None, json!([]));
+    assert!(current.try_recv().is_err());
+    for plugins in [
+        json!([{"id":"p"}]),
+        json!([{"id":"p","enabled":true}]),
+        json!([]),
+    ] {
+        b.refresh_snapshot(None);
+        finish_queries(&mut b, None, plugins.clone());
+        assert_eq!(
+            current.try_recv().unwrap()["payload"]["event"],
+            "mobile.snapshot_invalidated"
+        );
+        assert!(current.try_recv().is_err() && legacy.try_recv().is_err());
+        assert_eq!(b.snapshot.value(SnapshotMode::Full)["plugins"], plugins);
+    }
+    assert_eq!(b.feed.latest(), 0);
+}
+
+#[test]
+fn cold_fallback_retries_then_converges_without_overwriting_live_changes() {
+    let mut b = fixture();
+    let mut current = phone(&mut b, 1);
+    let mut legacy = phone(&mut b, 2);
+    hello(&mut b, 1, true);
+    hello(&mut b, 2, false);
+    let old_stream = b.feed.stream_id().to_owned();
+    b.host_event(
+        "core.approval_updated".into(),
+        json!({"session_id":"s","approval":{"session_id":"s","id":"first"}}),
+    );
+    b.host_event(
+        "core.permission_mode_updated".into(),
+        json!({"mode":"auto_execute"}),
+    );
+    b.tick();
+    assert!(current.try_recv().is_err() && legacy.try_recv().is_err());
+    for reply in &mut b.snapshot_waiters {
+        if let SnapshotReply::Hello { started, .. } = reply {
+            *started -= Duration::from_secs(3);
+        }
+    }
+    b.tick();
+    let auth = current.try_recv().unwrap();
+    assert_eq!(auth["payload"]["type"], "auth.ok");
+    assert_eq!(
+        auth["payload"]["snapshot"]["pending_approvals"][0]["id"],
+        "first"
+    );
+    assert!(legacy.try_recv().is_err());
+    finish_queries(&mut b, Some("plugins.list"), json!([]));
+    assert!(!b.snapshot_complete && b.snapshot_retry.is_some());
+    assert_eq!(b.feed.stream_id(), old_stream);
+    assert!(current.try_recv().is_err() && legacy.try_recv().is_err());
+    b.snapshot_retry = Some(Instant::now());
+    b.tick();
+    b.host_event(
+        "core.approval_updated".into(),
+        json!({"session_id":"s","approval":{"session_id":"s","id":"latest"}}),
+    );
+    b.host_event(
+        "core.permission_mode_updated".into(),
+        json!({"mode":"full_access"}),
+    );
+    for seq in 4..=6 {
+        assert_eq!(current.try_recv().unwrap()["payload"]["seq"], seq);
+    }
+    finish_queries(&mut b, None, json!([]));
+    assert!(b.snapshot_complete);
+    assert_ne!(b.feed.stream_id(), old_stream);
+    assert_eq!(b.feed.latest(), 6);
+    assert_eq!(
+        current.try_recv().unwrap()["payload"],
+        json!({"type":"event","seq":0,"event":"mobile.snapshot_invalidated","data":{}})
+    );
+    let auth = legacy.try_recv().unwrap();
+    assert_eq!(auth["payload"]["type"], "auth.ok");
+    assert_eq!(
+        auth["payload"]["snapshot"]["pending_approvals"][0]["id"],
+        "latest"
+    );
+    assert_eq!(
+        auth["payload"]["snapshot"]["permission_mode"],
+        "full_access"
+    );
+    assert_eq!(auth["payload"]["stream_id"], b.feed.stream_id());
+    b.tick();
+    assert!(current.try_recv().is_err() && legacy.try_recv().is_err());
+}
+
+#[test]
+fn expired_legacy_hello_rotates_stream_even_if_client_disconnected() {
+    let mut b = fixture();
+    let mut rx = phone(&mut b, 1);
+    hello(&mut b, 1, false);
+    let SnapshotReply::Hello { started, .. } = &mut b.snapshot_waiters[0] else {
+        panic!()
+    };
+    *started -= Duration::from_secs(8);
+    b.tick();
+    let auth = rx.try_recv().unwrap();
+    assert_eq!(auth["payload"]["type"], "auth.ok");
+    b.connection_closed(&ConnKey::Lan(1));
+    for (deadline, _) in b.pending.values_mut() {
+        *deadline = Instant::now();
+    }
+    b.tick();
+    assert!(!b.snapshot_complete && b.snapshot_retry.is_some());
+    b.snapshot_retry = Some(Instant::now());
+    b.tick();
+    finish_queries(&mut b, None, json!([]));
+    assert_ne!(auth["payload"]["stream_id"], b.feed.stream_id());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn replaced_closed_and_repaired_hellos_never_receive_late_success() {
+    let mut b = fixture();
+    let mut current = phone(&mut b, 1);
+    let mut closed = phone(&mut b, 2);
+    hello(&mut b, 1, true);
+    hello(&mut b, 1, false);
+    hello(&mut b, 2, true);
+    b.connection_closed(&ConnKey::Lan(2));
+    assert_eq!(b.snapshot_waiters.len(), 1);
+    finish_queries(&mut b, None, json!([]));
+    assert_eq!(current.try_recv().unwrap()["payload"]["type"], "auth.ok");
+    assert!(!b.surfaces[&ConnKey::Lan(1)].snapshot_sync);
+    assert!(current.try_recv().is_err() && closed.try_recv().is_err());
+
+    b.snapshot_complete = false;
+    hello(&mut b, 1, true);
+    let mut new = phone(&mut b, 3);
+    request(&mut b, 3, "pixel");
+    new.try_recv().unwrap();
+    b.ui_action("lan_allow:lan-req-1");
+    finish_write(&mut b, true);
+    assert_eq!(
+        current.try_recv().unwrap()["payload"]["code"],
+        "invalid_device_token"
+    );
+    assert!(b.snapshot_waiters.is_empty());
+    finish_queries(&mut b, None, json!([]));
+    assert!(current.try_recv().is_err());
+}
+
+#[test]
+fn full_pairing_queue_rolls_back_without_revoking_old_token() {
+    let mut b = fixture();
+    let _rx = phone(&mut b, 1);
+    request(&mut b, 1, "pixel");
+    b.ui_action("lan_allow:lan-req-1");
+    let target = b.target(ConnKey::Lan(1));
+    for _ in 1..lan::LAN_OUTGOING_CAPACITY {
+        assert!(b.forward(&target, json!({})));
+    }
+    finish_write(&mut b, true);
+    assert!(b.valid_device_token("pixel", "original"));
+    assert!(!b.connected(&target));
+    assert_eq!(finish_write(&mut b, true)[0].token, "original");
+    assert!(b.writes.is_empty());
+}
+
+#[test]
+fn ordered_summary_overflow_closes_link_and_keeps_replay_contiguous() {
+    let mut b = fixture();
+    let mut rx = phone(&mut b, 1);
+    let key = ConnKey::Lan(1);
+    b.authenticate_surface(key.clone(), "pixel".into(), true);
+    let target = b.target(key);
+    for _ in 0..lan::LAN_OUTGOING_CAPACITY {
+        b.publish_event("mobile.summary_updated".into(), json!({}));
+    }
+    let next = b.feed.push("mobile.summary_updated".into(), json!({}));
+    let frame = json!(next);
+    assert!(!b.forward(&target, frame.clone()));
+    assert!(!b.is_authenticated(&target) && !b.connected(&target));
+    for seq in 1..=lan::LAN_OUTGOING_CAPACITY {
+        assert_eq!(rx.try_recv().unwrap()["payload"]["seq"], seq);
+    }
+    assert_eq!(
+        json!(b.feed.missed(lan::LAN_OUTGOING_CAPACITY as u64, None)),
+        json!([frame])
+    );
+}
+
+#[test]
+fn failed_refresh_keeps_complete_baseline_and_rpc_reports_unavailable() {
+    let mut b = fixture();
+    let mut rx = phone(&mut b, 1);
+    hello(&mut b, 1, true);
+    finish_queries(&mut b, None, json!([{"id":"before"}]));
+    rx.try_recv().unwrap();
+    let key = ConnKey::Lan(1);
+    b.mobile_rpc(
+        b.target(key.clone()),
+        Id::Number(1),
+        "mobile.get_snapshot".into(),
+        json!({}),
+    );
+    finish_queries(&mut b, Some("core.get_permission_mode"), json!([]));
+    assert!(!b.snapshot_complete);
+    assert_eq!(
+        rx.try_recv().unwrap()["payload"]["error"]["code"],
+        "unavailable"
+    );
+    assert_eq!(
+        b.snapshot.value(SnapshotMode::Full)["plugins"][0]["id"],
+        "before"
+    );
+    b.snapshot_retry = Some(Instant::now());
+    b.tick();
+    finish_queries(&mut b, None, json!([]));
+    assert_eq!(
+        rx.try_recv().unwrap()["payload"]["event"],
+        "mobile.snapshot_invalidated"
+    );
+    b.mobile_rpc(
+        b.target(key),
+        Id::Number(2),
+        "mobile.get_snapshot".into(),
+        json!({}),
+    );
+    finish_queries(&mut b, None, json!([]));
+    let rpc = rx.try_recv().unwrap();
+    assert_eq!(rpc["payload"]["result"]["plugins"], json!([]));
+    assert_eq!(rpc["payload"]["result"]["stream_id"], b.feed.stream_id());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn stale_queries_cannot_restore_deleted_approvals_or_plugins() {
+    let mut b = fixture();
+    let after = b.feed.latest();
+    b.host_event("core.session_deleted".into(), json!({"session_id":"s"}));
+    b.host_event(
+        "plugins.changed".into(),
+        json!({"change":"removed","plugin_id":"p","plugin":{"id":"p"}}),
+    );
+    b.merge_query(
+        "core.list_pending_approvals",
+        json!({"s":{"session_id":"s"}}),
+        after,
+    );
+    b.merge_query("plugins.list", json!({"plugins":[{"id":"p"}]}), after);
+    let snapshot = b.snapshot.value(SnapshotMode::Full);
+    assert_eq!(snapshot["pending_approvals"], json!([]));
+    assert_eq!(snapshot["plugins"], json!([]));
+    b.host_event(
+        "core.approval_updated".into(),
+        json!({"session_id":"s","approval":{"session_id":"s","id":"new"}}),
+    );
+    b.merge_query("core.all_session_usages", json!({}), after);
+    assert_eq!(
+        b.snapshot.value(SnapshotMode::Full)["pending_approvals"][0]["id"],
+        "new"
+    );
+}
+
+#[test]
+fn full_hello_queue_never_installs_authenticated_surface() {
+    let mut b = fixture();
+    let _rx = phone(&mut b, 1);
+    let target = b.target(ConnKey::Lan(1));
+    for _ in 0..lan::LAN_OUTGOING_CAPACITY {
+        assert!(b.forward(&target, json!({})));
+    }
+    hello(&mut b, 1, true);
+    finish_queries(&mut b, None, json!([]));
+    assert!(!b.connected(&target));
+    assert!(b.authenticated.is_empty() && b.surfaces.is_empty());
 }

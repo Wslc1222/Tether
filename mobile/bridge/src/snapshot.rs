@@ -139,30 +139,28 @@ impl Snapshot {
         *self = snapshot;
     }
 
-    pub(crate) fn affected_query(event: &str) -> Option<&'static str> {
-        match event {
-            "core.usage_updated" | "core.session_deleted" | "core.workspace_changed" => {
-                Some("core.all_session_usages")
+    pub(crate) fn replay_query_event(&mut self, method: &str, event: &str, params: &Value) {
+        // 仅重放当前查询覆盖的字段，不能回退其他查询已经处理的后续事件。
+        match (method, event) {
+            (
+                "core.list_pending_approvals" | "core.list_pending_questions",
+                "core.session_deleted",
+            ) => {
+                if let Some(id) = params["session_id"].as_str() {
+                    let pending = if method == "core.list_pending_approvals" {
+                        &mut self.pending_approvals
+                    } else {
+                        &mut self.pending_questions
+                    };
+                    replace_entry(pending, "session_id", id, &Value::Null);
+                }
             }
-            "core.question_updated" => Some("core.list_pending_questions"),
-            "core.approval_updated" => Some("core.list_pending_approvals"),
-            "core.permission_mode_updated" => Some("core.get_permission_mode"),
-            "plugins.changed" => Some("plugins.list"),
-            "bots.status_changed" => Some("bots.list"),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn replay_query_event(&mut self, event: &str, params: &Value) {
-        match event {
-            // Only the usage map was replaced by the query. The live sessions already reflect
-            // these deletions, including workspace cascades with no session_deleted events.
-            "core.session_deleted" => {
+            ("core.all_session_usages", "core.session_deleted") => {
                 if let Some(id) = params["session_id"].as_str() {
                     self.usages.remove(id);
                 }
             }
-            "core.workspace_changed" => {
+            ("core.all_session_usages", "core.workspace_changed") => {
                 let sessions: HashSet<_> = self
                     .sessions
                     .iter()
@@ -170,7 +168,26 @@ impl Snapshot {
                     .collect();
                 self.usages.retain(|id, _| sessions.contains(id.as_str()));
             }
-            _ => self.update_from_event(event, params),
+            ("core.all_session_usages", "core.usage_updated")
+            | ("core.list_pending_questions", "core.question_updated")
+            | ("core.list_pending_approvals", "core.approval_updated")
+            | ("core.get_permission_mode", "core.permission_mode_updated")
+            | ("plugins.list", "plugins.changed")
+            | ("bots.list", "bots.status_changed") => self.update_from_event(event, params),
+            _ => {}
+        }
+    }
+
+    // 只比较本次查询负责的字段，避免实时事件或无关的会话变化触发重复同步。
+    pub(crate) fn query_state(&self, method: &str) -> Value {
+        match method {
+            "plugins.list" => json!(self.plugins),
+            "bots.list" => json!([self.bots, self.bot_statuses]),
+            "core.list_pending_approvals" => json!(self.pending_approvals),
+            "core.list_pending_questions" => json!(self.pending_questions),
+            "core.all_session_usages" => Value::Object(self.usages.clone()),
+            "core.get_permission_mode" => json!(self.permission_mode),
+            _ => unreachable!(),
         }
     }
 
@@ -205,8 +222,12 @@ impl Snapshot {
             "core.all_session_usages" => {
                 if let Value::Object(usages) = result {
                     for session in &mut self.sessions {
-                        if let Some(usage) = session["id"].as_str().and_then(|id| usages.get(id)) {
-                            session["usage"] = usage.clone();
+                        if let Some(id) = session["id"].as_str() {
+                            if let Some(usage) = usages.get(id) {
+                                session["usage"] = usage.clone();
+                            } else if session.get("usage").is_some() {
+                                session["usage"] = Value::Null;
+                            }
                         }
                     }
                     self.usages = usages;
@@ -328,7 +349,12 @@ impl Snapshot {
             }
             "plugins.changed" => {
                 if let Some(id) = params["plugin_id"].as_str() {
-                    replace_entry(&mut self.plugins, "id", id, &params["plugin"]);
+                    let plugin = if params["change"] == "removed" {
+                        &Value::Null
+                    } else {
+                        &params["plugin"]
+                    };
+                    replace_entry(&mut self.plugins, "id", id, plugin);
                 }
             }
             "bots.status_changed" => {
@@ -601,7 +627,7 @@ mod tests {
         assert!(!snapshot.apply_event("plugins.changed", &update));
         assert_eq!(snapshot.value(SnapshotMode::Full)["plugins"][0], next);
         snapshot.apply_query("plugins.list", before);
-        snapshot.replay_query_event("plugins.changed", &update);
+        snapshot.replay_query_event("plugins.list", "plugins.changed", &update);
         assert_eq!(snapshot.value(SnapshotMode::Compact)["plugins"][0], next);
         let disabled = json!({"id":"owner","enabled":false,"view_context":null});
         snapshot.apply_event(
@@ -797,8 +823,16 @@ mod tests {
         }
 
         assert!(!snapshot.apply_event("core.usage_updated", &json!({})));
-        snapshot.replay_query_event("core.question_updated", &events[3].1);
-        snapshot.replay_query_event("core.workspace_changed", &events[4].1);
+        snapshot.replay_query_event(
+            "core.list_pending_questions",
+            "core.question_updated",
+            &events[3].1,
+        );
+        snapshot.replay_query_event(
+            "core.all_session_usages",
+            "core.workspace_changed",
+            &events[4].1,
+        );
         assert_eq!(json!(snapshot.summary())["list_revision"], 7);
     }
 
@@ -841,10 +875,9 @@ mod tests {
             "full_access"
         );
 
-        let query = Snapshot::affected_query(event).unwrap();
-        assert_eq!(query, "core.get_permission_mode");
+        let query = "core.get_permission_mode";
         snapshot.apply_query(query, json!("read_only"));
-        snapshot.replay_query_event(event, &update);
+        snapshot.replay_query_event(query, event, &update);
         assert_eq!(
             snapshot.value(SnapshotMode::Full)["permission_mode"],
             "full_access"
@@ -992,8 +1025,16 @@ mod tests {
         );
 
         snapshot.apply_query("core.all_session_usages", json!({"stale":{"total":1}}));
-        snapshot.replay_query_event("core.workspace_changed", &deletion);
-        snapshot.replay_query_event("core.workspace_changed", &addition);
+        snapshot.replay_query_event(
+            "core.all_session_usages",
+            "core.workspace_changed",
+            &deletion,
+        );
+        snapshot.replay_query_event(
+            "core.all_session_usages",
+            "core.workspace_changed",
+            &addition,
+        );
 
         let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["workspaces"], json!([{"id":"new"}]));

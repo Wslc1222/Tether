@@ -13,7 +13,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -28,6 +28,58 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
     },
 };
+
+pub(crate) const LAN_OUTGOING_CAPACITY: usize = 192;
+const LAN_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct Outgoing {
+    tx: mpsc::Sender<Queued>,
+    budget: Arc<Semaphore>,
+}
+
+pub(crate) struct Queued {
+    pub text: Box<str>,
+    _bytes: OwnedSemaphorePermit,
+}
+
+impl Outgoing {
+    pub fn channel() -> (Self, mpsc::Receiver<Queued>) {
+        let (tx, rx) = mpsc::channel(LAN_OUTGOING_CAPACITY);
+        (
+            Self {
+                tx,
+                budget: Arc::new(Semaphore::new(LAN_QUEUE_BYTES)),
+            },
+            rx,
+        )
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn try_send(&self, frame: Value) -> Result<(), &'static str> {
+        let text = relay::encode(frame).ok_or("frame_too_large")?;
+        let bytes = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(text.len() as u32)
+            .map_err(|_| "queue_full")?;
+        self.tx
+            .try_send(Queued {
+                text: text.into_boxed_str(),
+                _bytes: bytes,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => "queue_full",
+                mpsc::error::TrySendError::Closed(_) => "peer_closed",
+            })
+    }
+
+    pub fn depth(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Identity {
@@ -103,24 +155,44 @@ pub(crate) async fn run(
         let acceptor = acceptor.clone();
         let status = status.clone();
         clients.spawn(async move {
+            let id = CONNECTION.fetch_add(1, Ordering::Relaxed);
+            let started = tokio::time::Instant::now();
             let handshake = async {
                 let tls = acceptor.accept(stream).await.ok()?;
                 accept_hdr_async_with_config(tls, LanEndpoint, Some(config))
                     .await
                     .ok()
             };
-            let Ok(Some(mut socket)) = timeout(relay::IO_TIMEOUT, handshake).await else {
-                return;
+            let mut socket = match timeout(relay::IO_TIMEOUT, handshake).await {
+                Ok(Some(socket)) => socket,
+                failure => {
+                    let reason = if failure.is_err() {
+                        "handshake_timeout"
+                    } else {
+                        "handshake_failed"
+                    };
+                    eprintln!(
+                        "lan id={id} {reason} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                    return;
+                }
             };
-            if !relay::send(&mut socket, status).await {
+            if let Err(reason) = relay::send(&mut socket, status.to_string()).await {
+                eprintln!(
+                    "lan id={id} {reason} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
                 return;
             }
-            let id = CONNECTION.fetch_add(1, Ordering::Relaxed);
-            let (outgoing, queued) = mpsc::channel(relay::OUTGOING_CAPACITY);
+            let (outgoing, queued) = Outgoing::channel();
             if tx.send(Event::LanReady { id, outgoing }).await.is_err() {
                 return;
             }
-            relay::serve(socket, queued, &tx, Some(id)).await;
+            relay::serve(socket, queued, &tx, Some(id), |queued| {
+                Some(queued.text.into_string())
+            })
+            .await;
             let _ = tx
                 .send(Event::ClientDisconnected {
                     conn_id: ConnKey::Lan(id),
@@ -166,6 +238,20 @@ mod tests {
         TlsConnector,
     };
     use tokio_tungstenite::{client_async, tungstenite::Message};
+
+    #[test]
+    fn queued_wire_bytes_are_bounded_and_released_on_dequeue() {
+        let (outgoing, mut queued) = Outgoing::channel();
+        let frame =
+            json!({"type":"relay.forward","payload":"字".repeat(relay::MAX_WIRE_BYTES / 3 - 32)});
+        outgoing.try_send(frame.clone()).unwrap();
+        outgoing.try_send(frame.clone()).unwrap();
+        assert_eq!(outgoing.try_send(frame.clone()), Err("queue_full"));
+        drop(queued.try_recv().unwrap());
+        outgoing.try_send(frame).unwrap();
+        drop(queued);
+        assert_eq!(outgoing.try_send(json!({})), Err("peer_closed"));
+    }
 
     #[test]
     fn invite_requires_a_complete_http_1_status_with_exact_code_202() {
@@ -249,7 +335,7 @@ mod tests {
                 assert_eq!(conn_id,ConnKey::Lan(id));
                 assert_eq!(payload["type"],"auth.lan_request");
                 let reply=json!({"type":"relay.forward","payload":{"type":"auth.lan_pending"}});
-                outgoing.send(reply.clone()).await.unwrap();
+                outgoing.try_send(reply.clone()).unwrap();
                 assert_eq!(decode(ws.next().await.unwrap().unwrap()),reply);
                 ws.close(None).await.unwrap();
                 assert!(matches!(rx.recv().await,Some(Event::ClientDisconnected{conn_id:key}) if key==conn_id));

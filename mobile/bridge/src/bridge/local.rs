@@ -5,7 +5,7 @@ const TLS_KEY: &str = "lan_tls_identity";
 
 #[derive(Default)]
 pub(super) struct Local {
-    pub outgoing: HashMap<u64, mpsc::Sender<Value>>,
+    pub outgoing: HashMap<u64, lan::Outgoing>,
     pub visible: HashSet<String>,
     pub fingerprint: String,
     pub requests: Vec<pairing::Request>,
@@ -102,7 +102,7 @@ impl Bridge {
                 self.local.error = Some("无法启动局域网加密监听，请重新开启直连。");
                 return;
             };
-            let (tx, rx) = mpsc::channel(32);
+            let (tx, rx) = mpsc::channel(128);
             self.lan_events = rx;
             self.local.port = Some(port);
             self.local.listener = Some(tokio::spawn(lan::run(

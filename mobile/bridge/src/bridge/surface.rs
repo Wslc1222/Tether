@@ -22,6 +22,8 @@ pub(super) struct Request {
 pub(super) struct Surface {
     pub(super) session_gen: u64,
     pub(super) supports_bots: bool,
+    pub(super) snapshot_sync: bool,
+    pub(super) needs_snapshot_sync: bool,
     slots: HashMap<String, HashSet<String>>,
     webview: Option<String>,
     // 宿主并发处理 RPC。每条连接只允许一个挂载变更在途，以保持开关顺序。
@@ -67,17 +69,17 @@ impl Bridge {
         conn_id: ConnKey,
         device_id: String,
         supports_bots: bool,
-    ) {
+    ) -> &mut Surface {
         self.session_gen += 1;
-        self.surfaces.insert(
-            conn_id.clone(),
-            Surface {
+        self.authenticated.insert(conn_id.clone(), device_id);
+        self.surfaces
+            .entry(conn_id)
+            .insert_entry(Surface {
                 session_gen: self.session_gen,
                 supports_bots,
                 ..Default::default()
-            },
-        );
-        self.authenticated.insert(conn_id, device_id);
+            })
+            .into_mut()
     }
 
     pub(super) fn target(&self, conn_id: ConnKey) -> Target {

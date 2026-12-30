@@ -32,6 +32,14 @@ private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
         aliases.forEach { put(it, vector) }
     }
 
+    register("wifi", "M2 8Q12 -1 22 8M5 12Q12 5 19 12M8.5 15.5Q12 12 15.5 15.5M12 19H12.01")
+    register("network", "M9 3H15V9H9ZM3 16H9V22H3ZM15 16H21V22H15ZM12 9V13M6 16V13H18V16")
+    register("file-code", file + "M10 11L7 14L10 17M14 11L17 14L14 17")
+    register("file-code-corner", "M9 22H18Q20 22 20 20V8L14 2H6Q4 2 4 4V10M14 2V8H20M5 14L2 17L5 20M9 14L12 17L9 20")
+    register("database", "M3 6C3 1 21 1 21 6S3 11 3 6V18C3 23 21 23 21 18V6M3 12C3 17 21 17 21 12")
+    register("eye", "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z")
+    register("undo-2", "M9 4L3 10L9 16M3 10H15A6 6 0 0 1 21 16V20")
+    register("triangle-alert", "M10 4Q12 1 14 4L22 18Q23 21 20 21H4Q1 21 2 18ZM12 9V13M12 17H12.01")
     register("link", "M10 13A4 4 0 0 0 16 13L21 8A4.24 4.24 0 0 0 15 2L12 5M14 11A4 4 0 0 0 8 11L3 16A4.24 4.24 0 0 0 9 22L12 19")
     register("zap", "M13 2L3 14H11L10 22L21 10H13Z")
     register("moon", "M21 13A9 9 0 0 1 11 3A9 9 0 1 0 21 13Z")

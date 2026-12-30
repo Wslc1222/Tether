@@ -130,6 +130,8 @@ enum SnapshotReply {
         since_seq: u64,
         stream_id: Option<String>,
         supports_bots: bool,
+        snapshot_sync: bool,
+        started: Instant,
         mode: SnapshotMode,
     },
     Rpc {
@@ -140,6 +142,17 @@ enum SnapshotReply {
 }
 
 impl SnapshotReply {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Hello {
+                started,
+                snapshot_sync,
+                ..
+            } => Some(*started + Duration::from_secs(if *snapshot_sync { 3 } else { 8 })),
+            Self::Rpc { .. } => None,
+        }
+    }
+
     fn target(&self) -> &Target {
         match self {
             Self::Hello { target, .. } | Self::Rpc { target, .. } => target,
@@ -191,6 +204,14 @@ pub(crate) struct Bridge {
     snapshot: Snapshot,
     feed: Feed,
     snapshot_queries: usize,
+    snapshot_complete: bool,
+    snapshot_failed: bool,
+    snapshot_results: Vec<(&'static str, Value)>,
+    snapshot_changed: bool,
+    degraded_sent: bool,
+    snapshot_retry: Option<Instant>,
+    snapshot_backoff: Duration,
+    snapshot_refreshed: Option<Instant>,
     snapshot_waiters: Vec<SnapshotReply>,
     next_call: u64,
     pending: BTreeMap<u64, (Instant, Call)>,
@@ -241,6 +262,14 @@ impl Default for Bridge {
             snapshot: Snapshot::default(),
             feed: Feed::default(),
             snapshot_queries: 0,
+            snapshot_complete: false,
+            snapshot_failed: false,
+            snapshot_results: Vec::new(),
+            snapshot_changed: false,
+            degraded_sent: false,
+            snapshot_retry: None,
+            snapshot_backoff: Duration::from_secs(1),
+            snapshot_refreshed: None,
             snapshot_waiters: Vec::new(),
             next_call: 0,
             pending: BTreeMap::new(),
@@ -505,18 +534,20 @@ impl Bridge {
             }
             Call::Snapshot { method, after } => {
                 if let Ok(value) = reply {
-                    self.snapshot.apply_query(method, value);
-                    for event in self.feed.after(after) {
-                        if Snapshot::affected_query(&event.event) == Some(method) {
-                            self.snapshot.replay_query_event(&event.event, &event.data);
-                        }
+                    if self.snapshot_refreshed.is_some() {
+                        // 热刷新期间仍可立即认证。保留上一份完整基线，避免下发半轮结果。
+                        self.snapshot_results.push((method, value));
+                    } else if self.feed.covers(after) {
+                        self.merge_query(method, value, after);
                     }
+                } else {
+                    self.snapshot_failed = true;
                 }
                 self.snapshot_queries -= 1;
                 if self.snapshot_queries == 0 {
-                    for reply in std::mem::take(&mut self.snapshot_waiters) {
-                        self.answer_snapshot(reply);
-                    }
+                    // 查询起点被环形缓冲淘汰时不能保证重放完整，整轮重试。
+                    self.snapshot_failed |= !self.feed.covers(after);
+                    self.finish_snapshot(after);
                 }
             }
             Call::Mobile { target, id, method } => {
@@ -536,13 +567,88 @@ impl Bridge {
         if let Some(reply) = reply {
             self.snapshot_waiters.push(reply);
         }
-        if self.snapshot_queries > 0 {
+        if self.snapshot_queries > 0 || self.snapshot_retry.is_some() {
             return;
         }
+        self.snapshot_failed = false;
         self.snapshot_queries = QUERIES.len();
         let after = self.feed.latest();
         for &method in QUERIES {
             self.call(method, json!({}), Call::Snapshot { method, after });
+        }
+    }
+
+    fn merge_query(&mut self, method: &str, value: Value, after: u64) {
+        let before = (!self.snapshot_changed && self.surfaces.values().any(|s| s.snapshot_sync))
+            .then(|| self.snapshot.query_state(method));
+        self.snapshot.apply_query(method, value);
+        for event in self.feed.after(after) {
+            self.snapshot
+                .replay_query_event(method, &event.event, &event.data);
+        }
+        if before.is_some_and(|old| old != self.snapshot.query_state(method)) {
+            self.snapshot_changed = true;
+        }
+    }
+
+    fn finish_snapshot(&mut self, after: u64) {
+        let now = Instant::now();
+        self.snapshot_complete = !self.snapshot_failed;
+        if self.snapshot_failed {
+            self.snapshot_results.clear();
+            self.snapshot_retry = Some(now + self.snapshot_backoff);
+            self.snapshot_backoff = (self.snapshot_backoff * 2).min(Duration::from_secs(30));
+            eprintln!("snapshot_retry");
+            // Hello 保留原截止时间。主动刷新失败时不能把部分结果当成完整快照交付。
+            let failed: Vec<_> = self
+                .snapshot_waiters
+                .extract_if(.., |r| matches!(r, SnapshotReply::Rpc { .. }))
+                .collect();
+            for reply in failed {
+                if let SnapshotReply::Rpc { target, id, .. } = reply {
+                    if self.is_authenticated(&target) {
+                        self.rpc_result(
+                            &target,
+                            id,
+                            Err(Error::new("unavailable", "宿主快照尚未就绪")),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        for (method, value) in std::mem::take(&mut self.snapshot_results) {
+            self.merge_query(method, value, after);
+        }
+        self.snapshot_refreshed = Some(now);
+        self.snapshot_backoff = Duration::from_secs(1);
+        if self.degraded_sent {
+            self.feed.rotate_stream();
+            self.degraded_sent = false;
+            eprintln!("snapshot_converged");
+        }
+        // 先通知已有连接，再处理本轮直接拿到完整快照的 Hello。
+        let changed = std::mem::take(&mut self.snapshot_changed);
+        let targets: Vec<_> = self
+            .surfaces
+            .iter_mut()
+            .filter_map(|(conn, surface)| {
+                let needs_sync = std::mem::take(&mut surface.needs_snapshot_sync);
+                (surface.snapshot_sync && (needs_sync || changed)).then(|| conn.clone())
+            })
+            .collect();
+        for conn in targets {
+            let target = self.target(conn);
+            if self.is_authenticated(&target) {
+                self.forward(
+                    &target,
+                    json!({"type":"event","seq":0,"event":"mobile.snapshot_invalidated","data":{}}),
+                );
+            }
+        }
+        for reply in std::mem::take(&mut self.snapshot_waiters) {
+            self.answer_snapshot(reply);
         }
     }
 
@@ -554,9 +660,13 @@ impl Bridge {
                 since_seq,
                 stream_id,
                 supports_bots,
+                snapshot_sync,
+                started,
                 mode,
             } => {
-                if !self.connected(&target) {
+                if !self.connected(&target)
+                    || self.target(target.conn_id.clone()).session_gen != target.session_gen
+                {
                     return;
                 }
                 if !self
@@ -583,7 +693,29 @@ impl Bridge {
                     }
                 }
                 if self.forward(&target, response) {
-                    self.authenticate_surface(target.conn_id, device_id, supports_bots);
+                    let degraded = !self.snapshot_complete;
+                    self.degraded_sent |= degraded;
+                    let kind = if matches!(target.conn_id, ConnKey::Lan(_)) {
+                        "lan"
+                    } else {
+                        "relay"
+                    };
+                    let reason = if degraded {
+                        "auth_cold_fallback"
+                    } else if self.snapshot_refreshed.is_some_and(|last| last >= started) {
+                        "auth_cold_ready"
+                    } else {
+                        "auth_fast"
+                    };
+                    let surface =
+                        self.authenticate_surface(target.conn_id, device_id, supports_bots);
+                    surface.snapshot_sync = snapshot_sync;
+                    surface.needs_snapshot_sync = degraded && snapshot_sync;
+                    eprintln!(
+                        "{kind} gen={} {reason} elapsed_ms={}",
+                        surface.session_gen,
+                        started.elapsed().as_millis()
+                    );
                     self.render();
                 }
             }
@@ -730,22 +862,34 @@ impl Bridge {
                     |r| r.target.conn_id == target.conn_id,
                     "lan_request_superseded",
                 );
-                self.snapshot_waiters.retain(|reply| {
-                    !matches!(reply, SnapshotReply::Hello { target: queued, .. } if queued.conn_id == target.conn_id)
-                });
+                self.snapshot_waiters
+                    .retain(|reply| reply.target().conn_id != target.conn_id);
                 if self.disconnect(&target.conn_id) {
                     self.render();
                 }
                 if self.valid_device_token(&device_id, &device_token) {
-                    self.refresh_snapshot(Some(SnapshotReply::Hello {
-                        target,
+                    let capabilities = capabilities.unwrap_or_default();
+                    let reply = SnapshotReply::Hello {
+                        target: self.target(target.conn_id),
                         device_id,
                         since_seq,
                         stream_id,
-                        supports_bots: capabilities
-                            .is_some_and(|items| items.iter().any(|item| item == "bots")),
+                        supports_bots: capabilities.iter().any(|item| item == "bots"),
+                        snapshot_sync: capabilities.iter().any(|item| item == "snapshot_sync"),
+                        started: Instant::now(),
                         mode: snapshot_mode.unwrap_or_default(),
-                    }));
+                    };
+                    if self.snapshot_complete {
+                        self.answer_snapshot(reply);
+                        if self
+                            .snapshot_refreshed
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
+                        {
+                            self.refresh_snapshot(None);
+                        }
+                    } else {
+                        self.refresh_snapshot(Some(reply));
+                    }
                 } else {
                     self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
                 }
@@ -818,6 +962,11 @@ impl Bridge {
                     mode: Option<SnapshotMode>,
                 }
                 match serde_json::from_value::<Option<Params>>(params) {
+                    Ok(_) if self.snapshot_retry.is_some() => self.rpc_result(
+                        &target,
+                        id,
+                        Err(Error::new("unavailable", "宿主快照尚未就绪")),
+                    ),
                     Ok(params) => self.refresh_snapshot(Some(SnapshotReply::Rpc {
                         target,
                         id,
@@ -939,13 +1088,21 @@ impl Bridge {
         let Some(outgoing) = &self.outgoing else {
             return false;
         };
-        if outgoing.try_send(frame).is_ok() {
-            true
-        } else {
+        if let Err(err) = outgoing.try_send(frame) {
+            let reason = match err {
+                mpsc::error::TrySendError::Full(_) => "queue_full",
+                mpsc::error::TrySendError::Closed(_) => "peer_closed",
+            };
+            eprintln!(
+                "relay id={} {reason} depth={}",
+                self.socket,
+                outgoing.max_capacity() - outgoing.capacity()
+            );
             self.clear_socket();
             self.render();
-            false
+            return false;
         }
+        true
     }
 
     fn connected(&self, target: &Target) -> bool {
@@ -974,10 +1131,9 @@ impl Bridge {
                 let Some(tx) = self.local.outgoing.get(id) else {
                     return false;
                 };
-                if tx
-                    .try_send(json!({"type":"relay.forward","payload":payload}))
-                    .is_err()
+                if let Err(reason) = tx.try_send(json!({"type":"relay.forward","payload":payload}))
                 {
+                    eprintln!("lan id={id} {reason} depth={}", tx.depth());
                     self.connection_closed(&target.conn_id);
                     return false;
                 }
@@ -1254,8 +1410,26 @@ impl Bridge {
         self.render_slots(&SLOTS);
     }
 
+    pub(crate) fn next_tick(&self, regular: Instant) -> Instant {
+        self.snapshot_waiters
+            .iter()
+            .filter_map(SnapshotReply::deadline)
+            .fold(regular, Instant::min)
+    }
+
     pub(crate) fn tick(&mut self) {
         let now = Instant::now();
+        if self.snapshot_retry.is_some_and(|retry| retry <= now) {
+            self.snapshot_retry = None;
+            self.refresh_snapshot(None);
+        }
+        let expired: Vec<_> = self
+            .snapshot_waiters
+            .extract_if(.., |r| r.deadline().is_some_and(|deadline| deadline <= now))
+            .collect();
+        for reply in expired {
+            self.answer_snapshot(reply);
+        }
         self.expire_requests(now);
         self.poll_bonjour();
         for request in &self.local.requests {

@@ -36,6 +36,17 @@ impl Feed {
         &self.stream_id
     }
 
+    pub(crate) fn rotate_stream(&mut self) {
+        // 切换快照基线，在线客户端的事件序号仍然连续。
+        self.stream_id = Uuid::new_v4().to_string();
+    }
+
+    pub(crate) fn covers(&self, seq: u64) -> bool {
+        self.events
+            .front()
+            .is_none_or(|oldest| seq >= oldest.seq - 1)
+    }
+
     pub(crate) fn latest(&self) -> u64 {
         self.latest
     }
@@ -59,13 +70,7 @@ impl Feed {
     }
 
     pub(crate) fn missed(&self, seq: u64, stream_id: Option<&str>) -> Vec<&Event> {
-        if stream_id.is_some_and(|id| id != self.stream_id)
-            || seq == 0
-            || self
-                .events
-                .front()
-                .is_none_or(|oldest| seq < oldest.seq - 1)
-        {
+        if stream_id.is_some_and(|id| id != self.stream_id) || seq == 0 || !self.covers(seq) {
             return Vec::new();
         }
         self.after(seq).collect()

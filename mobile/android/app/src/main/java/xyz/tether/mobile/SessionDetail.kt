@@ -653,8 +653,7 @@ internal fun ConnectionBanner(connection: EndpointState, onRetry: (() -> Unit)?)
     if (connection.phase == ConnectionPhase.CONNECTED) return
     val palette = TetherPalette
     val label = when (connection.phase) {
-        ConnectionPhase.CONNECTING, ConnectionPhase.AUTHENTICATING -> "正在连接主机…"
-        ConnectionPhase.RECONNECTING -> "正在重新连接主机…"
+        ConnectionPhase.CONNECTING, ConnectionPhase.AUTHENTICATING, ConnectionPhase.RECONNECTING -> connection.phaseLabel
         ConnectionPhase.HOST_OFFLINE -> "Mac 当前离线"
         ConnectionPhase.ERROR -> connection.error ?: "主机连接失败"
         else -> "主机未连接"

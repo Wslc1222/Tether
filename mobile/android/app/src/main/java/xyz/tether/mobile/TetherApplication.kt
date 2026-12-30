@@ -62,9 +62,9 @@ internal class AppContainer(context: Context) {
         }
     }
 
-    fun connect(host: SavedHost) {
+    fun connect(host: SavedHost, force: Boolean = false) {
         preferences.edit().putString("selected-host", host.key).apply()
-        endpoint.connect(host)
+        endpoint.connect(host, force)
     }
 
     fun pins(host: String) = decodePins(preferences.getString("pins:${host.stableHostId()}", null))

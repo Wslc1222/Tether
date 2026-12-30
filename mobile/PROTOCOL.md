@@ -94,6 +94,8 @@ Mac 的 `lan_enabled` 默认开启。Mac 首次启动直连时生成长期自签
 
 双方沿用 2.4 节的 `relay.ping`、`relay.pong` 和 `{"type":"relay.forward","payload":{...}}`。客户端无需发送 `conn_id`。每个 LAN 连接由 Mac 分配内部编号，客户端不能指定目标或上报其他客户端断开。LAN 消息及单帧同样按含信封的 UTF-8 字节数限制为 8 MiB，超限降级见文末。
 
+直连使用应用层 JSON 心跳。Mac 每 15 秒发送一次 `relay.ping`，在心跳检查时连续至少 45 秒没有收到任何帧才判空闲超时。正常业务流量同样证明连接存活，单次 Pong 延迟不应导致断开。WebSocket 控制帧 Ping/Pong 与应用层心跳独立。握手、写入错误和连接关闭另行处理。
+
 ### 2.7 Mac 邀请手机
 
 方向 A 由手机发现 Mac 后直接发起配对。方向 B 由 Mac 发现手机后向解析出的 IP 和端口发送 HTTP `POST /tether/lan-invite`，超时 3 秒，`Content-Type: application/json`。请求不带授权头、设备令牌、中继凭据或私钥。
@@ -227,10 +229,10 @@ LAN 的 `auth.paired` 和已认证 TLS 连接的 `auth.ok`（LAN WSS 或 WSS 中
   "since_seq": 42,
   "stream_id": "cc8cb489-a243-440d-932e-3cbcbc1938ce",
   "snapshot_mode": "compact",
-  "capabilities": ["bots"]
+  "capabilities": ["bots", "snapshot_sync"]
 }
 ```
-- Mac 校验通过后标记该 `conn_id` 已认证，返回：
+- Mac 校验设备令牌后返回以下回复。只有回复成功入队后才将该连接标为已认证。
 ```json
 {
   "type": "auth.ok",
@@ -264,7 +266,7 @@ LAN 的 `auth.paired` 和已认证 TLS 连接的 `auth.ok`（LAN WSS 或 WSS 中
   "missed_events": []
 }
 ```
-`capabilities` 是可选的字符串数组。每次 `auth.hello` 都为当前连接协商协议格式。新版 Android 声明 `["bots"]`，新版桥接按下文的 Bot 格式返回快照、RPC 结果、补拉事件和实时事件。若客户端省略该数组或数组不包含 `"bots"`，新版桥接为该客户端沿用旧格式。同一对象只发送一套字段。
+`capabilities` 是可选的字符串数组。每次 `auth.hello` 都为当前连接协商协议格式。声明 `"bots"` 时，桥接按下文的 Bot 格式返回快照、RPC 结果、补拉事件和实时事件。若客户端省略该数组或数组不包含 `"bots"`，新版桥接为该客户端沿用旧格式。同一对象只发送一套字段。
 
 | 内容 | 声明 `"bots"` | 未声明 `"bots"` |
 | --- | --- | --- |
@@ -277,7 +279,16 @@ LAN 的 `auth.paired` 和已认证 TLS 连接的 `auth.ok`（LAN WSS 或 WSS 中
 
 旧版桥接忽略 `capabilities`，始终使用旧格式。新版 Android 可解码两种格式，刷新列表时先调用 `bots.list`。仅当主机返回 `not_found`、`method_not_found` 或 `unknown_method` 时，Android 才向同一主机改用 `brains.list` 重试一次。
 
-`stream_id` 是桥接进程初始化时生成的 UUID v4。它在同一桥接进程内保持固定，进程重启后重新生成。客户端应保存快照返回的 `stream_id`，在重连时与 `since_seq` 一起传给 `auth.hello`。该请求字段可选，省略时沿用旧版按序号重放的行为。
+#### 快照同步与恢复
+
+`"snapshot_sync"` 与 `"bots"` 独立协商，表示客户端支持第 4.5 节的快照失效通知。已配对设备仍需在每条连接上验证令牌。局域网证书固定和首次配对确认流程不变。
+
+- 桥接在 `host.init` 后预热 Bot、插件、待审批、待回答、会话用量及权限模式。只有同一轮六项宿主查询全部成功且能重放查询期间的变更，快照才完整。失败或超时后按 1、2、4、8、16、30 秒退避重试，间隔最多 30 秒。
+- 已有完整快照时立即回复 `auth.ok`。上次成功刷新距今至少 30 秒时可在回复后异步刷新，刷新期间仍使用上一份完整基线及实时变更。
+- 冷启动或刷新失败待恢复时，支持 `"snapshot_sync"` 的连接最多等待 3 秒，其他连接最多等待约 8 秒。期限届满仍未就绪时，桥接先返回当前快照。重复握手、断开、重配成功或吊销会清除旧等待记录，每次有效握手只回复一次。
+- 如果曾下发降级快照，下一次完整收敛时桥接更换 `stream_id`，保持正序号连续。即使降级连接已断开，持旧标识重连的客户端也必须使用新快照重建。仍在线且支持同步的降级连接会收到失效通知。未声明能力的连接不接收该通知，可主动刷新或重连取得完整状态。
+
+`stream_id` 是桥接进程初始化时生成的 UUID v4，进程重启或上述降级恢复时重新生成。客户端应保存快照返回的 `stream_id`，在重连时与 `since_seq` 一起传给 `auth.hello`。该请求字段可选，省略时沿用旧版按序号重放的行为。
 
 若请求中的 `stream_id` 与当前实例不同，`missed_events` 返回空数组，客户端以当前 `snapshot`、`stream_id` 和 `latest_seq` 重建状态。`since_seq` 为 0 或超出 Mac 插件环形缓冲范围时也需从快照重建。其余情况按序重放 `missed_events`。
 已有缓存的客户端在 `stream_id` 相同且 `since_seq == latest_seq == 0` 时，可保留本地缓存与分页状态。
@@ -336,7 +347,7 @@ LAN 的 `auth.paired` 和已认证 TLS 连接的 `auth.ok`（LAN WSS 或 WSS 中
 ```
 
 **支持的 RPC 方法**：
-- `mobile.get_snapshot({mode?})` 在 RPC `result` 顶层返回快照字段以及 `host_info`、`latest_seq` 和 `stream_id`。`mode` 支持 `"full"`（默认）和 `"compact"`，快照结构同 `auth.ok.snapshot`。
+- `mobile.get_snapshot({mode?})` 在 RPC `result` 顶层返回快照字段以及 `host_info`、`latest_seq` 和 `stream_id`。`mode` 支持 `"full"`（默认）和 `"compact"`，快照结构同 `auth.ok.snapshot`。该 RPC 发起或复用一轮宿主刷新，成功后返回完整快照。刷新失败或处于失败退避期时返回 `unavailable`，客户端应保留当前状态并退避重试。
 - `mobile.list_sessions({workspace_id?,filter?,query?,offset?,limit?})` 从全部会话中分页查找，含 `compact` 快照省略的会话。`filter` 支持 `all`（默认）、`pending`（待审批或待回答）和 `running`。`query` 按标题、`runner_id`、模型、工作区名称或来源 Bot 的显示名称进行不区分大小写的子串匹配。`offset` 默认 0，接受 0 到 2,147,483,647 的整数，超出范围或类型不符返回 `invalid_params`。`limit` 默认 10，非负整数会裁剪到 1–50，其中 0 裁剪为 1。会话依次按待处理优先、运行中优先、最大活动时间降序、`id` 升序排列。响应为 `{sessions,total,offset,next_offset,has_more,revision}`，每条会话内联 `usage`，`total` 是过滤和搜索后的总数，`next_offset` 为 `offset` 加上实际返回的会话数，`revision` 是生成该页时的 `list_revision`。客户端在 `has_more` 为 `true` 时用 `next_offset` 拉取下一页。若列表版本发生变化，从 `offset: 0` 重新拉取以合并同一版本的分页结果。
 - `mobile.ping`：`{"ts": 1733000000000}` → `{"ts": 1733000000000, "host_ts": 1733000000018}`
 - `mobile.upload_image`：`{"filename": "shot.jpg", "mime_type": "image/jpeg", "data_base64": "..."}` → `{"path": "/abs/path/to/file.jpg", "mime_type": "image/jpeg", "name": "shot.jpg"}`
@@ -355,7 +366,17 @@ LAN 的 `auth.paired` 和已认证 TLS 连接的 `auth.ok`（LAN WSS 或 WSS 中
 时间线首屏可调用 `core.list_session_events` 并传入 `limit`。向前翻页时传入本页首条事件 `id` 作为 `before_id`。分页响应中的 `events` 按 SQLite 写入顺序排列，`has_older` 指示页前还有事件，指定有效锚点时 `has_newer` 为 `true`。仅传 `session_id` 仍返回完整事件数组。
 
 ### 4.5 实时增量事件（`event`）
-Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全部已认证手机。第 4.6 节的四类临时事件使用保留值 `0`。
+Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全部已认证手机。同一连接严格按 FIFO 发送所有正序号事件，包括每条 `mobile.summary_updated`。不得跳号、合并或丢弃后继续发送。LAN 每连接发送队列最多 192 帧且编码后总计不超过 16 MiB。达到任一上限而无法入队时关闭该连接，客户端按最后已应用的游标重连补拉，无法连续重放时从快照恢复。接收端发现序号缺口时不得越过缺口推进游标。
+
+本节的快照失效通知与第 4.6 节的四类临时事件使用保留值 `0`。桥接仅向已认证并声明 `"snapshot_sync"` 的连接发送以下控制事件。
+
+```json
+{"type":"event","seq":0,"event":"mobile.snapshot_invalidated","data":{}}
+```
+
+降级快照完整收敛时通知需要同步的连接。后台刷新在重放并发事件后发现六项数据有新增、修改或删除时，也通知支持同步的在线连接。此事件不写入重放缓冲，不改变 `latest_seq`，不能按普通正序号事件去重。客户端应在当前认证代次调用 `mobile.get_snapshot`，应用完整快照及其 `stream_id`、`latest_seq`，保留更新的连续事件，丢弃旧连接的迟到回复。
+
+普通有序事件示例如下。
 ```json
 {
   "type": "event",

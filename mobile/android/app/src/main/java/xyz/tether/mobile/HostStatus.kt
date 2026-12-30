@@ -49,7 +49,17 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 internal val ConnectionPhase.canReconnect: Boolean
-    get() = this == ConnectionPhase.ERROR || this == ConnectionPhase.DISCONNECTED || this == ConnectionPhase.HOST_OFFLINE
+    get() = this != ConnectionPhase.CONNECTED
+
+internal val EndpointState.phaseLabel: String
+    get() = when (phase) {
+        ConnectionPhase.CONNECTED -> "已连接"
+        ConnectionPhase.CONNECTING, ConnectionPhase.AUTHENTICATING -> if (reconnecting) "重连中" else "连接中"
+        ConnectionPhase.RECONNECTING -> "重连中"
+        ConnectionPhase.HOST_OFFLINE -> "主机离线"
+        ConnectionPhase.ERROR -> "连接失败"
+        ConnectionPhase.DISCONNECTED -> "未连接"
+    }
 
 @Composable
 internal fun HostStatusScreen(
@@ -60,7 +70,7 @@ internal fun HostStatusScreen(
     modifier: Modifier = Modifier,
     hosts: List<SavedHost>,
     statuses: Map<String, HostStatus>,
-    connect: (SavedHost) -> Unit,
+    connect: (SavedHost, Boolean) -> Unit,
     pair: () -> Unit,
     toggleAppearance: () -> Unit,
     settings: @Composable () -> Unit,
@@ -111,15 +121,7 @@ internal fun HostStatusScreen(
                         val info = if (current) connection.hostInfo ?: saved.hostInfo else saved.hostInfo
                         val transport = if (current) info.transport else status?.transport
                         val latency = if (current) connection.rttMs else status?.rttMs
-                        val phase = if (current) when (connection.phase) {
-                            ConnectionPhase.CONNECTED -> "已连接"
-                            ConnectionPhase.CONNECTING -> "连接中"
-                            ConnectionPhase.AUTHENTICATING -> "认证中"
-                            ConnectionPhase.RECONNECTING -> "重连中"
-                            ConnectionPhase.HOST_OFFLINE -> "主机离线"
-                            ConnectionPhase.ERROR -> "连接失败"
-                            ConnectionPhase.DISCONNECTED -> "未连接"
-                        } else when (status?.online) {
+                        val phase = if (current) connection.phaseLabel else when (status?.online) {
                             true -> "在线"
                             false -> "离线"
                             null -> "未连接"
@@ -144,8 +146,8 @@ internal fun HostStatusScreen(
                                     Text(detail, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
                                 }
                                 when {
-                                    !current -> ActionPill("切换") { connect(saved) }
-                                    connection.phase.canReconnect -> ActionPill("重连", icon = "refresh-cw") { connect(saved) }
+                                    !current -> ActionPill("切换") { connect(saved, false) }
+                                    connection.phase.canReconnect -> ActionPill("重连", icon = "refresh-cw") { connect(saved, true) }
                                     else -> Row(Modifier.background(palette.button, CircleShape).padding(10.dp, 7.dp),
                                         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                         if (connected) PluginIcon("check", palette.accentFg, Modifier.size(15.dp))

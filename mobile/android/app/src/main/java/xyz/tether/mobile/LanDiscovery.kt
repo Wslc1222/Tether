@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RequiresApi
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import kotlinx.coroutines.CompletableDeferred
@@ -25,16 +26,62 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal data class LanAddress(val ip: String, val port: Int)
-internal data class LanMac(val info: HostInfo, val address: LanAddress, val prefix: String)
+internal data class LanCandidate(
+    val address: LanAddress, val network: Network, val networkGeneration: Long, val priority: Int,
+)
+internal data class LanMac(
+    val info: HostInfo, val address: LanAddress, val prefix: String, val candidates: List<LanCandidate> = emptyList(),
+)
 
-internal fun lanAddress(addresses: List<InetAddress>): InetAddress? =
-    addresses.filterNot {
+internal fun lanPriority(ip: InetAddress) = when {
+    ip is Inet4Address && ip.isSiteLocalAddress -> 0
+    ip is Inet4Address -> 1
+    else -> 2
+}
+
+internal fun lanAddresses(addresses: List<InetAddress>) =
+    addresses.distinct().filterNot {
         it.isAnyLocalAddress || it.isLoopbackAddress || it.isMulticastAddress || it.isLinkLocalAddress
-    }.minByOrNull { when {
-        it is Inet4Address && it.isSiteLocalAddress -> 0
-        it is Inet4Address -> 1
-        else -> 2
-    } }
+    }.sortedBy(::lanPriority)
+
+internal fun lanAddress(addresses: List<InetAddress>) = lanAddresses(addresses).firstOrNull()
+
+internal suspend fun <A, T : Any> dialLan(
+    candidates: suspend () -> List<A>, attempt: suspend (A) -> T,
+): T = withTimeoutOrNull(4_500L) {
+    val tried = mutableSetOf<A>()
+    var lastFailure: IOException? = null
+    while (true) {
+        val next = candidates().firstOrNull { tried.add(it) } ?: break
+        val result = try {
+            withTimeoutOrNull(LAN_CONNECT_MS) { attempt(next) }
+        } catch (error: IOException) {
+            if (error is RemoteCallException) throw error
+            lastFailure = error
+            continue
+        }
+        if (result != null) return@withTimeoutOrNull result
+        lastFailure = null
+    }
+    lastFailure?.let { throw it }
+    null
+} ?: throw LinkFailure(ConnReason.LAN_CONNECT_TIMEOUT, "局域网连接超时")
+
+internal suspend fun <T : Any> awaitWifiLoss(
+    link: T, generation: Long, active: () -> T?, currentGeneration: () -> Long, wifi: () -> Boolean,
+): Boolean {
+    delay(2_500)
+    return link === active() && generation == currentGeneration() && !wifi()
+}
+
+internal class LanRetry {
+    private var used = false
+    fun allow(activeMs: Long): Boolean {
+        if (used && activeMs < 30_000L) return false
+        used = true
+        return true
+    }
+}
 
 internal enum class ProbeTrigger { NETWORK, SERVICE, FOREGROUND, TIMER }
 
@@ -67,6 +114,35 @@ internal class LanDiscovery(
     private var discoveryJob: Job? = null
     private var browse: Browse? = null
     private val networks = linkedMapOf<Network, NetworkCapabilities>()
+    var networkGeneration = 0L
+        private set
+    private val generations = mutableMapOf<Network, Long>()
+
+    fun valid(candidate: LanCandidate) = generations[candidate.network] == candidate.networkGeneration
+
+    fun candidates(mac: LanMac?, cached: LanAddress?): List<LanCandidate> {
+        val available = mac?.candidates.orEmpty().filter(::valid)
+        val last = cached ?: mac?.address?.takeIf { mac.candidates.isEmpty() } ?: return available
+        val known = available.filter { it.address == last }.map { it.copy(priority = -1) }
+        val preferred = known.ifEmpty {
+            generations.map { (net, gen) -> LanCandidate(last, net, gen, -1) }
+        }
+        return preferred + available.filterNot { it.address == last }
+    }
+
+    private fun publish() {
+        val old = _nearby.value
+        val current = services.values.groupBy { it.info.hostId }.mapNotNull { (id, entries) ->
+            val mac = entries.last()
+            val candidates = entries.filter { it.prefix == mac.prefix }.flatMap { it.candidates }
+                .filter(::valid).distinct().sortedBy { it.priority }
+            val first = candidates.firstOrNull() ?: return@mapNotNull null
+            id to mac.copy(address = first.address, candidates = candidates)
+        }.toMap()
+        _nearby.value = current
+        for ((id, mac) in current) if (mac != old[id]) trigger(ProbeTrigger.SERVICE, id)
+    }
+
     val network: Network? get() = networks.keys.lastOrNull()
 
     init {
@@ -75,18 +151,22 @@ internal class LanDiscovery(
         val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
         manager?.activeNetwork?.let { active ->
             manager.getNetworkCapabilities(active)?.takeIf { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
-                ?.let { networks[active] = it }
+                ?.let {
+                    networks[active] = it
+                    generations[active] = ++networkGeneration
+                }
         }
         manager?.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (network !in networks) generations[network] = ++networkGeneration
                 if (networks.put(network, capabilities) != capabilities) trigger(ProbeTrigger.NETWORK, null)
             }
             override fun onLost(network: Network) {
-                networks.remove(network)
-                if (networks.isEmpty()) {
-                    services.clear()
-                    _nearby.value = emptyMap()
-                }
+                if (networks.remove(network) == null) return
+                generations.remove(network)
+                ++networkGeneration
+                services.entries.removeAll { it.value.candidates.none(::valid) }
+                publish()
                 trigger(ProbeTrigger.NETWORK, null)
             }
         }, main)
@@ -218,17 +298,18 @@ internal class LanDiscovery(
                 val id = txt["host_id"].orEmpty()
                 val prefix = txt["fp"].orEmpty()
                 val ips = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
-                val ip = lanAddress(ips)?.hostAddress
-                if (ip != null && info.port in 1..65535 && txt["v"] == "1" &&
+                val net = (if (Build.VERSION.SDK_INT >= 33) info.network else null) ?: network
+                val gen = generations[net]
+                val candidates = if (net == null || gen == null) emptyList() else lanAddresses(ips).mapNotNull { ip ->
+                    ip.hostAddress?.let { LanCandidate(LanAddress(it, info.port), net, gen, lanPriority(ip)) }
+                }
+                if (candidates.isNotEmpty() && info.port in 1..65535 && txt["v"] == "1" &&
                     id.matches(Regex("[A-Za-z0-9_-]{6,64}")) && prefix.matches(fingerprintPrefix)) {
                     services[name] = LanMac(HostInfo(id, txt["name"].orEmpty().ifBlank { name }),
-                        LanAddress(ip, info.port), prefix)
+                        candidates.first().address, prefix, candidates)
                 }
             }
-            val old = _nearby.value
-            val current = services.values.associateBy { it.info.hostId }
-            _nearby.value = current
-            for ((id, mac) in current) if (mac != old[id]) trigger(ProbeTrigger.SERVICE, id)
+            publish()
         }
     }
 }

@@ -33,7 +33,7 @@ class ProtocolTest {
         val fields = WireJson.parseToJsonElement(hello).jsonObject
         assertEquals("compact", fields.getValue("snapshot_mode").jsonPrimitive.content)
         assertEquals("7", fields.getValue("since_seq").jsonPrimitive.content)
-        assertEquals(WireJson.parseToJsonElement("""["bots"]"""), fields["capabilities"])
+        assertEquals(WireJson.parseToJsonElement("""["bots","snapshot_sync"]"""), fields["capabilities"])
         assertNull(fields["stream_id"])
         val probe = WireJson.encodeToString<AppFrame>(AppFrame.Probe("phone", "token"))
         assertEquals(

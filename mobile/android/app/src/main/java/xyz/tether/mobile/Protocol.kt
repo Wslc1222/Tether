@@ -171,7 +171,7 @@ sealed interface AppFrame {
         @SerialName("since_seq") val sinceSeq: Long,
         @EncodeDefault @SerialName("snapshot_mode") val snapshotMode: String = "compact",
         @SerialName("stream_id") val streamId: String? = null,
-        @EncodeDefault val capabilities: List<String> = listOf("bots"),
+        @EncodeDefault val capabilities: List<String> = listOf("bots", "snapshot_sync"),
     ) : AppFrame
 
     @Serializable
@@ -231,7 +231,9 @@ sealed interface AppFrame {
             else -> false
         }
 
-        fun acceptsAfter(cursor: Long) = isLivePluginEvent || seq > cursor
+        val isSnapshotInvalidated get() = seq == 0L && event == "mobile.snapshot_invalidated"
+        fun hasGapAfter(cursor: Long) = seq > cursor && seq - cursor > 1L
+        fun acceptsAfter(cursor: Long) = isLivePluginEvent || (seq > 0 && seq == cursor + 1)
 
         val payload: EventPayload by lazy(LazyThreadSafetyMode.NONE) {
             when (event) {

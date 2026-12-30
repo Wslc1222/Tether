@@ -3,10 +3,12 @@ package xyz.tether.mobile
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,11 +37,13 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -47,7 +51,7 @@ import okhttp3.Request
 
 interface SessionEndpoint {
     val state: StateFlow<EndpointState>
-    fun connect(host: SavedHost)
+    fun connect(host: SavedHost, force: Boolean = false)
     fun disconnect()
 
     suspend fun listSessions(
@@ -125,7 +129,14 @@ data class EndpointState(
     val hostInfo: HostInfo? = null,
     val rttMs: Long? = null,
     val error: String? = null,
-)
+    val reconnecting: Boolean = false,
+) {
+    internal fun reuse(id: String, force: Boolean) = !force && hostKey == id && when (phase) {
+        ConnectionPhase.CONNECTED, ConnectionPhase.CONNECTING, ConnectionPhase.AUTHENTICATING,
+        ConnectionPhase.RECONNECTING -> true
+        else -> false
+    }
+}
 
 data class HostStatus(
     val online: Boolean? = null,
@@ -139,6 +150,81 @@ data class HostStatus(
 )
 
 internal data class HostEvent(val hostKey: String, val frame: AppFrame.Event)
+
+/** 每条连接最多一个快照请求。读循环必须继续处理 RPC 响应和实时视口事件。 */
+internal class SnapshotSync {
+    private var job: Job? = null
+    private var response: Pair<String, CompletableDeferred<Unit>>? = null
+    private var invalidatedAgain = false
+    private var requiredSeq = 0L
+    val pending get() = job?.isActive == true
+
+    suspend fun awaitApplied(id: String) {
+        // 只等待本次响应处理完毕。退避及补拉期间，读循环还要交付下一次 RPC 响应。
+        response?.takeIf { it.first == id }?.second?.await()
+    }
+
+    fun cancel() {
+        response = null
+        job?.cancel()
+        requiredSeq = 0L
+    }
+
+    fun refresh(
+        scope: CoroutineScope, event: AppFrame.Event, trace: (ConnReason) -> Unit,
+        fetch: suspend (String, String) -> JsonElement, current: () -> SessionState, publish: (SessionState) -> Unit,
+    ) {
+        requiredSeq = maxOf(requiredSeq, event.seq)
+        if (pending) {
+            if (event.isSnapshotInvalidated) invalidatedAgain = true
+            return
+        }
+        trace(if (event.isSnapshotInvalidated) ConnReason.SNAPSHOT_INVALIDATED else ConnReason.SEQ_GAP)
+        job = scope.launch {
+            var retries = 0
+            while (isActive) {
+                invalidatedAgain = false
+                val requestedSeq = requiredSeq
+                val id = UUID.randomUUID().toString()
+                val applied = CompletableDeferred<Unit>()
+                response = id to applied
+                try {
+                    val result = fetch("mobile.get_snapshot", id).jsonObject
+                    val latest = result.getValue("latest_seq").jsonPrimitive.long
+                    val stream = result["stream_id"]?.jsonPrimitive?.contentOrNull
+                    val cursor = current()
+                    // 请求发出后才发现的新缺口，若当前流的回包尚未覆盖它，合并补拉一次。
+                    if (!stream.isNullOrBlank() && stream == cursor.streamId && requiredSeq > requestedSeq &&
+                        latest >= maxOf(cursor.latestSeq, requestedSeq) && latest < requiredSeq) continue
+                    // 新流可重置旧游标，但仍须覆盖请求期间观察到的最大缺口。
+                    if (stream.isNullOrBlank() || latest < requiredSeq ||
+                        (stream == cursor.streamId && latest < cursor.latestSeq)) {
+                        throw LinkFailure(ConnReason.SNAPSHOT_FAILED, "快照未追平，正在重新同步")
+                    }
+                    if (invalidatedAgain) continue
+                    val snapshot = withContext(Dispatchers.Default) { WireJson.decodeFromJsonElement<Snapshot>(result) }
+                    ensureActive()
+                    val previous = current()
+                    requiredSeq = 0L
+                    publish(SessionReducer.replaceSnapshot(previous, snapshot, latest, stream).copy(
+                        pendingSurfaces = previous.pendingSurfaces,
+                        recentCompletions = previous.recentCompletions,
+                    ))
+                    return@launch
+                } catch (error: RemoteCallException) {
+                    if (error.code != "unavailable") throw error
+                    trace(ConnReason.SNAPSHOT_UNAVAILABLE)
+                    if (retries >= 2) throw LinkFailure(ConnReason.SNAPSHOT_FAILED, "主机快照暂不可用，正在重新同步")
+                } finally {
+                    response = null
+                    applied.complete(Unit)
+                }
+                retries++
+                delay(1_500L * retries)
+            }
+        }
+    }
+}
 
 class RelayMacEndpoint(
     context: Context,
@@ -165,7 +251,8 @@ class RelayMacEndpoint(
     val storageError = _storageError.asStateFlow()
     private val _hostStatuses = MutableStateFlow<Map<String, HostStatus>>(emptyMap())
     val hostStatuses = _hostStatuses.asStateFlow()
-    private val _liveEvents = MutableSharedFlow<HostEvent>()
+    // 通知、历史与插件共用有序流。缓冲满时挂起，网络回调仍可独立接收心跳。
+    private val _liveEvents = MutableSharedFlow<HostEvent>(extraBufferCapacity = 8)
     internal val liveEvents: SharedFlow<HostEvent> = _liveEvents.asSharedFlow()
     private val storageLock = Mutex()
     private val probeLock = Mutex()
@@ -176,7 +263,12 @@ class RelayMacEndpoint(
     private fun onLanChange(source: ProbeTrigger, id: String?) {
         probes.signal(source, id, _state.value.hostKey)
         if (source == ProbeTrigger.NETWORK && discovery.network == null) {
-            activeLink?.takeIf { it.address != null }?.failLan()
+            val original = activeLink?.takeIf { it.address != null } ?: return
+            val lostAt = discovery.networkGeneration
+            scope.launch {
+                if (awaitWifiLoss(original, lostAt, { activeLink }, { discovery.networkGeneration },
+                        { discovery.network != null })) original.failLan()
+            }
         }
     }
 
@@ -257,26 +349,41 @@ class RelayMacEndpoint(
     private fun saved(id: String) = _hosts.value.firstOrNull { it.hostId == id }
 
     private suspend fun openLan(id: String, invitation: LanMac? = null): HostLink {
+        val old = saved(id)
+        val cached = if (invitation == null) old?.lastLanHost?.let { ip -> old.lastLanPort?.let { LanAddress(ip, it) } } else null
+        val pin = old?.lanCertFingerprint
+        check(invitation != null || pin != null) { "尚未验证局域网证书" }
         var opened: HostLink? = null
         var ready = false
         try {
-            return withTimeoutOrNull(LAN_CONNECT_MS) {
-                val old = saved(id)
-                val cached = old?.lastLanHost?.let { ip -> old.lastLanPort?.let { LanAddress(ip, it) } }
-                val address = invitation?.address ?: nearby.value[id]?.address ?: cached
-                    ?: nearby.map { it[id]?.address }.filterNotNull().first()
-                val net = discovery.network ?: throw IOException("未连接 Wi-Fi")
-                val pin = saved(id)?.lanCertFingerprint
-                check(invitation != null || pin != null) { "尚未验证局域网证书" }
+            return dialLan(candidates = {
+                if (discovery.network == null) throw IOException("未连接 Wi-Fi")
+                val mac = invitation ?: nearby.value[id] ?: if (cached == null) {
+                    nearby.map { it[id] }.filterNotNull().first()
+                } else null
+                discovery.candidates(mac, cached)
+            }) { candidate ->
+                val address = candidate.address
                 val tls = LanTls(pin, invitation?.prefix)
                 val url = okhttp3.HttpUrl.Builder().scheme("https").host(address.ip).port(address.port)
                     .encodedPath("/ws/lan").build()
-                val socket = HostLink(tls.client(net.socketFactory), Request.Builder().url(url).build(), address, tls)
+                val socket = HostLink(tls.client(candidate.network.socketFactory), Request.Builder().url(url).build(), address, tls)
                 opened = socket
-                val status = socket.frames.receive() as? RelayFrame.HostStatus
-                check(status?.hostId == id && status.online) { "局域网主机身份不符或离线" }
-                socket
-            }?.also { ready = true } ?: throw IOException("局域网不可达")
+                var accepted = false
+                try {
+                    val status = socket.frames.receive() as? RelayFrame.HostStatus
+                    if (status?.hostId != id || !status.online || !discovery.valid(candidate)) {
+                        throw IOException("局域网主机身份不符或离线")
+                    }
+                    accepted = true
+                    socket
+                } finally {
+                    if (!accepted) {
+                        socket.close()
+                        opened = null
+                    }
+                }
+            }.also { ready = true }
         } finally {
             if (!ready) opened?.close()
         }
@@ -316,7 +423,7 @@ class RelayMacEndpoint(
                 check(prior?.lanCertFingerprint == null || prior.lanCertFingerprint == fp) { PIN_WARNING }
                 val host = (prior ?: SavedHost(hostId = id, deviceToken = paired.deviceToken, hostInfo = paired.hostInfo))
                     .copy(deviceToken = paired.deviceToken, hostInfo = paired.hostInfo.copy(transport = LAN_TRANSPORT),
-                        lanCertFingerprint = fp, lastLanHost = mac.address.ip, lastLanPort = mac.address.port)
+                        lanCertFingerprint = fp, lastLanHost = socket.address?.ip, lastLanPort = socket.address?.port)
                     .syncRelay(paired.relayConfig, trusted = true)
                 persistHosts { it.filterNot { entry -> entry.key == id } + host }
                 if (_state.value.hostKey == id) disconnect()
@@ -326,9 +433,9 @@ class RelayMacEndpoint(
             }
         }
 
-    override fun connect(host: SavedHost) {
+    override fun connect(host: SavedHost, force: Boolean) {
         val id = host.hostId
-        if (_state.value.hostKey == id && _state.value.phase == ConnectionPhase.CONNECTED) return
+        if (_state.value.reuse(id, force)) return
         val ownGeneration = ++generation
         ++timelineGeneration
         connectionJob?.cancel()
@@ -343,9 +450,18 @@ class RelayMacEndpoint(
         connectionJob = scope.launch(Dispatchers.Main.immediate) {
             var backoff = 1_000L
             var fallback = false
+            val fastRetry = LanRetry()
+            var firstDisconnectReason: ConnReason? = null
             while (isActive) {
                 probes.reset()
                 var lan = !fallback && canProbeLan(saved(id), discovery.network != null)
+                val startedAt = SystemClock.elapsedRealtime()
+                var activeSince: Long? = null
+                fun trace(reason: ConnReason) {
+                    val route = if (lan) "lan" else "relay"
+                    Log.i("TetherConn", "generation=$ownGeneration route=$route reason=${reason.name.lowercase()} " +
+                        "first=${firstDisconnectReason?.name?.lowercase()} elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
+                }
                 val failure = try {
                     val deviceId = withContext(Dispatchers.IO) { store.deviceId }
                     _state.value = _state.value.copy(route = if (lan) RouteState.LAN_PROBING else RouteState.RELAY_CONNECTING)
@@ -353,7 +469,15 @@ class RelayMacEndpoint(
                         val latest = checkNotNull(saved(id))
                         openRelay(latest.relay ?: throw IOException("等待局域网连接，尚未配置中继"), id, latest.access)
                     }
-                    runConnection(id, deviceId, socket, onSwitchToLan = { lan = true }) { backoff = 1_000L }
+                    runConnection(id, deviceId, socket, onSwitchToLan = {
+                        lan = true
+                        activeSince = null
+                    }) {
+                        backoff = 1_000L
+                        activeSince = SystemClock.elapsedRealtime()
+                        trace(ConnReason.CONNECTED)
+                        activeLink?.trace(ConnReason.CONNECTED)
+                    }
                     IOException("主机连接已关闭")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -364,21 +488,40 @@ class RelayMacEndpoint(
                 val code = (failure as? RemoteCallException)?.code
                 if (code == "lan_pin_mismatch") warnPin(id)
                 val recovery = recoveryAfter(code, lan, saved(id), reconnectEnabled())
-                fallback = recovery == Recovery.FALLBACK
+                val reason = when (code) {
+                    "lan_pin_mismatch" -> ConnReason.LAN_PIN_MISMATCH
+                    "invalid_device_token" -> ConnReason.INVALID_DEVICE_TOKEN
+                    else -> (failure as? LinkFailure)?.reason ?: ConnReason.CLOSED
+                }
+                if (activeSince != null || firstDisconnectReason == null) firstDisconnectReason = reason
+                trace(reason)
+                val fast = lan && activeSince != null && recovery != Recovery.STOP && code == null &&
+                    discovery.network != null && fastRetry.allow(SystemClock.elapsedRealtime() - checkNotNull(activeSince))
+                fallback = !fast && recovery == Recovery.FALLBACK
+                if (fast) trace(ConnReason.FAST_RETRY)
+                if (fallback) trace(ConnReason.FALLBACK)
                 val retry = recovery != Recovery.STOP
                 changeHostStatus(id) { it.copy(online = null, rttMs = null) }
                 _state.value = _state.value.copy(
                     route = RouteState.DISCONNECTED,
                     phase = if (retry) ConnectionPhase.RECONNECTING else ConnectionPhase.ERROR,
                     rttMs = null,
-                    error = if (fallback) null else failure.message ?: "主机连接失败",
+                    reconnecting = retry,
+                    error = when {
+                        code == "invalid_device_token" -> "设备令牌已失效，请重新配对"
+                        fallback || fast -> null
+                        else -> failure.message ?: "主机连接失败"
+                    },
                 )
-                if (!retry) break
-                if (fallback) continue
+                if (!retry) {
+                    trace(ConnReason.STOP)
+                    break
+                }
+                if (fallback || fast) continue
                 probes.waitToRetry(backoff)
                 backoff = (backoff * 2).coerceAtMost(30_000)
                 if (!reconnectEnabled()) {
-                    _state.value = _state.value.copy(phase = ConnectionPhase.ERROR)
+                    _state.value = _state.value.copy(phase = ConnectionPhase.ERROR, reconnecting = false)
                     break
                 }
             }
@@ -443,17 +586,22 @@ class RelayMacEndpoint(
                             readActive(id, deviceId, next, false, authenticated)
                             return@coroutineScope
                         }
-                        val before = _state.value.sessionState
+                        // 认证恢复会先整体推进游标，再按序分发补发事件。等分发完毕才冻结候选游标。
+                        val baseline = initial.replay.withLock { _state.value }
+                        if (baseline.phase != ConnectionPhase.CONNECTED) continue
+                        val before = baseline.sessionState
                         val host = checkNotNull(saved(id))
+                        next.trace(ConnReason.AUTH_START)
                         next.send(AppFrame.Hello(deviceId, host.deviceToken, before.latestSeq, streamId = before.streamId))
                         val ok = withTimeoutOrNull(12_000) { next.payload() as? AppFrame.Ok }
-                            ?: throw IOException("等待局域网认证超时")
+                            ?: throw LinkFailure(ConnReason.AUTH_TIMEOUT, "等待局域网认证超时")
                         check(ok.hostInfo.hostId == id)
                         val catchUp = LanCatchUp(before.streamId, before.latestSeq, ok)
                         val promoted = catchUp.awaitPromotion({ _state.value }, next::payload)
                             ?: throw IOException("局域网事件未追平")
                         // 在主线程同一个非挂起区间转移读写权，旧连接只接收自己的 RPC 响应。
                         currentCoroutineContext().ensureActive()
+                        if (initial.requests.snapshotSync.pending || _state.value.authentication != baseline.authentication) continue
                         val relayCursor = _state.value.sessionState.latestSeq
                         initial.requests.beginDrain()
                         active = next
@@ -504,6 +652,7 @@ class RelayMacEndpoint(
         return _state.value.copy(
             authentication = ++authentication,
             phase = ConnectionPhase.CONNECTED,
+            reconnecting = false,
             route = if (socket.address != null) RouteState.LAN_ACTIVE else RouteState.RELAY_ACTIVE,
             hostInfo = ok.hostInfo.copy(transport = socket.transport),
             sessionState = recovered,
@@ -514,12 +663,19 @@ class RelayMacEndpoint(
     private suspend fun readActive(
         id: String, deviceId: String, socket: HostLink, promoted: Boolean, authenticated: () -> Unit,
     ): Unit = coroutineScope {
-        var sentPing: RelayPing? = null
         val heartbeat = launch {
             while (isActive && !socket.requests.draining) {
-                sentPing = socket.ping()
+                socket.ping { rtt ->
+                    launch update@{
+                        if (activeLink !== socket) return@update
+                        _state.value = _state.value.copy(rttMs = rtt)
+                        changeHostStatus(id) { it.copy(rttMs = rtt, transport = socket.transport) }
+                    }
+                }
                 delay(15_000)
-                if (!socket.requests.draining && sentPing != null) throw IOException("主机心跳超时")
+                if (!socket.requests.draining && socket.pulse.idle()) {
+                    throw LinkFailure(ConnReason.HEARTBEAT_IDLE_TIMEOUT, "主机心跳超时")
+                }
             }
         }
         var since: Long? = null
@@ -529,28 +685,19 @@ class RelayMacEndpoint(
             val current = _state.value.sessionState
             since = current.latestSeq
             _state.value = _state.value.copy(phase = ConnectionPhase.AUTHENTICATING, error = null)
+            socket.trace(ConnReason.AUTH_START)
             socket.send(AppFrame.Hello(deviceId, checkNotNull(saved(id)).deviceToken, current.latestSeq, streamId = current.streamId))
-            timeout = launch {
-                delay(12_000)
-                throw IOException("等待主机认证超时")
-            }
+            timeout = launch { authDeadline() }
         }
         if (!promoted) {
             if (socket.address != null) hello()
             else timeout = launch {
                 delay(12_000)
-                throw IOException("等待主机状态超时")
+                throw LinkFailure(ConnReason.HANDSHAKE_TIMEOUT, "等待主机状态超时")
             }
         }
         while (true) {
-            when (val frame = socket.requests.nextFrame(socket.frames) ?: break) {
-                is RelayFrame.Pong -> {
-                    val ping = sentPing?.takeIf { it.ts == frame.ts } ?: continue
-                    sentPing = null
-                    val rtt = SystemClock.elapsedRealtime() - ping.startedAt
-                    _state.value = _state.value.copy(rttMs = rtt)
-                    changeHostStatus(id) { it.copy(rttMs = rtt, transport = socket.transport) }
-                }
+            when (val frame = socket.requests.nextFrame(socket.frames.channel, socket.frames::unpack) ?: break) {
                 is RelayFrame.HostStatus -> {
                     if (frame.hostId != id) continue
                     changeHostStatus(id) { it.copy(online = frame.online) }
@@ -558,8 +705,9 @@ class RelayMacEndpoint(
                         if (socket.address != null) throw IOException("局域网主机离线")
                         timeout?.cancel()
                         since = null
+                        socket.requests.snapshotSync.cancel()
                         socket.requests.fail("主机当前离线")
-                        _state.value = _state.value.copy(phase = ConnectionPhase.HOST_OFFLINE, error = null)
+                        _state.value = _state.value.copy(phase = ConnectionPhase.HOST_OFFLINE, reconnecting = true, error = null)
                     } else if (since == null && _state.value.phase != ConnectionPhase.CONNECTED) hello()
                 }
                 is RelayFrame.Forward -> when (val payload = frame.payload) {
@@ -572,21 +720,37 @@ class RelayMacEndpoint(
                         ensureActive()
                         val previous = _state.value.sessionState
                         val result = recover(id, socket, payload, cursor)
-                        _state.value = result
-                        authenticated()
-                        publishHostState(id, result.sessionState)
-                        if (result.sessionState.snapshotGeneration == previous.snapshotGeneration &&
-                            result.sessionState.latestSeq > cursor) {
-                            for (event in payload.missedEvents) {
-                                if (socket.requests.draining) break
-                                _liveEvents.emit(HostEvent(id, event))
+                        socket.replay.withLock {
+                            _state.value = result
+                            authenticated()
+                            publishHostState(id, result.sessionState)
+                            if (result.sessionState.snapshotGeneration == previous.snapshotGeneration &&
+                                result.sessionState.latestSeq > cursor) {
+                                for (event in payload.missedEvents) _liveEvents.emit(HostEvent(id, event))
                             }
                         }
                     }
                     is AppFrame.AuthError -> throw RemoteCallException(payload.code, payload.message)
                     is AppFrame.Event -> {
                         val current = _state.value.sessionState
-                        if (_state.value.phase != ConnectionPhase.CONNECTED || !payload.acceptsAfter(current.latestSeq)) continue
+                        if (_state.value.phase != ConnectionPhase.CONNECTED) continue
+                        if (payload.isSnapshotInvalidated || payload.hasGapAfter(current.latestSeq)) {
+                            if (payload.isSnapshotInvalidated && !current.snapshotInvalidated) {
+                                _state.value = _state.value.copy(sessionState = current.copy(snapshotInvalidated = true))
+                            }
+                            socket.requests.snapshotSync.refresh(this, payload, socket::trace,
+                                fetch = { method, requestId -> rpc(method, id, id = requestId) },
+                                current = { _state.value.sessionState },
+                            ) { refreshed ->
+                                if (activeLink === socket) {
+                                    sessionPageRequests.resetHost(id)
+                                    _state.value = _state.value.copy(sessionState = refreshed)
+                                    publishHostState(id, refreshed)
+                                }
+                            }
+                            continue
+                        }
+                        if (!payload.acceptsAfter(current.latestSeq)) continue
                         val updated = SessionReducer.apply(current, payload)
                         _state.value = _state.value.copy(sessionState = updated)
                         if (current.runners != updated.runners || current.pendingCount != updated.pendingCount) {
@@ -638,10 +802,10 @@ class RelayMacEndpoint(
         var legacy = false
         try {
             val host = saved(id) ?: return status
-            val ping = socket.ping()
+            val pong = socket.pulse.probe(socket::send)
             if (socket.address != null) socket.send(AppFrame.Probe(deviceId, host.deviceToken))
             withTimeoutOrNull(4_000) {
-                while (status.online == null || status.rttMs == null || (status.online == true && !snapshotReceived)) {
+                while (status.online == null || (status.online == true && !snapshotReceived)) {
                     when (val frame = socket.frames.receive()) {
                         is RelayFrame.HostStatus -> {
                             if (frame.hostId != host.hostId) continue
@@ -649,9 +813,6 @@ class RelayMacEndpoint(
                             if (frame.online && !snapshotReceived) {
                                 socket.send(if (legacy) AppFrame.Hello(deviceId, host.deviceToken, 0) else AppFrame.Probe(deviceId, host.deviceToken))
                             }
-                        }
-                        is RelayFrame.Pong -> if (frame.ts == ping.ts) {
-                            status = status.copy(rttMs = SystemClock.elapsedRealtime() - ping.startedAt)
                         }
                         is RelayFrame.Forward -> when (val payload = frame.payload) {
                             is AppFrame.ProbeOk -> if (payload.hostInfo.hostId == host.hostId) {
@@ -688,6 +849,7 @@ class RelayMacEndpoint(
                         else -> Unit
                     }
                 }
+                status = status.copy(rttMs = pong.await())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1042,10 +1204,10 @@ class RelayMacEndpoint(
         method: String,
         expectedHostKey: String?,
         params: JsonObject = buildJsonObject {},
+        id: String = UUID.randomUUID().toString(),
     ): JsonElement = withContext(Dispatchers.Main.immediate) {
         val hostKey = requireConnected(expectedHostKey)
         val socket = checkNotNull(activeLink) { "主机连接已断开" }
-        val id = UUID.randomUUID().toString()
         val request = AppFrame.RpcRequest(id, method, params)
         // 保持挂载和卸载的发出顺序，避免后台编码调度颠倒同一视口的操作。
         val frame = RelayFrame.Forward(request)

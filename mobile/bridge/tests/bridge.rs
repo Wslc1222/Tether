@@ -80,6 +80,7 @@ async fn run_host(
                         secrets.insert(params["key"].as_str().unwrap().to_owned(), params["value"].clone());
                         json!({"ok": true})
                     }
+                    "plugins.list" => json!({"plugins":[]}),
                     "bots.list" => json!({"bots": [{"id": "mobile", "display_name": "手机"}], "statuses": [{"bot_id":"mobile","display_name":"手机","state":"connected"}]}),
                     "core.list_pending_approvals" => json!({"s1": {"session_id": "s1", "id": "approve"}}),
                     "core.list_pending_questions" => json!({}),
@@ -984,10 +985,19 @@ async fn start_remote_host(root: &std::path::Path) -> (tether_plugins::PluginHos
     let ws = runtime
         .add_workspace(&workspace, AccessMode::ReadOnly)
         .unwrap();
-    let host = PluginHost::discover_in_with_settings(
+    // 真实桌面宿主会响应 bots.list，默认 NoopHostBridge 会让每轮预热都失败。
+    struct EmptyBots;
+    impl tether_plugins::HostBridge for EmptyBots {
+        fn call_bots(&self, _: &str, method: &str, _: Value) -> tether_plugins::BridgeFuture {
+            assert_eq!(method, "bots.list");
+            Box::pin(async { Ok(json!({"bots":[], "statuses":[]})) })
+        }
+    }
+    let host = PluginHost::discover_in_with_settings_and_bridge(
         runtime,
         [plugins],
         PluginSettingsStore::new(root.join("settings.json"), memory),
+        Arc::new(EmptyBots),
     );
     assert!(
         host.discovery_issues().is_empty(),
@@ -1105,16 +1115,27 @@ for line in sys.stdin:
         assert_eq!(auth["type"], "auth.ok", "{auth}");
         assert_eq!(auth["snapshot"]["plugins"][0]["id"], "demo");
         if conn == "a" {
-            let badge = relay_receive(&mut relay).await;
-            assert_eq!(badge["type"], "relay.broadcast");
-            assert_eq!(badge["conn_ids"], json!(["a"]));
-            assert_eq!(badge["payload"]["event"], "plugins.changed");
-            let plugin = &badge["payload"]["data"]["plugin"];
-            assert_eq!(plugin["id"], "mobile-bridge");
-            assert_eq!(
-                plugin["header_badges"]["mobile_status"]["tooltip"],
-                "手机远控 · 1 台设备在线"
-            );
+            // 快速握手可能先于宿主回送启动期的角标更新。逐帧校验，直到在线角标生效。
+            let mut seq = auth["latest_seq"].as_u64().unwrap();
+            timeout(WAIT, async {
+                loop {
+                    let badge = relay_receive(&mut relay).await;
+                    assert_eq!(badge["type"], "relay.broadcast");
+                    assert_eq!(badge["conn_ids"], json!(["a"]));
+                    assert_eq!(badge["payload"]["event"], "plugins.changed");
+                    seq += 1;
+                    assert_eq!(badge["payload"]["seq"], seq);
+                    let plugin = &badge["payload"]["data"]["plugin"];
+                    assert_eq!(plugin["id"], "mobile-bridge");
+                    if plugin["header_badges"]["mobile_status"]["tooltip"]
+                        == "手机远控 · 1 台设备在线"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("未收到首台设备在线角标");
         }
     }
     let rpc = async |relay: &mut Relay, events: &mut Vec<Value>, method: &str, params: Value| {

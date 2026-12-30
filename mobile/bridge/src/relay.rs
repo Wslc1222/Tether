@@ -64,7 +64,7 @@ pub(crate) enum ConnKey {
 pub(crate) enum Event {
     LanReady {
         id: u64,
-        outgoing: mpsc::Sender<Value>,
+        outgoing: crate::lan::Outgoing,
     },
     Ready {
         outgoing: mpsc::Sender<Value>,
@@ -132,7 +132,7 @@ pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
             if incoming.send(Event::Ready { outgoing }).await.is_err() {
                 return;
             }
-            serve(socket, queued, &incoming, None).await;
+            serve(socket, queued, &incoming, None, encode).await;
             if incoming.send(Event::Disconnected).await.is_err() {
                 return;
             }
@@ -147,34 +147,37 @@ pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
     }
 }
 
-pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn serve<T, S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
-    mut queued: mpsc::Receiver<Value>,
+    mut queued: mpsc::Receiver<T>,
     incoming: &mpsc::Sender<Event>,
     lan: Option<u64>,
+    encode_queued: impl Fn(T) -> Option<String>,
 ) {
     let mut last_received = Instant::now();
     let mut heartbeats = interval_at(last_received + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     heartbeats.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    while !queued.is_closed() {
+    let started = last_received;
+    let reason = loop {
         let frame = tokio::select! {
-            _ = incoming.closed() => break,
+            _ = incoming.closed() => break "host_closed",
             _ = heartbeats.tick() => {
                 if last_received.elapsed() >= HEARTBEAT_TIMEOUT {
-                    break;
+                    break "idle_timeout";
                 }
-                json!({"type": "relay.ping", "ts": timestamp_ms()})
+                json!({"type": "relay.ping", "ts": timestamp_ms()}).to_string()
             }
             value = queued.recv() => {
-                let Some(value) = value else { break };
+                let Some(value) = value else { break "queue_closed" };
                 if queued.is_closed() {
-                    break;
+                    break "queue_closed";
                 }
-                value
+                let Some(text) = encode_queued(value) else { break "frame_too_large" };
+                text
             }
             message = socket.next() => {
-                let Some(Ok(message)) = message else { break };
+                let Some(Ok(message)) = message else { break "peer_closed" };
                 last_received = Instant::now();
                 let event = match message {
                     Message::Text(text) => match serde_json::from_str(&text) {
@@ -189,39 +192,50 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         Ok(RelayFrame::ClientDisconnected { conn_id }) if lan.is_none() => Event::ClientDisconnected { conn_id: ConnKey::Relay(conn_id) },
                         Ok(RelayFrame::Ping { ts }) => {
                             let pong = json!({"type": "relay.pong", "ts": ts, "relay_ts": timestamp_ms()});
-                            if !send(&mut socket, pong).await {
-                                break;
+                            if let Err(reason) = send(&mut socket, pong.to_string()).await {
+                                break reason;
                             }
                             continue;
                         }
                         _ => continue,
                     },
                     Message::Ping(_) => {
-                        if !matches!(timeout(IO_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
-                            break;
+                        match timeout(IO_TIMEOUT, socket.flush()).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(_)) => break "peer_closed",
+                            Err(_) => break "write_timeout",
                         }
                         continue;
                     }
                     Message::Close(_) => {
                         let _ = timeout(IO_TIMEOUT, socket.flush()).await;
-                        break;
+                        break "peer_closed";
                     }
                     _ => continue,
                 };
-                if !matches!(timeout(IO_TIMEOUT, incoming.send(event)).await, Ok(Ok(()))) {
-                    break;
+                match timeout(IO_TIMEOUT, incoming.send(event)).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(_)) => break "host_closed",
+                    Err(_) => break "queue_full",
                 }
                 continue;
             }
         };
 
-        if !send(&mut socket, frame).await {
-            break;
+        if let Err(reason) = send(&mut socket, frame).await {
+            break reason;
         }
-    }
+    };
+    let kind = if lan.is_some() { "lan" } else { "relay" };
+    eprintln!(
+        "{kind} id={} {reason} elapsed_ms={} depth={}",
+        lan.unwrap_or_default(),
+        started.elapsed().as_millis(),
+        queued.len()
+    );
 }
 
-fn encode(mut frame: Value) -> Option<String> {
+pub(crate) fn encode(mut frame: Value) -> Option<String> {
     // 按带中继信封的实际 UTF-8 字节数计量，Base64 后的文件可能超过单帧上限。
     let mut text = frame.to_string();
     if text.len() > MAX_WIRE_BYTES {
@@ -249,15 +263,13 @@ fn encode(mut frame: Value) -> Option<String> {
 
 pub(crate) async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-    frame: Value,
-) -> bool {
-    let Some(text) = encode(frame) else {
-        return false;
-    };
-    matches!(
-        timeout(IO_TIMEOUT, socket.send(Message::Text(text.into()))).await,
-        Ok(Ok(()))
-    )
+    text: String,
+) -> Result<(), &'static str> {
+    match timeout(IO_TIMEOUT, socket.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("peer_closed"),
+        Err(_) => Err("write_timeout"),
+    }
 }
 
 pub(crate) fn timestamp_ms() -> u64 {
