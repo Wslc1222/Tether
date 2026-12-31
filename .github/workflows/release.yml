@@ -1,0 +1,419 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            mobile/bridge
+
+      - name: Resolve version identifier
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="dev-${COMMIT_SHA:0:7}"
+          fi
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+          printf 'Building macOS artifact for version: %s\n' "$VERSION"
+
+      - name: Inspect Xcode and Metal toolchain
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcrun -f metal
+
+      - name: Build and package Tether.app
+        env:
+          TETHER_CODESIGN_IDENTITY: "-"
+          TETHER_DEFAULT_UPDATE_URL: ""
+        run: |
+          set -euo pipefail
+          ./scripts/package-macos.sh
+
+      - name: Archive and verify macOS bundle
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          archive_path="release-assets/Tether-${VERSION}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/Tether.app "$archive_path"
+
+          verify_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tether-macos-verify.XXXXXX")"
+          trap 'rm -rf "$verify_dir"' EXIT
+          ditto -x -k "$archive_path" "$verify_dir"
+          codesign --verify --deep --strict "$verify_dir/Tether.app"
+
+          if find "$verify_dir/Tether.app" \( -name '.env' -o -name '.env.*' -o -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' \) | grep -q .; then
+            echo "Error: Unexpected local secret or database file found inside Tether.app" >&2
+            exit 1
+          fi
+          ls -lh "$archive_path"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release-assets/Tether-*-macos-arm64.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (APK)
+    runs-on: ubuntu-24.04
+    outputs:
+      signing_mode: ${{ steps.sign_setup.outputs.signing_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve version identifier
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="dev-${COMMIT_SHA:0:7}"
+          fi
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+          printf 'Building Android artifact for version: %s\n' "$VERSION"
+
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "Error: ANDROID_HOME / ANDROID_SDK_ROOT is not set" >&2
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+
+          # Avoid SIGPIPE from `yes` failing under `pipefail`
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          set -o pipefail
+
+          "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0"
+          test -d "$SDK_ROOT/platforms/android-36"
+          test -d "$SDK_ROOT/build-tools/35.0.0"
+
+      - name: Prepare Android signing keystore
+        id: sign_setup
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore_path="$RUNNER_TEMP/tether-release.jks"
+          rm -f "$keystore_path"
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+              echo "Error: ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD is missing." >&2
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$keystore_path"
+            chmod 600 "$keystore_path"
+            ks_pass="$ANDROID_KEYSTORE_PASSWORD"
+            key_alias="$ANDROID_KEY_ALIAS"
+            key_pass="$ANDROID_KEY_PASSWORD"
+            signing_mode="fixed"
+          else
+            ks_pass="$(openssl rand -hex 24)"
+            key_pass="$ks_pass"
+            key_alias="tether-opensource"
+            printf '::add-mask::%s\n' "$ks_pass"
+            keytool -genkeypair -noprompt \
+              -keystore "$keystore_path" \
+              -storetype JKS \
+              -storepass "$ks_pass" \
+              -keypass "$key_pass" \
+              -alias "$key_alias" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=Tether Open Source Build, O=Tether"
+            chmod 600 "$keystore_path"
+            signing_mode="ephemeral"
+          fi
+
+          {
+            printf 'TETHER_ANDROID_KEYSTORE=%s\n' "$keystore_path"
+            printf 'TETHER_ANDROID_KEYSTORE_PASSWORD=%s\n' "$ks_pass"
+            printf 'TETHER_ANDROID_KEY_ALIAS=%s\n' "$key_alias"
+            printf 'TETHER_ANDROID_KEY_PASSWORD=%s\n' "$key_pass"
+          } >> "$GITHUB_ENV"
+          printf 'signing_mode=%s\n' "$signing_mode" >> "$GITHUB_OUTPUT"
+          printf 'Android signing mode: %s\n' "$signing_mode"
+
+      - name: Build release APK
+        working-directory: mobile/android
+        env:
+          TETHER_ANDROID_DEFAULT_UPDATE_URL: ""
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Package and verify APK signature
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          apk_src="$(find mobile/android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          if [[ -z "$apk_src" || ! -f "$apk_src" ]]; then
+            echo "Error: Release APK not found" >&2
+            exit 1
+          fi
+          apk_dst="release-assets/Tether-${VERSION}-android.apk"
+          cp "$apk_src" "$apk_dst"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$apk_dst"
+          ls -lh "$apk_dst"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/tether-release.jks"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apk
+          path: release-assets/Tether-*-android.apk
+          if-no-files-found: error
+
+  build-relay:
+    name: Build Relay (linux-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile/relay
+
+      - name: Resolve version identifier
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="dev-${COMMIT_SHA:0:7}"
+          fi
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+          printf 'Building relay artifact for version: %s\n' "$VERSION"
+
+      - name: Build tether-relay
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path mobile/relay/Cargo.toml
+
+      - name: Package relay archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          pkg_name="tether-relay-${VERSION}-linux-${ARCH}"
+          pkg_dir="release-stage/${pkg_name}"
+          mkdir -p "$pkg_dir" release-assets
+          install -m 755 mobile/relay/target/release/tether-relay "$pkg_dir/tether-relay"
+          install -m 644 mobile/relay/deploy/Caddyfile.example "$pkg_dir/Caddyfile.example"
+          install -m 644 mobile/relay/deploy/tether-relay.service "$pkg_dir/tether-relay.service"
+          tar -czf "release-assets/${pkg_name}.tar.gz" -C release-stage "$pkg_name"
+          ls -lh "release-assets/${pkg_name}.tar.gz"
+
+      - name: Upload relay artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-relay-linux-${{ matrix.arch }}
+          path: release-assets/tether-relay-*-linux-*.tar.gz
+          if-no-files-found: error
+
+  dry-run:
+    name: Dry-Run Release Bundle
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build-macos, build-android, build-relay]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist-release
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist-release
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload dry-run release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-dry-run
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Write dry-run summary
+        env:
+          ANDROID_SIGNING_MODE: ${{ needs.build-android.outputs.signing_mode }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="dev-${COMMIT_SHA:0:7}"
+          fi
+          {
+            printf '### Release Dry-Run Artifacts (`%s`)\n' "$VERSION"
+            echo ""
+            printf 'Android signing mode: `%s`\n' "$ANDROID_SIGNING_MODE"
+            echo ""
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in dist-release/*; do
+              name="$(basename "$f")"
+              size="$(du -h "$f" | cut -f1)"
+              printf '| `%s` | %s |\n' "$name" "$size"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build-macos, build-android, build-relay]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist-release
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist-release
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ANDROID_SIGNING_MODE: ${{ needs.build-android.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          notes_file="$RUNNER_TEMP/release-notes.md"
+
+          if [[ "$ANDROID_SIGNING_MODE" == "fixed" ]]; then
+            android_sign_note="Android 安装包使用仓库托管的固定发布签名，支持跨版本覆盖升级。"
+          else
+            android_sign_note="Android 安装包使用一次性开源构建临时签名（未配置固定签名密钥）；跨版本更新前需先卸载旧版。"
+          fi
+
+          {
+            printf '%s\n' "## 产物清单"
+            printf '\n'
+            printf '%s\n' "| 文件 | 平台 / 用途 |"
+            printf '%s\n' "| --- | --- |"
+            printf '| `Tether-%s-macos-arm64.zip` | macOS 14.0+（Apple Silicon）桌面应用 `Tether.app` |\n' "$TAG"
+            printf '| `Tether-%s-android.apk` | Android 远控客户端 |\n' "$TAG"
+            printf '| `tether-relay-%s-linux-x86_64.tar.gz` | Linux `x86_64` 自托管 WSS 中继（含 Caddyfile 与 systemd 示例） |\n' "$TAG"
+            printf '| `tether-relay-%s-linux-arm64.tar.gz` | Linux `arm64` 自托管 WSS 中继（含 Caddyfile 与 systemd 示例） |\n' "$TAG"
+            printf '%s\n' "| \`SHA256SUMS.txt\` | 所有产物 SHA-256 校验和 |"
+            printf '\n'
+            printf '%s\n' "## 构建与安全说明"
+            printf '\n'
+            printf '%s\n' "- 本次安装包由 GitHub Actions 基于公开源码干净构建，**不含任何个人更新源或个人中继地址**。"
+            printf '%s\n' "- **macOS 安装与校验**："
+            printf '%s\n' "  1. 确认下载来源为本仓库官方 GitHub Releases 页面，并使用 \`grep -E '  Tether-.*-macos-arm64\\.zip$' SHA256SUMS.txt | shasum -a 256 -c -\` 校验对应安装包哈希，确认终端输出对应文件显示 \`OK\` 后再继续解压安装；"
+            printf '%s\n' "  2. 解压后将 \`Tether.app\` 拖入 \`/Applications\`；因未接入 Apple 公证，确认信任后按 [Apple 官方指引](https://support.apple.com/en-us/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」以放行运行。"
+            printf -- '- **Android 签名说明**：%s\n' "$android_sign_note"
+          } > "$notes_file"
+
+          extra_flags=()
+          if [[ "$TAG" == *-* ]]; then
+            extra_flags+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --repo "$REPO" --clobber
+            echo "Release ${TAG} already exists; uploaded updated assets and preserved existing release notes."
+          else
+            gh release create "$TAG" dist-release/* --repo "$REPO" --title "Tether $TAG" --notes-file "$notes_file" --generate-notes "${extra_flags[@]}"
+          fi

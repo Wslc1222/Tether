@@ -6,6 +6,7 @@
 
 **基于 Rust + GPUI 的原生 macOS 多 Agent 指挥台，打通本地 CLI、云端 Bot、插件生态与手机远控。**
 
+[![GitHub Releases](https://img.shields.io/badge/Releases-GitHub-29364A?style=flat-square&logo=github&logoColor=8FF2DE)](https://github.com/Wslc1222/Tether/releases)
 ![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B-121724?style=flat-square&logo=apple&logoColor=white)
 ![Rust + GPUI](https://img.shields.io/badge/Rust%20%2B%20GPUI-Native-29364A?style=flat-square&logo=rust&logoColor=8FF2DE)
 ![Plugin v3](https://img.shields.io/badge/Plugin-v3-29364A?style=flat-square)
@@ -121,6 +122,21 @@ flowchart TB
 
 ## 快速上手、预览与打包安装
 
+### 预编译安装包（GitHub Releases）
+
+发布正式版本后，可在 [GitHub Releases](https://github.com/Wslc1222/Tether/releases) 获取各平台预编译产物与 `SHA256SUMS.txt` 校验和（当前尚未发布首个正式包时，请参考下方源码构建，或由维护者推送 `v*` 标签触发自动构建）：
+
+- **macOS（Apple Silicon）**：`Tether-<version>-macos-arm64.zip`
+- **Android 远控端**：`Tether-<version>-android.apk`
+- **自托管中继（Linux）**：`tether-relay-<version>-linux-x86_64.tar.gz` / `tether-relay-<version>-linux-arm64.tar.gz`
+
+所有 Release 均由 GitHub Actions 基于公开源码干净构建，**不含任何个人更新源或中继配置**。
+
+- **macOS 安装与校验**：
+  1. 确认下载来源为本仓库官方 GitHub Releases 页面，并使用 `grep -E '  Tether-.*-macos-arm64\.zip$' SHA256SUMS.txt | shasum -a 256 -c -` 校验对应安装包哈希，确认终端输出对应文件显示 `OK` 后再继续解压安装；
+  2. 解压后将 `Tether.app` 拖入 `/Applications`；因未接入 Apple 公证，确认信任后按 [Apple 官方指引](https://support.apple.com/en-us/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」以放行运行。
+- **触发自动发版**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）自动构建并发布 Release；也可在 GitHub Actions 页面手动触发 `Release` 工作流干跑验证三端产物。
+
 ### 环境要求
 
 - **操作系统**：macOS 14.0+（`MACOSX_DEPLOYMENT_TARGET=14.0`）
@@ -186,6 +202,9 @@ cd mobile/android && ./gradlew assembleDebug
 
 ```text
 Tether/
+├── .github/
+│   └── workflows/
+│       └── release.yml         # GitHub Actions 三端自动发版与干跑工作流
 ├── Cargo.toml                  # Rust Workspace（MIT License，dev 精简 debuginfo 配置）
 ├── BUILD_NUMBER                # 单源构建号（可由 TETHER_VERSION_CODE 覆盖）
 ├── README.md
