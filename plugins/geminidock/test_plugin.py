@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,17 +34,27 @@ with (root / "calls").open("a") as f:
 def value(name):
     return args[args.index(name) + 1]
 
+early_exit = {
+    "legacy13": {},
+    "queued13": dict(dispatch_phase="queued", not_started=True),
+    "sending": dict(dispatch_phase="sending", stop_verified=True),
+    "maybe_sent": dict(dispatch_phase="queued", not_started=True, maybe_sent=True),
+    "stop_failed": dict(dispatch_phase="queued", not_started=True, stop_verified=False),
+}
+
 def stop(*_):
     if mode == "kill":
         return
+    if mode == "slow_stop":
+        time.sleep(.45)
     if "state" in globals():
-        if mode == "queued13":
-            state["status"] = "failed"
+        if mode in early_exit:
+            state.update(status="failed", **early_exit[mode])
         elif mode not in ("exit13", "missing130"):
-            state["stop_verified"] = mode == "verified"
+            state["stop_verified"] = mode in ("verified", "slow_stop")
         file.write_text(json.dumps(state))
     (root / "term").touch()
-    sys.exit(13 if mode in ("exit13", "queued13") else 130)
+    sys.exit(13 if mode == "exit13" or mode in early_exit else 130)
 
 signal.signal(signal.SIGTERM, stop)
 if args[0] == "check":
@@ -67,7 +78,13 @@ elif args[0] == "prepare-pool":
         (root / "ready").touch()
         time.sleep(30)
     if mode == "locked":
+        print("屏幕已锁定 password=private", file=sys.stderr)
         sys.exit(11)
+    if mode == "menu":
+        print("menu_empty --dir private")
+        sys.exit(13)
+    if mode == "silent_failure":
+        print("previous_command", file=sys.stderr)
     cid = "(待发现)" if mode == "unknown" else f"c-{pid}"
     with (root / "dispatch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -118,14 +135,33 @@ else:
     if mode == "linked_task":
         task.rename(root / "elsewhere")
         task.symlink_to(root / "elsewhere")
-    if mode in ("dispatch", "queued13"):
+    if mode == "dispatch" or mode in early_exit:
         state["status"] = "queued"
-    if mode == "queued13":
+    if mode in early_exit:
         del state["conv_id"]
+    if mode in ("state_error", "stderr_error", "silent_failure"):
+        state.update(status="failed", error="menu_empty\x00   未连接 token=private")
+        if mode == "stderr_error":
+            state["dir"] = str(root)
+        if mode == "silent_failure":
+            del state["error"]
+        else:
+            print("x" * 80000 + "\n\x1b[31m派发受阻\x1b[0m Authorization: Bearer private",
+                  file=sys.stderr)
+        file.write_text(json.dumps(state))
+        sys.exit(13)
     if mode == "unhealthy":
         state["status"] = "failed"
+    if mode == "uncertain_running":
+        state["maybe_sent"] = True
     file.write_text(json.dumps(state))
-    if mode in ("verified", "unverified", "exit13", "queued13", "missing130", "kill", "hang", "dispatch"):
+    if mode == "uncertain_running":
+        deadline = time.monotonic() + 4
+        while not (root / "observed").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        state["maybe_sent"] = False
+    if mode in early_exit or mode in ("verified", "slow_stop", "unverified", "exit13",
+                                      "missing130", "kill", "hang", "dispatch"):
         (root / "ready").touch()
         time.sleep(30)
     if mode == "unhealthy":
@@ -144,6 +180,8 @@ else:
     if mode not in ("symlink", "linked_task"):
         result.write_bytes((root / "answer").read_bytes())
     state["status"] = "done"
+    if mode == "uncertain_final":
+        state["maybe_sent"] = True
     file.write_text(json.dumps(state))
     print(root / "secret")
 '''
@@ -174,6 +212,7 @@ class PluginTests(unittest.TestCase):
                                      "GEMINI_APP_QUALITY_GATE": "1", "STUB_MODE": ""})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("GEMINI_APP_STOP_BUDGET_SEC", None)
         self.warnings = []
 
     def request(self, key="a", **kwargs):
@@ -261,6 +300,61 @@ class PluginTests(unittest.TestCase):
                 self.assertFalse(any(e["type"] == "external_session_id" for e in t.events))
         self.assertEqual(len(self.calls()), 4)
 
+    def test_error_origin_and_redaction(self):
+        for mode, detail, advice in (
+                ("state_error", "menu_empty 未连接", "派发队列"),
+                ("stderr_error", "派发受阻", "派发队列"),
+                ("locked", "屏幕已锁定", "解锁屏幕"),
+                ("menu", "menu_empty", "派发队列")):
+            with self.subTest(mode=mode):
+                message = self.run_turn(mode, "failed").events[-1]["message"]
+                self.assertEqual(message.split("原因：")[-1], detail)
+                self.assertIn(advice, message)
+                self.assertIn("退出码", message)
+        message = self.run_turn("silent_failure", "failed").events[-1]["message"]
+        self.assertEqual(message, engine.exit_message("任务", 13))
+
+    def test_sanitize_error_detail(self):
+        self.assertEqual(engine.sanitize_error_detail("错误 password=private", prompt="a"), "错误")
+        prompt = "private\n" * 300
+        self.assertEqual(engine.sanitize_error_detail(
+            "argv: ['private']\n错误：menu_empty\n" + prompt, prompt=prompt), "错误：menu_empty")
+        for suffix in ('"api_key": "private"', "SECRET: private", "Bearer private",
+                       "password='private value'", "geminidock --brief private",
+                       "argv: ['private']", "任务书正文：\n" + "private" * 200):
+            with self.subTest(suffix=suffix[:20]):
+                self.assertEqual(engine.sanitize_error_detail("失败 " + suffix), "失败")
+        self.assertEqual(engine.sanitize_error_detail("错误" * 500), "错误" * 120)
+
+    def test_sensitive_headers_and_folded_credentials(self):
+        for header in ("Cookie", "Set-Cookie", "proxy-AUTHORIZATION", "Authorization",
+                       "X-Api-Key", "X-Auth-Token", "password", "secret"):
+            for value in (": session=private", ":\nprivate", "\nprivate",
+                          ":\r\n  Bearer private\r\n\tcontinued\r\n  more",
+                          ": private\n  continued\n\tmore"):
+                with self.subTest(header=header, value=value):
+                    text = "menu_empty\n" + header + value
+                    self.assertEqual(engine.sanitize_error_detail(text), "menu_empty")
+        for header in ("Authorization", "Proxy-Authorization", "proxy-AUTHORIZATION"):
+            for scheme in ("Bearer", "Basic", "Token", "Digest", "ApiKey", "bearer"):
+                for payload in (
+                    f"{header}: {scheme}\nFAKE_TOKEN",
+                    f"{header}:\n  {scheme}\nFAKE_TOKEN",
+                    f"{header}: {scheme}\r\nFAKE_TOKEN\r\n  continued",
+                    f"{header}:\n  {scheme}\n  FAKE_TOKEN\n\tcontinued",
+                ):
+                    with self.subTest(payload=payload):
+                        self.assertEqual(
+                            engine.sanitize_error_detail("menu_empty\n" + payload),
+                            "menu_empty",
+                        )
+                        self.assertEqual(
+                            engine.sanitize_error_detail(payload + "\n屏幕已锁定"),
+                            "屏幕已锁定",
+                        )
+        self.assertEqual(engine.sanitize_error_detail(
+            "Cookie: private\n  more\n\x1b[31m屏幕\t已锁定\x1b[0m"), "屏幕 已锁定")
+
     def test_claimed_slot_never_dispatched_or_reported(self):
         modes = ("busy", "used", "taken", "empty_slot", "unknown_status",
                  "missing_turns", "bool_turns", "missing_task_id", "busy_pid_nonzero")
@@ -315,16 +409,39 @@ class PluginTests(unittest.TestCase):
         self.settings["cleanup_task_dir"] = False
         self.assertTrue((self.run_turn().task / "result.md").exists())
 
+    def test_completed_keeps_task_after_uncertain_send(self):
+        for mode in ("uncertain_final", "uncertain_running"):
+            with self.subTest(mode=mode):
+                self.warnings.clear()
+                turn = self.turn(mode)
+                turn.poll_interval = .25
+                record = turn.emit
+
+                def emit(event_type, **fields):
+                    if mode == "uncertain_running" and event_type == "turn_dispatched":
+                        (self.root / "observed").touch()
+                    record(event_type, **fields)
+
+                turn.emit = emit
+                turn.run()
+                self.assertEqual(turn.events[-1]["type"], "completed")
+                self.assertIs(turn._last_state["maybe_sent"], mode == "uncertain_final")
+                self.assertEqual({p.name for p in turn.task.iterdir()}, {"brief.md", "result.md", ".alive"})
+                self.assertIn("已保留任务目录供核对", self.warnings[0])
+                self.assertIn("已保留任务目录", turn.events[-2]["summary"])
+                self.assertFalse(turn.brief.exists())
+
     def test_cancel_allocation_running_verified_unverified_and_kill(self):
-        for mode in ("allocating", "verified", "queued13", "exit13", "missing130", "unverified", "kill"):
-            with self.subTest(mode=mode), patch.object(engine, "STOP_TIMEOUT", .3):
+        for mode in ("allocating", "verified", "queued13", "exit13", "missing130", "unverified",
+                     "kill", "legacy13", "sending", "maybe_sent", "stop_failed"):
+            with self.subTest(mode=mode):
                 self.warnings.clear()
                 (self.root / "ready").unlink(missing_ok=True)
                 turn = self.turn(mode)
                 thread = threading.Thread(target=turn.run)
                 thread.start()
                 self.ready()
-                turn.cancel()
+                turn.cancel(timeout=.3)
                 turn.cancel()
                 thread.join(3)
                 self.assertEqual(turn.events[-1]["type"], "cancelled")
@@ -453,19 +570,68 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=1), 0)
         self.assertTrue(all(f.get("event") == "ui.render" for f in list(frames.queue)))
 
+    def test_cancel_turn_budget(self):
+        params = dict(runner_id="geminidock.task", session_id="a", request_id="turn-a")
+        for count, budget, expected_env, expected in (
+            (1, "45", "45", 51),
+            (4, "45", "45", 66),
+            (12, "45", "45", 95),
+            (1, "80.5", "80.5", 86.5),
+            (2, "89", "89", 95),
+            (1, "100", "89", 95),
+            (2, "100", "89", 95),
+        ):
+            plugin = Plugin()
+            with patch.dict(os.environ, GEMINI_APP_STOP_BUDGET_SEC=budget):
+                target = self.turn()
+            self.assertEqual(target.env["GEMINI_APP_STOP_BUDGET_SEC"], expected_env)
+            self.assertGreaterEqual(
+                target.stop_timeout(count),
+                float(target.env["GEMINI_APP_STOP_BUDGET_SEC"]) + engine.STOP_BUDGET_MARGIN,
+            )
+            plugin.turns[("geminidock.task", "a", "turn-a")] = target
+            for i in range(count - 1):
+                other = self.turn(key=str(i))
+                other.cancel()
+                plugin.turns[("geminidock.task", str(i), "turn-" + str(i))] = other
+            with patch.object(target, "cancel") as cancel:
+                plugin.handle(dict(event="runner.cancel_turn", params=params))
+                cancel.assert_called_once_with(timeout=expected)
+        self.assertEqual(engine.environment()["GEMINI_APP_STOP_BUDGET_SEC"], "45")
+
     def test_shutdown_signals_active_job(self):
         plugin = Plugin()
         plugin.cache = self.cache
         plugin.settings = self.settings
         with patch.object(plugin.rpc, "write"), patch.object(plugin.rpc, "call"), \
-                patch.dict(os.environ, STUB_MODE="verified"):
+                patch.dict(os.environ, STUB_MODE="slow_stop"), \
+                patch.object(engine.os, "killpg", wraps=os.killpg) as killpg:
             plugin.handle(dict(event="runner.run_turn", params=dict(
                 runner_id="geminidock.task", request=self.request())))
             self.ready()
+            job, thread = next(iter(plugin.jobs.items()))
+            pid = job.proc.pid
             start = time.monotonic()
             plugin.shutdown()
             self.assertLess(time.monotonic() - start, .25)
+            self.assertTrue(thread.is_alive())
+            thread.join(2)
+            killpg.assert_called_once_with(pid, signal.SIGTERM)
             self.assertTrue((self.root / "term").exists())
+
+    def test_shutdown_disarms_pending_kill(self):
+        plugin = Plugin()
+        turn = self.turn("slow_stop", external_session_id="existing")
+        with patch.object(engine.os, "killpg", wraps=os.killpg) as killpg:
+            plugin.launch(turn, turn.run)
+            thread = plugin.jobs[turn]
+            self.ready()
+            pid = turn.proc.pid
+            turn.cancel(timeout=.3)
+            plugin.shutdown()
+            thread.join(2)
+            killpg.assert_called_once_with(pid, signal.SIGTERM)
+            self.assertTrue(turn.verified)
 
     def test_mount_diagnostics_and_refresh(self):
         workspace = str(self.ws)
@@ -646,7 +812,6 @@ class PluginTests(unittest.TestCase):
         self.assertGreaterEqual(sum(e["type"] == "activity" for e in turn.events), 1)
 
     def test_process_group_sigterm_and_sigkill_cleanup(self):
-        import signal
         child_script = self.root / "group_cli"
         child_pid_file = self.root / "grandchild.pid"
         child_script.write_text(
@@ -668,7 +833,7 @@ class PluginTests(unittest.TestCase):
 
         for ignore_term in (False, True):
             with self.subTest(ignore_term=ignore_term), \
-                    patch.object(engine, "STOP_TIMEOUT", 0.3), \
+                    patch.object(engine, "STOP_TIMEOUT", .3), \
                     patch.dict(os.environ, IGNORE_TERM="1" if ignore_term else "0"), \
                     patch.object(engine.os, "killpg", wraps=os.killpg) as killpg:
                 child_pid_file.unlink(missing_ok=True)
@@ -682,9 +847,10 @@ class PluginTests(unittest.TestCase):
                 self.assertTrue(child_pid_file.exists())
                 grandchild_pid = int(child_pid_file.read_text())
                 job.cancel()
+                job.cancel()
                 thread.join(3)
                 signals = [call.args[1] for call in killpg.call_args_list]
-                self.assertIn(signal.SIGTERM, signals)
+                self.assertEqual(signals.count(signal.SIGTERM), 1)
                 if ignore_term:
                     self.assertIn(signal.SIGKILL, signals)
                     self.assertTrue(job.killed)

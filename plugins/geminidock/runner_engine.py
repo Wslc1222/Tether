@@ -16,7 +16,12 @@ HEARTBEAT = 8
 MIN_POLL_INTERVAL = 0.25
 ALLOCATE_TIMEOUT = 120
 DISPATCH_TIMEOUT = 480
-STOP_TIMEOUT = 12
+CLI_STOP_BUDGET = 45
+STOP_GRACE = 6
+STOP_BUDGET_MARGIN = STOP_GRACE
+MAX_STOP_TIMEOUT = 95
+MAX_CLI_STOP_BUDGET = MAX_STOP_TIMEOUT - STOP_BUDGET_MARGIN
+STOP_TIMEOUT = CLI_STOP_BUDGET + STOP_GRACE
 STALE_TIMEOUT = 600
 # 多轮续跑外层安全上限：单轮 timeout_min（× 60s）乘以最大续跑倍数，再加收尾缓冲。
 MAX_CONTINUE_MULTIPLIER = 3
@@ -39,8 +44,48 @@ class TaskError(Exception):
     pass
 
 
-def exit_message(stage, code):
-    return f"{stage}失败（退出码 {code}），{ERRORS.get(code, '请检查 GeminiDock 和 Gemini.app 状态')}"
+def sanitize_error_detail(text, max_len=240, *, prompt=None):
+    if not isinstance(text, str):
+        return ""
+    # 先排除整段回显。短指令可能只是凭据字段里的一个字母，不能直接替换。
+    if prompt and ("\n" in prompt.strip() or len(prompt.strip()) > max_len):
+        text = text.replace(prompt.strip(), "")
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    # Authorization/Proxy-Authorization 头或其下一行仅含认证 scheme 时，继续擦除下一行凭据值及缩进续行。
+    text = re.sub(
+        r"""(?im)\b(?:proxy-)?authorization["']?[ \t]*[:=：][ \t]*"""
+        r"""(?:\r?\n[ \t]*)*(?:bearer|basic|token|digest|apikey|api[_-]?key|negotiate|ntlm)[ \t]*"""
+        r"""(?:\r?\n[ \t]*)+[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*""",
+        "", text)
+    # 在按行选取摘要前移除凭据。空头的下一行即使没有缩进也可能是值。
+    text = re.sub(
+        r"""(?im)\b(?:(?:set-)?cookie|(?:proxy-)?authorization|x-api-key|x-auth-token|"""
+        r"""token|api[_-]?key|password|secret|bearer)["']?[ \t]*(?:[:=：]|(?=\r?$))"""
+        r"""[ \t]*(?:\r?\n[ \t]*)*[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*""",
+        "", text)
+    text = re.split(
+        r"""(?i)(?:\b(?:prompt|brief)\b|任务书(?:正文)?)["']?\s*[:=：]""",
+        text, maxsplit=1)[0]
+    for line in reversed(text.splitlines()):
+        line = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line).split())
+        # 丢弃参数及凭据之后的内容，避免带空格的值或认证头被部分展示。
+        line = re.split(
+            r"""(?i)(?:\b(?:argv|command|cmd)\b|命令行)["']?\s*[:=：]"""
+            r"""|(?:^|[\s'"])(?:--[\w-]+|(?:\S*/)?(?:geminidock|gemini-app-run)\s+-)"""
+            r"""|(?:token|api[_-]?key|password|secret|authorization|bearer)["']?(?:\s|[:=：])""",
+            line, maxsplit=1)[0].rstrip(" \"'\x60,{[")
+        if line:
+            return line[:max_len]
+    return ""
+
+
+def exit_message(stage, code, *details, prompt=None):
+    message = f"{stage}失败（退出码 {code}），{ERRORS.get(code, '请检查 GeminiDock 和 Gemini.app 状态')}"
+    for text in details:
+        detail = sanitize_error_detail(text, prompt=prompt)
+        if detail:
+            return f"{message}。原因：{detail}"
+    return message
 
 
 def binary(settings):
@@ -71,15 +116,27 @@ def environment():
         env.pop("GEMINI_APP_" + name, None)
     env.update(GEMINI_APP_QUALITY_GATE="0", GEMINI_APP_RUN_DISABLE_AUTO_RESTART="1",
                GEMINI_APP_RUN_RESERVE_SEC="31536000")
+    raw_budget = env.get("GEMINI_APP_STOP_BUDGET_SEC")
+    if raw_budget is None:
+        env["GEMINI_APP_STOP_BUDGET_SEC"] = str(CLI_STOP_BUDGET)
+    else:
+        try:
+            budget = float(raw_budget)
+        except ValueError:
+            env["GEMINI_APP_STOP_BUDGET_SEC"] = str(CLI_STOP_BUDGET)
+        else:
+            if budget != budget:  # NaN
+                env["GEMINI_APP_STOP_BUDGET_SEC"] = str(CLI_STOP_BUDGET)
+            elif budget > MAX_CLI_STOP_BUDGET:
+                env["GEMINI_APP_STOP_BUDGET_SEC"] = str(MAX_CLI_STOP_BUDGET)
     return env
 
 
 def drain(stream, output):
     with stream:
         for block in iter(lambda: stream.read(65536), b""):
-            if output is not None:
-                output.extend(block)
-                del output[:-65536]
+            output.extend(block)
+            del output[:-65536]
 
 
 class Job:
@@ -100,14 +157,30 @@ class Job:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, sig)
 
-    def cancel(self):
+    def stop_timeout(self, active_count=1):
+        # 默认预算和落盘时间已计入 STOP_TIMEOUT，更大的外部预算另留落盘时间。
+        timeout = STOP_TIMEOUT + max(0, active_count - 1) * 5
+        with suppress(ValueError, KeyError):
+            budget = float(self.env["GEMINI_APP_STOP_BUDGET_SEC"])
+            if budget == budget:  # 非 NaN
+                budget = min(budget, MAX_CLI_STOP_BUDGET)
+                if budget > CLI_STOP_BUDGET:
+                    timeout = max(timeout, budget + STOP_BUDGET_MARGIN)
+        return min(MAX_STOP_TIMEOUT, timeout)
+
+    def cancel(self, timeout=None, *, shutdown=False):
         with self.lock:
-            if self.terminal or self.cancelled:
+            if self.terminal:
                 return
-            self.cancelled = True
-            if self.proc:
-                self.stop_deadline = time.monotonic() + STOP_TIMEOUT
+            if self.proc and not self.cancelled and self.stop_deadline is None:
+                if not shutdown:
+                    self.stop_deadline = time.monotonic() + (
+                        self.stop_timeout() if timeout is None else timeout)
                 self._signal_group(self.proc, signal.SIGTERM)
+            self.cancelled = True
+            if shutdown:
+                # shutdown 也接管已在等待取消的作业，撤销强杀期限。
+                self.stop_deadline = None
 
     def command(self, args, timeout, tick=None):
         if not self.path:
@@ -118,9 +191,9 @@ class Job:
             self.proc = proc = subprocess.Popen(
                 [self.path, *args], env=self.env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        output = bytearray()
+        output, error = bytearray(), bytearray()
         readers = [threading.Thread(target=drain, args=pair, daemon=True)
-                   for pair in ((proc.stdout, output), (proc.stderr, None))]
+                   for pair in ((proc.stdout, output), (proc.stderr, error))]
         for reader in readers:
             reader.start()
         deadline = time.monotonic() + timeout
@@ -135,14 +208,17 @@ class Job:
         finally:
             if proc.poll() is None:
                 with self.lock:
-                    if not self.stop_deadline:
-                        self.stop_deadline = time.monotonic() + STOP_TIMEOUT
+                    if not self.cancelled and self.stop_deadline is None:
+                        self.stop_deadline = time.monotonic() + self.stop_timeout()
                         self._signal_group(proc, signal.SIGTERM)
+                    deadline = self.stop_deadline
                 try:
-                    proc.wait(timeout=max(0, self.stop_deadline - time.monotonic()))
+                    proc.wait(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
-                    self.killed = True
-                    self._signal_group(proc, signal.SIGKILL)
+                    with self.lock:
+                        if self.stop_deadline is not None:
+                            self.killed = True
+                            self._signal_group(proc, signal.SIGKILL)
                     proc.wait()
             for reader in readers:
                 reader.join(timeout=0.5)
@@ -150,20 +226,21 @@ class Job:
                 self.proc = None
             if tick:
                 tick(proc)
-        return proc.returncode, output.decode("utf-8", "replace").strip()
+        return (proc.returncode, output.decode("utf-8", "replace").strip(),
+                error.decode("utf-8", "replace").strip())
 
     def prepare(self, workspace, tick=None):
-        code, out = self.command(["prepare-pool", "--dir", str(workspace), "--count", "1"],
-                                 ALLOCATE_TIMEOUT, tick)
+        code, out, err = self.command(["prepare-pool", "--dir", str(workspace), "--count", "1"],
+                                      ALLOCATE_TIMEOUT, tick)
         if code:
-            raise TaskError(exit_message("创建专属对话", code))
+            raise TaskError(exit_message("创建专属对话", code, err, out))
         match = re.search(r"conv=(\S*)", out)
         if not match or not match[1] or "待发现" in match[1]:
             raise TaskError("未取得新对话 ID，已停止派发，请检查 Gemini.app 后重试")
         return match[1]
 
     def query(self, *args):
-        code, out = self.command(list(args), 10)
+        code, out, _ = self.command(list(args), 10)
         if code in (0, 1):
             with suppress(ValueError):
                 data = json.loads(out)
@@ -187,7 +264,7 @@ class Job:
         self.path = binary(self.settings)
         diag = {}
         try:
-            code, out = self.command(["check"], 10)
+            code, out, _ = self.command(["check"], 10)
             diag["check"] = ("辅助功能权限未确认 · " + exit_message("检测", code)
                              if code else "辅助功能已授权")
             diag["app"] = next((s.split(":", 1)[1].strip() for s in out.splitlines()
@@ -217,6 +294,7 @@ class Turn(Job):
         self.phase = "queued"
         self.brief = self.task = self.state_file = None
         self.verified = False
+        self.maybe_sent = False
         self.cid = (request.get("external_session_id") or "").strip()
         self.reported_cid = self.cid
         self.state_dir = Path(self.env.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
@@ -296,15 +374,17 @@ class Turn(Job):
                 self.next_state_poll = now + self.poll_interval
             else:
                 data = self._last_state
+            # 续跑可能覆盖前一次发送状态，本轮一旦观察到不确定就保留目录。
+            self.maybe_sent = self.maybe_sent or data.get("maybe_sent") is True
             status = data.get("status")
             cid = (data.get("conv_id") or "").strip()
             if not active:
-                # CLI 在开工前收到 SIGTERM 会将 queued 改写为 failed 并退出 13。
-                not_started = (self.phase == "dispatching" and not cid
-                               and status in ("queued", "failed") and proc.returncode == 13
-                               and "stop_verified" not in data)
-                self.verified = not self.killed and (
-                    data.get("stop_verified") is True or not_started)
+                phase = data.get("dispatch_phase")
+                not_started = phase == "queued" and data.get("not_started") is True
+                self.verified = (
+                    not self.killed and phase != "sending" and not self.maybe_sent
+                    and (data.get("stop_verified") is True
+                         or (not_started and "stop_verified" not in data)))
             if self.cancelled:
                 return
             if self.phase == "running" or status in ("running", "done"):
@@ -388,9 +468,11 @@ class Turn(Job):
         self._last_mtime_ns = None
         self.dispatch_deadline = time.monotonic() + DISPATCH_TIMEOUT
         self.progress("派发中")
-        code, _ = self.command(args, max(0, self.deadline - time.monotonic()), self.monitor)
+        code, _, err = self.command(args, max(0, self.deadline - time.monotonic()), self.monitor)
         if code:
-            raise TaskError(exit_message("任务", code))
+            # command 退出时的最后一次 monitor 已绕过节流，未绑定时也会按 PID 补查。
+            raise TaskError(exit_message("任务", code, self._last_state.get("error"), err,
+                                         prompt=req["prompt"]))
         self.phase = "finalizing"
         result = self.task / "result.md"
         if result.is_symlink() or not result.is_file() or result.resolve() != result:
@@ -411,7 +493,7 @@ class Turn(Job):
     def cleanup(self):
         if self.brief:
             self.brief.unlink(missing_ok=True)
-        if not self.task or not self.settings.get("cleanup_task_dir", True):
+        if self.maybe_sent or not self.task or not self.settings.get("cleanup_task_dir", True):
             return
         if self.terminal != "completed" and not (self.terminal == "cancelled" and self.verified):
             return
@@ -436,7 +518,8 @@ class Turn(Job):
             if not self.cancelled:
                 summary = self.execute()
                 if not self.cancelled:
-                    self.progress("已完成", "completed")
+                    self.progress("已完成，发送结果曾不确定，已保留任务目录供核对"
+                                  if self.maybe_sent else "已完成", "completed")
         except TaskError as exc:
             failure = str(exc)
         except Exception as exc:
@@ -449,6 +532,8 @@ class Turn(Job):
             self.warn(warning)
             with suppress(TaskError):
                 self.progress("未能核实已停止，已保留任务目录供核对。", "failed")
+        elif self.maybe_sent:
+            self.warn("Gemini.app 发送或续跑结果曾不确定，已保留任务目录供核对。")
         try:
             self.cleanup()
         except (OSError, RuntimeError):

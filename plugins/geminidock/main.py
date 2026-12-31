@@ -287,7 +287,8 @@ class Plugin:
             elif event == "runner.cancel_turn":
                 turn = self.turns.get((p["runner_id"], p["session_id"], p["request_id"]))
                 if turn:
-                    turn.cancel()
+                    active_count = sum(t.terminal is None for t in self.turns.values())
+                    turn.cancel(timeout=turn.stop_timeout(active_count))
 
     def shutdown(self):
         deadline = time.monotonic() + 0.18
@@ -295,7 +296,8 @@ class Plugin:
             self.stopping = True
             threads = list(self.jobs.values())
             for job in self.jobs:
-                job.cancel()
+                # 宿主只给插件约 350ms。通知独立进程组收尾，禁止升级为强杀。
+                job.cancel(shutdown=True)
         for thread in threads:
             thread.join(max(0, deadline - time.monotonic()))
 
