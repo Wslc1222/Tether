@@ -1,6 +1,6 @@
-use crate::RunnerError;
+use crate::{runner::RunnerWake, RunnerError};
 use std::{
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -9,7 +9,10 @@ use std::{
 
 /// 由运行时触发，Runner 也可用它在自定义等待期间检查取消状态。
 #[derive(Clone, Default)]
-pub struct CancellationToken(Arc<Mutex<Execution>>);
+pub struct CancellationToken {
+    execution: Arc<Mutex<Execution>>,
+    pub(crate) wake: Arc<RunnerWake>,
+}
 
 #[derive(Default)]
 struct Execution {
@@ -20,7 +23,7 @@ struct Execution {
 
 impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap().cancelled
+        self.execution.lock().unwrap().cancelled
     }
 
     /// 与普通轮次共用取消路径，包括阻塞在管道读写上的 CLI。
@@ -49,17 +52,18 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        let mut execution = self.0.lock().unwrap();
+        let mut execution = self.execution.lock().unwrap();
         if execution.cancelled {
             return;
         }
         execution.cancelled = true;
+        self.wake.notify();
         let grace = execution.cancel_grace;
         let Some(child) = &mut execution.child else {
             return;
         };
         if !grace.is_zero() {
-            let state = self.0.clone();
+            let state = self.execution.clone();
             if thread::Builder::new()
                 .spawn(move || {
                     thread::sleep(grace);
@@ -89,7 +93,7 @@ impl<'a> CliProcess<'a> {
         cancellation: &'a CancellationToken,
         cancel_grace: Duration,
     ) -> Result<Option<Self>, RunnerError> {
-        let mut execution = cancellation.0.lock().unwrap();
+        let mut execution = cancellation.execution.lock().unwrap();
         if execution.cancelled {
             return Ok(None);
         }
@@ -114,6 +118,23 @@ impl<'a> CliProcess<'a> {
             stdin,
             stdout,
         }))
+    }
+
+    pub(crate) fn read_lines(&mut self) -> io::Result<mpsc::Receiver<io::Result<String>>> {
+        let stdout = self.stdout.take().expect("已配置 stdout 管道");
+        let wake = self.cancellation.wake.clone();
+        let (send, output) = mpsc::sync_channel(32);
+        thread::Builder::new().spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line).is_err() {
+                    return;
+                }
+                wake.notify();
+            }
+            drop(send);
+            wake.notify();
+        })?;
+        Ok(output)
     }
 
     pub(crate) fn complete_text(
@@ -153,7 +174,7 @@ impl<'a> CliProcess<'a> {
         let start = Instant::now();
         loop {
             {
-                let mut execution = self.cancellation.0.lock().unwrap();
+                let mut execution = self.cancellation.execution.lock().unwrap();
                 let child = execution.child.as_mut().expect("子进程尚未回收");
                 if let Some(status) = child.try_wait()? {
                     execution.child = None;
@@ -171,7 +192,7 @@ impl<'a> CliProcess<'a> {
 
 impl Drop for CliProcess<'_> {
     fn drop(&mut self) {
-        if let Some(mut child) = self.cancellation.0.lock().unwrap().child.take() {
+        if let Some(mut child) = self.cancellation.execution.lock().unwrap().child.take() {
             kill_process_group(&mut child);
             let _ = child.wait();
         }

@@ -1082,3 +1082,264 @@ fn full_hello_queue_never_installs_authenticated_surface() {
     assert!(!b.connected(&target));
     assert!(b.authenticated.is_empty() && b.surfaces.is_empty());
 }
+
+fn acknowledge_topics(b: &mut Bridge, live: bool) {
+    let topics = if live {
+        json!(["*", "plugins"])
+    } else {
+        json!([])
+    };
+    let mut requests = b.outbox.iter().filter_map(|frame| match frame {
+        Frame::Request { id, method, params } if method == "events.subscribe" => {
+            assert_eq!(params["topics"], topics);
+            Some(id.clone())
+        }
+        _ => None,
+    });
+    let id = requests.next().expect("应切换事件主题");
+    assert!(requests.next().is_none());
+    b.outbox.clear();
+    b.host_frame(Frame::Response {
+        id,
+        ok: true,
+        result: Some(json!({"topics":topics})),
+        error: None,
+    });
+}
+
+fn idle_bridge() -> Bridge {
+    let mut b = fixture();
+    b.initialized = true;
+    b.reconcile_subscription();
+    acknowledge_topics(&mut b, false);
+    assert!(b.next_tick().is_none());
+    b
+}
+
+fn finish_baseline(b: &mut Bridge, title: &str) {
+    let requests = std::mem::take(&mut b.outbox);
+    let count = b.snapshot_queries;
+    assert_eq!(count, 11);
+    for frame in requests {
+        let Frame::Request { id, method, .. } = frame else {
+            continue;
+        };
+        let value = match method.as_str() {
+            "core.list_sessions" => json!([{"id":"s","workspace_id":"w","title":title}]),
+            "core.list_workspaces" => json!([{"id":"w"}]),
+            "core.list_workspace_groups" => json!([{"id":"g"}]),
+            "core.list_accounts" => json!([{"runner_id":"cli"}]),
+            "core.list_runners" => json!([{"id":"cli"}]),
+            "core.all_session_usages" => json!({"s":{"total":10}}),
+            "bots.list" => json!({"bots":[],"statuses":[]}),
+            "plugins.list" => json!({"plugins":[{"id":"old"}]}),
+            "core.get_permission_mode" => json!("read_only"),
+            "core.list_pending_questions" | "core.list_pending_approvals" => json!({}),
+            _ => panic!("unexpected {method}"),
+        };
+        b.host_frame(Frame::Response {
+            id,
+            ok: true,
+            result: Some(value),
+            error: None,
+        });
+    }
+    assert!(b.snapshot_complete);
+}
+
+#[test]
+fn last_disconnect_invalidates_cursor_and_reconnect_replays_after_confirmed_baseline() {
+    let mut b = idle_bridge();
+    let mut first = phone(&mut b, 1);
+    let connect = |b: &mut Bridge, id, since, stream_id| {
+        b.relay_event(relay::Event::Forward { conn_id:ConnKey::Lan(id), payload:json!({
+            "type":"auth.hello","device_id":"pixel","device_token":"original","capabilities":["bots","snapshot_sync"],
+            "since_seq":since,"stream_id":stream_id
+        })});
+    };
+    connect(&mut b, 1, 0_u64, Value::Null);
+    assert_eq!(b.snapshot_queries, 0);
+    acknowledge_topics(&mut b, true);
+    finish_baseline(&mut b, "在线");
+    let original = first.try_recv().unwrap()["payload"]["stream_id"].clone();
+    b.host_frame(Frame::event(
+        "core.session_event",
+        json!({"event":{"id":"e1"}}),
+    ));
+    assert_eq!(first.try_recv().unwrap()["payload"]["seq"], 1);
+    let mut second = phone(&mut b, 2);
+    connect(&mut b, 2, 1, original.clone());
+    assert_eq!(second.try_recv().unwrap()["payload"]["stream_id"], original);
+    b.relay_event(relay::Event::ClientDisconnected {
+        conn_id: ConnKey::Lan(1),
+    });
+    assert_eq!(b.feed.stream_id(), original);
+    b.relay_event(relay::Event::ClientDisconnected {
+        conn_id: ConnKey::Lan(2),
+    });
+    assert_ne!(b.feed.stream_id(), original);
+    assert_eq!(b.feed.latest(), 0);
+    b.host_frame(Frame::event(
+        "core.session_event",
+        json!({"event":{"id":"stale"}}),
+    ));
+    assert_eq!(b.feed.latest(), 0);
+
+    // 退订确认仍在途中时重连，不能并发发送相反的订阅。
+    let mut next = phone(&mut b, 3);
+    connect(&mut b, 3, 1, original.clone());
+    acknowledge_topics(&mut b, false);
+    assert_eq!(b.snapshot_queries, 0);
+    acknowledge_topics(&mut b, true);
+    b.host_frame(Frame::event(
+        "core.usage_updated",
+        json!({"session_id":"s","usage":{"total":42}}),
+    ));
+    b.host_frame(Frame::event(
+        "plugins.changed",
+        json!({"plugin_id":"old","change":"removed"}),
+    ));
+    b.host_frame(Frame::event(
+        "plugins.changed",
+        json!({"plugin_id":"new","plugin":{"id":"new"}}),
+    ));
+    assert!(next.try_recv().is_err());
+    finish_baseline(&mut b, "离线期间修改");
+    let auth = next.try_recv().unwrap()["payload"].clone();
+    assert_eq!(auth["type"], "auth.ok");
+    assert_ne!(auth["stream_id"], original);
+    assert_eq!(auth["missed_events"], json!([]));
+    assert_eq!(auth["snapshot"]["sessions"][0]["title"], "离线期间修改");
+    assert_eq!(auth["snapshot"]["sessions"][0]["usage"]["total"], 42);
+    assert_eq!(auth["snapshot"]["plugins"], json!([{"id":"new"}]));
+    assert_eq!(auth["snapshot"]["accounts"][0]["runner_id"], "cli");
+    b.host_frame(Frame::event(
+        "core.session_event",
+        json!({"event":{"id":"next"}}),
+    ));
+    let event = next.try_recv().unwrap();
+    assert_eq!(
+        event["payload"]["seq"],
+        auth["latest_seq"].as_u64().unwrap() + 1
+    );
+    assert_eq!(event["payload"]["data"]["event"]["id"], "next");
+}
+
+#[test]
+fn unconfirmed_subscription_never_returns_stale_auth_and_idle_has_no_timer() {
+    let mut b = idle_bridge();
+    let mut rx = phone(&mut b, 1);
+    b.relay_event(relay::Event::Forward { conn_id:ConnKey::Lan(1), payload:json!({
+        "type":"auth.hello","device_id":"pixel","device_token":"original","capabilities":["snapshot_sync"]
+    })});
+    let Frame::Request { id, .. } = b.outbox.pop().unwrap() else {
+        panic!()
+    };
+    b.host_frame(Frame::Response {
+        id,
+        ok: true,
+        result: Some(json!({"topics":["*"]})),
+        error: None,
+    });
+    assert_eq!(b.snapshot_queries, 0);
+    assert!(b.next_tick().is_some());
+    let SnapshotReply::Hello { started, .. } = &mut b.snapshot_waiters[0] else {
+        panic!()
+    };
+    *started -= Duration::from_secs(4);
+    b.tick();
+    assert_eq!(rx.try_recv().unwrap()["payload"]["type"], "auth.error");
+    assert!(b.authenticated.is_empty());
+    b.subscription = Subscription::Retry(Instant::now());
+    b.tick();
+    acknowledge_topics(&mut b, false);
+    assert!(b.next_tick().is_none());
+    let deadline = Instant::now() + Duration::from_secs(9);
+    b.snapshot_retry = Some(deadline);
+    assert_eq!(b.next_tick(), Some(deadline));
+    b.snapshot_retry = None;
+    b.call("app.secrets_get", json!({}), Call::Notify);
+    assert_eq!(
+        b.next_tick(),
+        Some(b.pending.first_key_value().unwrap().1 .0)
+    );
+}
+
+#[test]
+fn startup_unsubscribes_and_idle_probes_refresh_counts_without_view_streams() {
+    let mut b = fixture();
+    b.host_frame(Frame::event(
+        "host.init",
+        json!({
+            "data_dir":"/tmp","host_version":"1","settings":{"lan_enabled":false},
+            "snapshot":{"sessions":[{"id":"stale"}]}
+        }),
+    ));
+    assert_eq!(b.snapshot_queries, 0);
+    acknowledge_topics(&mut b, false);
+    let mut rx = phone(&mut b, 1);
+    b.relay_event(relay::Event::Forward {
+        conn_id: ConnKey::Lan(1),
+        payload: json!({
+            "type":"auth.probe","device_id":"pixel","device_token":"original"
+        }),
+    });
+    for frame in std::mem::take(&mut b.outbox) {
+        let Frame::Request { id, method, .. } = frame else {
+            continue;
+        };
+        let value = match method.as_str() {
+            "core.list_sessions" => json!([{"id":"s","status":"running"},{"id":"s2"}]),
+            "core.list_runners" => json!([{"id":"cli"}]),
+            "core.list_pending_questions" => json!({"s2":{"session_id":"s2"}}),
+            "core.list_pending_approvals" => json!({}),
+            _ => panic!("unexpected {method}"),
+        };
+        b.host_frame(Frame::Response {
+            id,
+            ok: true,
+            result: Some(value),
+            error: None,
+        });
+    }
+    let probe = rx.try_recv().unwrap();
+    assert_eq!(probe["payload"]["type"], "auth.probe_ok");
+    assert_eq!(probe["payload"]["runner_ids"], json!(["cli"]));
+    assert_eq!(probe["payload"]["pending_count"], 1);
+    assert_eq!(probe["payload"]["running_count"], 1);
+    assert_eq!(probe["payload"]["session_total"], 2);
+    assert!(b.authenticated.is_empty() && b.subscription == Subscription::Idle);
+    assert_eq!(b.feed.latest(), 0);
+}
+
+#[test]
+fn disconnect_during_restore_discards_late_queries_and_cancels_retry_deadlines() {
+    let mut b = idle_bridge();
+    let mut rx = phone(&mut b, 1);
+    b.relay_event(relay::Event::Forward {
+        conn_id: ConnKey::Lan(1),
+        payload: json!({
+            "type":"auth.hello","device_id":"pixel","device_token":"original"
+        }),
+    });
+    acknowledge_topics(&mut b, true);
+    let stale = std::mem::take(&mut b.outbox);
+    b.relay_event(relay::Event::ClientDisconnected {
+        conn_id: ConnKey::Lan(1),
+    });
+    acknowledge_topics(&mut b, false);
+    for request in stale {
+        if let Frame::Request { id, .. } = request {
+            b.host_frame(Frame::Response {
+                id,
+                ok: true,
+                result: Some(json!([])),
+                error: None,
+            });
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    assert!(b.next_tick().is_none());
+    assert!(!b.snapshot_complete && b.snapshot_waiters.is_empty());
+    assert_eq!(b.snapshot_queries, 0);
+}

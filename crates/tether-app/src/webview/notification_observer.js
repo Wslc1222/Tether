@@ -59,28 +59,67 @@
     const normalize = (text) => text.replace(/\s+/g, " ").trim();
     const snippet = (text) => text ? Array.from(text).slice(0, 120).join("") : null;
     const styleOf = (element) => typeof getComputedStyle === "function" ? getComputedStyle(element) : null;
+    let visibilityCache = null;
     const visible = (element) => {
-        if (element.getClientRects && !element.getClientRects().length) return false;
-        const style = styleOf(element);
-        return style?.display !== "none" && style?.visibility !== "hidden" &&
-            style?.visibility !== "collapse" && style?.opacity !== "0";
+        if (visibilityCache?.has(element)) return visibilityCache.get(element);
+        let result;
+        if (element.hasAttribute?.("data-tether-page-hidden")) {
+            result = false;
+        } else if (element.getClientRects && !element.getClientRects().length) {
+            result = false;
+        } else {
+            const style = styleOf(element);
+            result = style?.display !== "none" && style?.visibility !== "hidden" &&
+                style?.visibility !== "collapse" && style?.opacity !== "0";
+        }
+        visibilityCache?.set(element, result);
+        return result;
     };
     let container = null;
     const allContainers = containerSelectors.join(", ");
     let preferred = allContainers;
     let activeSelector = null;
     const hiddenContainers = new Set();
+    let styleObserver = null;
+    let hiddenStyleObserved = new Set();
     const usable = (element) => element.isConnected !== false &&
         !element.closest?.(excludedSelector) && visible(element);
+    function syncHiddenStyleObserver() {
+        if (!hiddenContainers.size) {
+            styleObserver?.disconnect?.();
+            hiddenStyleObserved.clear();
+            return;
+        }
+        if (hiddenStyleObserved.size === hiddenContainers.size) {
+            let same = true;
+            for (const element of hiddenContainers) {
+                if (!hiddenStyleObserved.has(element)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+        if (!styleObserver) styleObserver = new MutationObserver(handleMutations);
+        styleObserver.disconnect?.();
+        hiddenStyleObserved = new Set(hiddenContainers);
+        for (const element of hiddenStyleObserved) {
+            styleObserver.observe(element, {attributes: true, attributeFilter: ["style"]});
+        }
+    }
     function messageContainer(refresh = false) {
         if (!refresh && container && container.matches(activeSelector) && usable(container)) return container;
         hiddenContainers.clear();
         for (const selector of containerSelectors) {
             for (const element of document.querySelectorAll(selector)) {
-                if (usable(element)) return element;
+                if (usable(element)) {
+                    syncHiddenStyleObserver();
+                    return element;
+                }
                 hiddenContainers.add(element);
             }
         }
+        syncHiddenStyleObserver();
         return null;
     }
     function messageText(element, textNodes) {
@@ -248,6 +287,9 @@
         if (now < readyAt) return false;
         if (lastSubmitted && now - lastSubmitted.at >= 10000) lastSubmitted = null;
 
+        const previousCache = visibilityCache;
+        visibilityCache = typeof WeakMap === "function" ? new WeakMap() : null;
+        try {
         const busy = Array.from(document.querySelectorAll(busySelector)).some(visible);
         const current = messageContainer(refresh);
         if (current && (refresh || current !== container)) {
@@ -364,6 +406,9 @@
         }
 
         return busy;
+        } finally {
+            visibilityCache = previousCache;
+        }
     }
 
     // 共用一个定时器，预热期间只等待基线时间，不采集历史变更。
@@ -392,41 +437,66 @@
     }
 
     // 兼顾描述符声明的角色、容器及生成状态属性。
-    const attributes = new Set(["class", "style", "id", "hidden", "aria-hidden", "open", "data-tether-page-hidden"]);
+    // 不在全文档子树上监听高频 style 属性，仅对已发现的隐藏容器单独监听 style 显露。
+    const attributes = new Set(["class", "id", "hidden", "aria-hidden", "open", "data-tether-page-hidden"]);
     for (const selector of [allContainers, messageSelector, busySelector]) {
         for (const match of selector.matchAll(/\[([\w-]+)/g)) attributes.add(match[1]);
     }
-    new MutationObserver((batch) => {
+    const observeStyle = attributes.has("style");
+    function handleMutations(batch) {
         if (route !== location.href) return runSample();
         if (performance.now() < readyAt) return;
         const detached = container && (container.isConnected === false ||
             (lastSeenElement && !container.contains(lastSeenElement)));
         const selector = detached ? allContainers : preferred;
         let refresh = detached;
+        const previousCache = visibilityCache;
+        visibilityCache = typeof WeakMap === "function" ? new WeakMap() : null;
+        try {
         for (const record of batch) {
             const target = record.target;
             if (record.type === "childList") {
                 for (const node of record.addedNodes) {
                     if (node.nodeType !== 1) continue;
-                    if (selector && (node.matches(selector) || node.querySelector(selector))) refresh = true;
+                    if (!refresh && selector && (node.matches(selector) || node.querySelector(selector))) refresh = true;
                     if (container?.contains(node)) added.add(node);
                 }
                 if (container?.contains(target) && record.addedNodes.length) changed.add(target);
             } else if (record.type === "characterData") {
                 if (container?.contains(target.parentElement)) changed.add(target.parentElement);
-            } else if (attributes.has(record.attributeName)) {
-                if (selector && target.matches(selector) && !hiddenContainers.has(target) && usable(target)) refresh = true;
-                for (const hidden of hiddenContainers) {
-                    if (hidden.isConnected === false) hiddenContainers.delete(hidden);
-                    else if (target.contains(hidden) && usable(hidden)) refresh = true;
+            } else if (record.attributeName === "style" || attributes.has(record.attributeName)) {
+                if (!refresh) {
+                    if (selector && target.matches(selector) && !hiddenContainers.has(target) &&
+                        usable(target)) {
+                        refresh = true;
+                    } else if (hiddenContainers.size) {
+                        let hiddenChanged = false;
+                        for (const hidden of hiddenContainers) {
+                            if (hidden.isConnected === false) {
+                                hiddenContainers.delete(hidden);
+                                hiddenChanged = true;
+                            } else if (target.contains(hidden) && usable(hidden)) {
+                                refresh = true;
+                                break;
+                            }
+                        }
+                        if (hiddenChanged) syncHiddenStyleObserver();
+                    }
                 }
-                if (container?.contains(target) && target.matches(messageSelector)) changed.add(target);
+                if ((observeStyle || record.attributeName !== "style") &&
+                    container?.contains(target) && target.matches(messageSelector)) {
+                    changed.add(target);
+                }
             }
+        }
+        } finally {
+            visibilityCache = previousCache;
         }
         // 挂载、显露或升级为更优先的容器时，必须在下一批新回复前建立历史基线。
         if (refresh) runSample(true);
         else schedule(150);
-    }).observe(document.documentElement, {
+    }
+    new MutationObserver(handleMutations).observe(document.documentElement, {
         subtree: true,
         childList: true,
         characterData: true,

@@ -82,22 +82,11 @@ run)
     while [ -f "$root/run-$count" ]; do count=$((count + 1)); done
     /bin/sleep 90 &
     descendant=$!
-    printf '%s\n' http://127.0.0.1:8123 > "$health"
+    printf '%s\n' http://HEALTH_ADDR > "$health"
     printf '%s\n%s\n%s\n%s\n' "$$" "$descendant" "$mcp" "$health" > "$root/staging"
     /bin/mv "$root/staging" "$root/run-$count"
     while [ ! -f "$root/exit-$count" ]; do /bin/sleep 0.02; done
     exit 17
-    ;;
-health)
-    test -z "$CONTROL_PLANE_API_KEY" && test -z "$TETHER_MCP_AUTHORIZATION" || exit 20
-    test "$1" = --port && test "$2" = 8123 && test "$3" = --pid && kill -0 "$4" || exit 21
-    test "$5" = --require-control-plane-poll && test "$6" = --json || exit 22
-    if [ -f "$root/poll" ]; then
-        printf '{"result":"ok","control_plane_poll":{"ok":true}}\n'
-    else
-        printf '{"result":"fail","healthz":{"ok":true},"readyz":{"ok":true},"control_plane_poll":{"ok":false}}\n'
-        exit 2
-    fi
     ;;
 *) exit 30 ;;
 esac
@@ -108,7 +97,24 @@ async fn connects_at_first_successful_poll_without_mcp_traffic_and_retries() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let binary = root.join("tunnel-client");
-    fs::write(&binary, TUNNEL_FIXTURE).unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let poll = root.join("poll");
+    let admin = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route("/readyz", axum::routing::get(|| async { "ready" }))
+        .route("/metrics", axum::routing::get(move || async move {
+            let at = if poll.exists() { "1.78e+09" } else { "0" };
+            format!("# TYPE commands_poll_last_successful_timestamp_seconds gauge\ncommands_poll_last_successful_timestamp_seconds{{channel=\"main\"}} {at}\n")
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, admin).await.unwrap() });
+    fs::write(
+        &binary,
+        TUNNEL_FIXTURE.replace("HEALTH_ADDR", &address.to_string()),
+    )
+    .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let adapter: Arc<dyn BotAdapter> = Arc::new(DotBotAdapter::with_binary(runtime, binary));
@@ -140,9 +146,9 @@ async fn connects_at_first_successful_poll_without_mcp_traffic_and_retries() {
     })
     .await;
     fs::write(root.join("poll"), "").unwrap();
+    let detail = format!("已连接控制面 · 隧道面板 http://{address}/ui");
     wait_status(&mut status, |status| {
-        status.state == BotConnectionState::Connected
-            && status.detail.as_deref() == Some("已连接控制面 · 隧道面板 http://127.0.0.1:8123/ui")
+        status.state == BotConnectionState::Connected && status.detail.as_ref() == Some(&detail)
     })
     .await;
 
@@ -207,6 +213,7 @@ async fn connects_at_first_successful_poll_without_mcp_traffic_and_retries() {
     manager.disconnect("dot").await.unwrap();
     assert_eq!(status.borrow().state, BotConnectionState::Disconnected);
     wait_gone(&third).await;
+    server.abort();
     assert!(!third.health_path.exists());
     assert!(!root.join("run-4").exists());
     let http = reqwest::Client::builder()

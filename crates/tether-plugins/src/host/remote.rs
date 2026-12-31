@@ -217,6 +217,7 @@ impl PluginHost {
                     .views
                     .iter()
                     .filter(|(slot, _)| p.slots.as_ref().is_none_or(|slots| slots.contains(slot)))
+                    .map(|(slot, root)| (slot, root.as_ref()))
                     .collect();
                 Ok(
                     json!({"plugin_id":p.plugin_id,"views":views,"rail_badge":s.rail_badge,"header_badges":s.header_badges,"status_items":s.status_items}),

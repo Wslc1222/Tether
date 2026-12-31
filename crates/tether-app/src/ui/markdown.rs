@@ -51,7 +51,7 @@ pub(super) struct RenderCache<K, V> {
     entries: HashMap<K, (V, usize, u64)>,
     capacity: usize,
     byte_limit: usize,
-    bytes: usize,
+    pub(super) bytes: usize,
     clock: u64,
 }
 
@@ -934,6 +934,20 @@ fn code_scrollbar(scrollbar: Scrollbar, thumb: Hsla, hover: Hsla) -> Scrollbar {
     })
 }
 
+// 等父元素的字体和颜色生效后直接生成 TextRun，避免 with_highlights 再收集一份 Vec。
+#[derive(IntoElement)]
+struct HighlightedCode {
+    text: SharedString,
+    highlights: highlight::Highlights,
+}
+
+impl RenderOnce for HighlightedCode {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        StyledText::new(self.text)
+            .with_default_highlights(&window.text_style(), self.highlights.iter().cloned())
+    }
+}
+
 pub(super) fn code_body(
     language: &str,
     code: &SharedString,
@@ -1020,10 +1034,13 @@ pub(super) fn code_body(
         .flex()
         .items_start()
         .child(
-            div().flex_shrink_0().whitespace_nowrap().child(
-                StyledText::new(code.clone())
-                    .with_highlights(highlight_code(language, code, &palette)),
-            ),
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(HighlightedCode {
+                    text: code.clone(),
+                    highlights: highlight_code(language, code, &palette),
+                }),
         );
     let measure_state = state.clone();
     let measure = canvas(
@@ -1275,84 +1292,172 @@ fn resolve_local_image_path_with_home(
     Some(LocalImagePath::Direct(literal_path))
 }
 
-#[derive(Clone)]
-enum ImagePathProbe {}
-
-impl Asset for ImagePathProbe {
-    type Source = Vec<PathBuf>;
-    type Output = Option<PathBuf>;
-
-    #[allow(clippy::manual_async_fn)]
-    fn load(
-        source: Self::Source,
-        _: &mut App,
-    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
-        async move { source.into_iter().find(|path| path.is_file()) }
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PreviewInput {
+    Paths(Vec<PathBuf>),
+    Inline(Arc<Image>),
+    Data(SharedUri),
 }
 
-fn broken_image_source(reason: impl Into<SharedString>) -> ImageSource {
-    let reason = reason.into();
-    ImageSource::Custom(Arc::new(move |_, _| {
-        Some(Err(ImageCacheError::Asset(reason.clone())))
-    }))
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PreviewKey {
+    input: PreviewInput,
+    bounds: (usize, usize),
 }
 
-#[derive(Clone)]
-enum MarkdownImageDecoder {}
-
-impl Asset for MarkdownImageDecoder {
-    type Source = Arc<Image>;
+impl Asset for PreviewKey {
+    type Source = Self;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
     fn load(
-        source: Self::Source,
+        key: Self,
         cx: &mut App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
-        async move { source.to_image_data(renderer).map_err(Into::into) }
-    }
-}
-
-fn use_image_data(
-    source: &ImageSource,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-    match source {
-        ImageSource::Resource(resource) => window.use_asset::<ImageAssetLoader>(resource, cx),
-        ImageSource::Custom(loading_fn) => loading_fn(window, cx),
-        ImageSource::Render(data) => Some(Ok(data.clone())),
-        ImageSource::Image(image) => window.use_asset::<MarkdownImageDecoder>(image, cx),
-    }
-}
-
-fn candidate_image_source(candidates: Vec<PathBuf>) -> ImageSource {
-    ImageSource::Custom(Arc::new(move |window, cx| {
-        match window.use_asset::<ImagePathProbe>(&candidates, cx) {
-            None => None,
-            Some(Some(path)) => {
-                let resource = Resource::Path(Arc::from(path));
-                window.use_asset::<ImageAssetLoader>(&resource, cx)
+        // 原生加载器仅作为 SVG 等格式的解码后备，不在 App 中另建路径资源。
+        let mut paths = Vec::new();
+        if let PreviewInput::Paths(candidates) = &key.input {
+            for path in candidates {
+                let fallback: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Self::Output> + Send>,
+                > = Box::pin(ImageAssetLoader::load(path.clone().into(), cx));
+                paths.push((path.clone(), fallback));
             }
-            Some(None) => Some(Err(ImageCacheError::Asset("本地图片不存在".into()))),
         }
+        async move {
+            let image = match key.input {
+                PreviewInput::Paths(_) => {
+                    // 在同一个后台任务中探测百分号转义候选路径，无需缓存额外的 ImagePathProbe。
+                    let (path, fallback) = paths
+                        .into_iter()
+                        .find(|(path, _)| path.is_file())
+                        .ok_or_else(|| ImageCacheError::Asset("本地图片不存在".into()))?;
+                    #[cfg(target_os = "macos")]
+                    if !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+                    {
+                        if let Some(preview) = crate::attachments::decode_preview(
+                            crate::attachments::PreviewSource::File(&path),
+                            key.bounds,
+                            false,
+                            renderer,
+                        ) {
+                            return Ok(preview.frame(false).0);
+                        }
+                    }
+                    return fallback.await;
+                }
+                PreviewInput::Inline(image) => image,
+                PreviewInput::Data(uri) => cached_data_image(&uri)
+                    .ok_or_else(|| ImageCacheError::Asset("无效的内嵌图片".into()))?,
+            };
+            #[cfg(target_os = "macos")]
+            if image.format != ImageFormat::Svg {
+                if let Some(preview) = crate::attachments::decode_preview(
+                    crate::attachments::PreviewSource::Bytes(&image.bytes),
+                    key.bounds,
+                    false,
+                    renderer.clone(),
+                ) {
+                    return Ok(preview.frame(false).0);
+                }
+            }
+            image.to_image_data(renderer).map_err(Into::into)
+        }
+    }
+}
+
+struct PreviewCache {
+    active: HashMap<PreviewKey, usize>,
+    idle: RenderCache<PreviewKey, ()>,
+}
+
+impl Global for PreviewCache {}
+impl Default for PreviewCache {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            idle: RenderCache::new(128, 32 << 20),
+        }
+    }
+}
+
+impl PreviewKey {
+    fn release(&self, cx: &mut App) {
+        let cache = cx.default_global::<PreviewCache>();
+        let count = cache.active.get_mut(self).unwrap();
+        *count -= 1;
+        if *count != 0 {
+            return;
+        }
+        cache.active.remove(self);
+
+        // 离屏时才进入 LRU。在途、失败和单张超预算的资源只存活到最后一个挂载点释放。
+        let Some(Ok(image)) = cx.fetch_asset::<Self>(self) else {
+            cx.remove_asset::<Self>(self);
+            return;
+        };
+        let bytes = crate::attachments::pixel_bytes(&image)
+            + match &self.input {
+                PreviewInput::Inline(image) => image.bytes.len(),
+                PreviewInput::Data(uri) => uri.len(),
+                PreviewInput::Paths(_) => 0,
+            };
+        let idle = &mut cx.default_global::<PreviewCache>().idle;
+        // 插件已单独缓存内嵌原文。离屏不再持有它，避免阻止插件回收或重新收纳超限原文。
+        if matches!(self.input, PreviewInput::Inline(_)) || bytes > idle.byte_limit {
+            cx.drop_image(image, None);
+            cx.remove_asset::<Self>(self);
+            return;
+        }
+        for (old, ()) in idle.insert(self.clone(), (), bytes) {
+            if let Some(Ok(image)) = cx.fetch_asset::<Self>(&old) {
+                cx.drop_image(image, None);
+            }
+            cx.remove_asset::<Self>(&old);
+        }
+    }
+}
+
+pub(super) fn preview_source(input: PreviewInput, bounds: (usize, usize)) -> ImageSource {
+    let key = PreviewKey { input, bounds };
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    let id = hash.finish();
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        window.use_keyed_state(("image-preview", id), cx, |_, cx| {
+            let cache = cx.default_global::<PreviewCache>();
+            if let Some((_, bytes, _)) = cache.idle.entries.remove(&key) {
+                cache.idle.bytes -= bytes;
+            }
+            *cache.active.entry(key.clone()).or_default() += 1;
+            cx.on_release(|key: &mut PreviewKey, cx| key.release(cx))
+                .detach();
+            key.clone()
+        });
+        window.use_asset::<PreviewKey>(&key, cx)
     }))
 }
 
+const MARKDOWN_PREVIEW_BOUNDS: (usize, usize) = (2560, 960);
+
 fn markdown_image_source(uri: &SharedUri, workspace: Option<&Path>) -> ImageSource {
-    if is_data_url(uri.as_ref()) {
-        return match cached_data_image(uri) {
-            Some(image) => ImageSource::Image(image),
-            None => broken_image_source("无效的内嵌图片"),
-        };
-    }
-    match resolve_local_image_path(uri.as_ref(), workspace) {
-        Some(LocalImagePath::Direct(path)) => {
-            ImageSource::Resource(Resource::Path(Arc::from(path)))
-        }
-        Some(LocalImagePath::Candidates(candidates)) => candidate_image_source(candidates),
-        None => broken_image_source("不支持的图片地址"),
+    let input = if is_data_url(uri.as_ref()) {
+        Some(PreviewInput::Data(uri.clone()))
+    } else {
+        resolve_local_image_path(uri.as_ref(), workspace).map(|path| {
+            PreviewInput::Paths(match path {
+                LocalImagePath::Direct(path) => vec![path],
+                LocalImagePath::Candidates(paths) => paths,
+            })
+        })
+    };
+    match input {
+        Some(input) => preview_source(input, MARKDOWN_PREVIEW_BOUNDS),
+        None => ImageSource::Custom(Arc::new(|_, _| {
+            Some(Err(ImageCacheError::Asset("无效的图片地址".into())))
+        })),
     }
 }
 
@@ -1586,7 +1691,10 @@ impl Element for SizedMarkdownImage {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        match use_image_data(&self.source, window, cx) {
+        let ImageSource::Custom(load) = &self.source else {
+            unreachable!("Markdown 图片统一使用受控加载器");
+        };
+        match load(window, cx) {
             None => {
                 let mut el = self.pending_element();
                 let id = el.request_layout(window, cx);

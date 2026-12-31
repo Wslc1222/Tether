@@ -3,11 +3,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        mpsc::sync_channel,
+        Arc, Mutex,
     },
-    time::Duration,
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -226,42 +230,48 @@ impl RpcClient {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = RpcId::String(format!("host-{seq}"));
         let key = id.as_key();
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(key.clone(), tx);
         let frame = RpcFrame::Request {
             id,
             method: method.into(),
             params,
         };
-        if self.sender.blocking_send(frame).is_err() {
-            self.pending.lock().unwrap().remove(&key);
-            return Err(RpcError::unavailable("插件无法接收请求"));
-        }
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if self.stopped.is_cancelled() {
-                self.pending.lock().unwrap().remove(&key);
-                return Err(RpcError::unavailable("插件已停止"));
-            }
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.pending.lock().unwrap().remove(&key);
-                    return result;
-                }
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.pending.lock().unwrap().remove(&key);
-                    return Err(RpcError::unavailable("插件已退出"));
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        self.pending.lock().unwrap().remove(&key);
-                        return Err(RpcError::timeout("插件调用超时"));
-                    }
-                    std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
-                }
+        // 同步 Runner 线程没有 Tokio 时钟。将回复、停止和通道关闭的唤醒合并到一个阻塞信号。
+        struct Signal(std::sync::mpsc::SyncSender<()>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
             }
         }
+        let (signal, ready) = sync_channel(1);
+        let waker = Waker::from(Arc::new(Signal(signal)));
+        let mut cx = Context::from_waker(&waker);
+        let mut exchange = pin!(async {
+            tokio::select! {
+                biased;
+                _ = self.stopped.cancelled() => Err(RpcError::unavailable("插件已停止")),
+                reply = async {
+                    self.sender.send(frame).await.map_err(|_| RpcError::unavailable("插件无法接收请求"))?;
+                    rx.await.unwrap_or_else(|_| Err(RpcError::unavailable("插件已退出")))
+                } => reply,
+                _ = self.sender.closed() => Err(RpcError::unavailable("插件消息通道已关闭")),
+            }
+        });
+        let deadline = Instant::now() + timeout;
+        let result = loop {
+            if let Poll::Ready(reply) = exchange.as_mut().poll(&mut cx) {
+                break reply;
+            }
+            if ready
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                break Err(RpcError::timeout("插件调用超时"));
+            }
+        };
+        self.pending.lock().unwrap().remove(&key);
+        result
     }
 
     pub(crate) fn resolve(&self, id: &RpcId, ok: bool, result: Option<Value>, error: Option<RpcError>) {
@@ -280,6 +290,44 @@ impl RpcClient {
         let mut pending = self.pending.lock().unwrap();
         for (_, tx) in pending.drain() {
             let _ = tx.send(Err(RpcError::unavailable("插件已停止")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_call_wakes_on_reply_parent_stop_and_channel_close() {
+        for action in ["reply", "stop", "close", "timeout"] {
+            let stop = CancellationToken::new();
+            let (sender, mut inbox) = mpsc::channel(1);
+            let rpc = Arc::new(RpcClient::new(sender, &stop));
+            let client = rpc.clone();
+            let timeout = if action == "timeout" {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_secs(3)
+            };
+            let worker =
+                std::thread::spawn(move || client.blocking_call("test", Value::Null, timeout));
+            let Some(RpcFrame::Request { id, .. }) = inbox.blocking_recv() else {
+                panic!()
+            };
+            match action {
+                "reply" => rpc.resolve(&id, true, Some(Value::Bool(true)), None),
+                "stop" => stop.cancel(),
+                "close" => drop(inbox),
+                _ => {}
+            }
+            let result = worker.join().unwrap();
+            match action {
+                "reply" => assert_eq!(result.unwrap(), Value::Bool(true)),
+                "timeout" => assert_eq!(result.unwrap_err().code, "timeout"),
+                _ => assert_eq!(result.unwrap_err().code, "unavailable"),
+            }
+            assert!(rpc.pending.lock().unwrap().is_empty());
         }
     }
 }

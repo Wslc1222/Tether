@@ -216,6 +216,7 @@ impl TetherWindow {
             |_, _| false,
         );
         let expanded = *details.read(cx);
+        card.logs_visible.set(expanded && card.logs_open);
         let theme = cx.theme();
         let (status, color, problem) = match &snapshot.state {
             PluginState::Crashed { message } => ("已崩溃", theme.danger, Some(message)),

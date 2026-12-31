@@ -114,19 +114,45 @@
         }, 80);
     }
 
-    new MutationObserver(schedule).observe(document, {
+    const observer = new MutationObserver(schedule);
+    const observerOptions = {
         childList: true,
         characterData: true,
         subtree: true,
         attributes: true,
         attributeFilter: ["style", "class"],
-    });
+    };
+    let observing = false;
+    function pause() {
+        if (!observing) return;
+        observer.disconnect();
+        observing = false;
+        if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+        }
+    }
+    function resume() {
+        if (observing || document.hidden) return;
+        observer.observe(document, observerOptions);
+        observing = true;
+    }
+
     const onChange = () => sync();
+    const onVisibilityChange = () => {
+        if (document.hidden) {
+            pause();
+        } else {
+            resume();
+            sync(false, false);
+        }
+    };
     for (const event of ["popstate", "hashchange"]) {
         window.addEventListener(event, onChange);
     }
     // WKWebView 从零尺寸预加载恢复时，resize 可能先于页面可见性更新。
     window.addEventListener("resize", () => sync(true));
-    document.addEventListener("visibilitychange", onChange);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (!document.hidden) resume();
     sync();
 })();

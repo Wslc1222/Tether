@@ -3,7 +3,9 @@ mod local;
 pub(crate) mod pairing;
 use local::Local;
 use pairing::DeviceWrite;
+mod subscription;
 mod surface;
+use subscription::Subscription;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -52,7 +54,6 @@ struct Settings {
 struct Init {
     data_dir: PathBuf,
     settings: Settings,
-    snapshot: Value,
     host_version: String,
 }
 
@@ -165,6 +166,8 @@ enum Call {
         target: Target,
         request: std::sync::Arc<surface::Request>,
     },
+    Subscribe(bool),
+    Probe(&'static str),
     NavigateSettings,
     Clipboard(&'static str),
     LoadIdentity,
@@ -201,6 +204,9 @@ pub(crate) struct Bridge {
     default_name: String,
     os_version: String,
     initialized: bool,
+    subscription: Subscription,
+    probes: subscription::Probes,
+    pair_deadline: Option<Instant>,
     snapshot: Snapshot,
     feed: Feed,
     snapshot_queries: usize,
@@ -259,6 +265,9 @@ impl Default for Bridge {
                 .into_owned(),
             os_version,
             initialized: false,
+            subscription: Subscription::Live, // 清单初始订阅
+            pair_deadline: None,
+            probes: subscription::Probes::default(),
             snapshot: Snapshot::default(),
             feed: Feed::default(),
             snapshot_queries: 0,
@@ -317,7 +326,11 @@ impl Bridge {
 
     pub(crate) fn host_frame(&mut self, frame: Frame) -> bool {
         match frame {
-            Frame::Event { event, params } => return self.host_event(event, params),
+            Frame::Event { event, params } => {
+                if self.host_event(event, params) {
+                    return true;
+                }
+            }
             Frame::Request { id, .. } => self.outbox.push(Frame::Response {
                 id,
                 ok: false,
@@ -347,6 +360,7 @@ impl Bridge {
             }
             Frame::Response { .. } => {}
         }
+        self.reconcile_subscription();
         false
     }
 
@@ -359,11 +373,9 @@ impl Bridge {
                     self.host_version = init.host_version;
                     self.paused = !init.settings.auto_connect.unwrap_or(true);
                     self.settings = init.settings;
-                    self.snapshot.initialize(init.snapshot);
                     self.load_secret(IDENTITY_KEY, Call::LoadIdentity);
                     self.load_secret(DEVICES_KEY, Call::LoadDevices);
                     self.update_lan();
-                    self.refresh_snapshot(None);
                     self.render();
                 }
             }
@@ -405,6 +417,10 @@ impl Bridge {
                 }
             }
             "host.shutdown" => return true,
+            _ if !matches!(
+                self.subscription,
+                Subscription::Live | Subscription::Restoring
+            ) => {}
             "plugins.view_updated"
             | "plugins.view_patched"
             | "plugins.surface_event"
@@ -413,6 +429,10 @@ impl Bridge {
                 || event.starts_with("bots.")
                 || event == "plugins.changed" =>
             {
+                if self.subscription == Subscription::Restoring {
+                    self.feed.push(event, params);
+                    return false;
+                }
                 let list_changed = self.snapshot.apply_event(&event, &params);
                 self.publish_event(event, params);
                 if list_changed {
@@ -475,6 +495,8 @@ impl Bridge {
 
     fn call_finished(&mut self, call: Call, reply: Result<Value, Error>) {
         match call {
+            Call::Probe(method) => self.probe_finished(method, reply),
+            Call::Subscribe(live) => self.subscribed(live, reply),
             Call::Mount { target, request } => self.mount_finished(target, request, reply),
             Call::Clipboard(message) => {
                 let toast = if reply.is_ok() {
@@ -533,8 +555,10 @@ impl Bridge {
                 }
             }
             Call::Snapshot { method, after } => {
-                if let Ok(value) = reply {
-                    if self.snapshot_refreshed.is_some() {
+                if let Some(value) = reply.ok().filter(|v| subscription::query_result(method, v)) {
+                    if self.subscription == Subscription::Restoring
+                        || self.snapshot_refreshed.is_some()
+                    {
                         // 热刷新期间仍可立即认证。保留上一份完整基线，避免下发半轮结果。
                         self.snapshot_results.push((method, value));
                     } else if self.feed.covers(after) {
@@ -551,12 +575,12 @@ impl Bridge {
                 }
             }
             Call::Mobile { target, id, method } => {
-                if method == "core.set_permission_mode" {
-                    if let Ok(result) = &reply {
-                        self.snapshot.apply_query(&method, result.clone());
-                    }
-                }
                 if self.is_authenticated(&target) {
+                    if method == "core.set_permission_mode" {
+                        if let Ok(result) = &reply {
+                            self.snapshot.apply_query(&method, result.clone());
+                        }
+                    }
                     self.mobile_result(&target, id, &method, reply);
                 }
             }
@@ -567,12 +591,20 @@ impl Bridge {
         if let Some(reply) = reply {
             self.snapshot_waiters.push(reply);
         }
-        if self.snapshot_queries > 0 || self.snapshot_retry.is_some() {
+        if !matches!(
+            self.subscription,
+            Subscription::Live | Subscription::Restoring
+        ) || self.snapshot_queries > 0
+            || self.snapshot_retry.is_some()
+        {
             return;
         }
         self.snapshot_failed = false;
         self.snapshot_queries = QUERIES.len();
         let after = self.feed.latest();
+        if self.subscription == Subscription::Restoring {
+            self.start_baseline(after);
+        }
         for &method in QUERIES {
             self.call(method, json!({}), Call::Snapshot { method, after });
         }
@@ -618,6 +650,9 @@ impl Bridge {
             return;
         }
 
+        if self.subscription == Subscription::Restoring {
+            self.restore_baseline(after);
+        }
         for (method, value) in std::mem::take(&mut self.snapshot_results) {
             self.merge_query(method, value, after);
         }
@@ -780,6 +815,9 @@ impl Bridge {
 
     fn clear_socket(&mut self) {
         self.outgoing = None;
+        self.probes
+            .targets
+            .retain(|(t, _)| matches!(t.conn_id, ConnKey::Lan(_)));
         self.pairing_open = false;
         for conn in self
             .surfaces
@@ -819,6 +857,7 @@ impl Bridge {
                 }
             }
         }
+        self.reconcile_subscription();
     }
 
     fn mobile_frame(&mut self, target: Target, payload: Value) {
@@ -864,11 +903,20 @@ impl Bridge {
                 );
                 self.snapshot_waiters
                     .retain(|reply| reply.target().conn_id != target.conn_id);
+                self.probes
+                    .targets
+                    .retain(|(t, _)| t.conn_id != target.conn_id);
                 if self.disconnect(&target.conn_id) {
                     self.render();
                 }
                 if self.valid_device_token(&device_id, &device_token) {
                     let capabilities = capabilities.unwrap_or_default();
+                    let since_seq =
+                        if self.subscription == Subscription::Live && stream_id.is_some() {
+                            since_seq
+                        } else {
+                            0
+                        };
                     let reply = SnapshotReply::Hello {
                         target: self.target(target.conn_id),
                         device_id,
@@ -899,10 +947,7 @@ impl Bridge {
                 device_token,
             }) => {
                 if self.valid_device_token(&device_id, &device_token) {
-                    self.forward(
-                        &target,
-                        self.snapshot.probe(self.host_info(&target.conn_id)),
-                    );
+                    self.probe(target, device_id);
                 } else {
                     self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
                 }
@@ -923,6 +968,7 @@ impl Bridge {
     }
 
     fn revoke_live_connections(&mut self, device_id: &str) {
+        self.probes.targets.retain(|(_, id)| id != device_id);
         let waiting=self.snapshot_waiters.extract_if(..,
             |reply| matches!(reply, SnapshotReply::Hello { device_id: id, .. } if id == device_id),
         ).collect::<Vec<_>>();
@@ -1072,6 +1118,7 @@ impl Bridge {
     pub(crate) fn upload_result(&mut self, target: Target, id: Id, result: Result<Value, Error>) {
         if self.is_authenticated(&target) {
             self.rpc_result(&target, id, result);
+            self.reconcile_subscription();
         }
     }
 
@@ -1211,6 +1258,7 @@ impl Bridge {
                         self.show_notice("无法生成一次性配对码。");
                         return;
                     };
+                    self.pair_deadline = Some(now + Duration::from_secs(pair.remaining(now)));
                     self.pair = Some(pair);
                     self.pair_expired = false;
                     self.notice = None;
@@ -1410,11 +1458,32 @@ impl Bridge {
         self.render_slots(&SLOTS);
     }
 
-    pub(crate) fn next_tick(&self, regular: Instant) -> Instant {
+    pub(crate) fn next_tick(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let countdown = |expires: Instant| {
+            let remaining = expires.saturating_duration_since(now);
+            let seconds = remaining.as_nanos().div_ceil(1_000_000_000) as u64;
+            expires - Duration::from_secs(seconds.saturating_sub(1))
+        };
+        let subscription_retry = match self.subscription {
+            Subscription::Retry(at) => Some(at),
+            _ => None,
+        };
         self.snapshot_waiters
             .iter()
             .filter_map(SnapshotReply::deadline)
-            .fold(regular, Instant::min)
+            .chain(self.pending.first_key_value().map(|(_, (at, _))| *at))
+            .chain(self.snapshot_retry)
+            .chain(subscription_retry)
+            .chain(self.local.browse_poll)
+            .chain(
+                self.local
+                    .requests
+                    .iter()
+                    .map(|request| countdown(request.expires)),
+            )
+            .chain(self.pair.as_ref().and(self.pair_deadline).map(countdown))
+            .min()
     }
 
     pub(crate) fn tick(&mut self) {
@@ -1428,10 +1497,21 @@ impl Bridge {
             .extract_if(.., |r| r.deadline().is_some_and(|deadline| deadline <= now))
             .collect();
         for reply in expired {
-            self.answer_snapshot(reply);
+            if self.subscription == Subscription::Live {
+                self.answer_snapshot(reply);
+            } else {
+                self.auth_error(
+                    reply.target(),
+                    "unavailable",
+                    "宿主订阅或快照尚未就绪，请重新连接",
+                );
+            }
         }
         self.expire_requests(now);
-        self.poll_bonjour();
+        if self.local.browse_poll.is_some_and(|at| at <= now) {
+            self.local.browse_poll = Some(now + Duration::from_secs(1));
+            self.poll_bonjour();
+        }
         for request in &self.local.requests {
             let node = ui::sas_countdown(request, now);
             for slot in SLOTS {
@@ -1471,6 +1551,7 @@ impl Bridge {
             let (_, call) = entry.remove();
             self.call_finished(call, Err(Error::new("timeout", "宿主 RPC 超时")));
         }
+        self.reconcile_subscription();
     }
 }
 

@@ -70,7 +70,8 @@
    - 窗口启动后，可配合本机桌面观察/操作工具（如 Peekaboo 截图与点击）核对真实布局、文本截断、主题对比度与交互反馈，验收完成后结束该预览进程。
 3. **控制 Rust 编译缓存体积**
    - 根目录 [Cargo.toml](Cargo.toml) 已通过 `[profile.dev]`（`line-tables-only`）与 `[profile.dev.package."*"]`（`debug = 0`）压缩开发构建体积；不要为预览额外新建独立宿主 crate 或自定义 profile。
-   - 构建 `release` 时保持 `MACOSX_DEPLOYMENT_TARGET=14.0`（与 [package-macos.sh](scripts/package-macos.sh) 一致），避免重复编译缓存；若 `target/debug` 历史缓存膨胀，可执行 `cargo clean --profile dev` 单独清理而不影响 `target/release`。
+   - 构建 `release` 时保持 `MACOSX_DEPLOYMENT_TARGET=14.0`（与 [package-macos.sh](scripts/package-macos.sh) 一致），避免重复编译缓存；`target` 或 `mobile/bridge/target` 的过期 hash 产物可通过 `./scripts/prune-target.sh` 自动修剪（默认仅修剪 `debug` 并保留每个目标分组最新 1 份，可用 `--dry-run` 预览或 `--keep <N>` 调整）；若需彻底清空开发缓存，可执行 `cargo clean --profile dev` 而不影响 `target/release`。
+   - `mobile/bridge/Cargo.toml` 与根 [Cargo.toml](Cargo.toml) 保持相同的 `[profile.dev]` / `[profile.dev.package."*"]` 配置，以控制测试与开发构建体积。
 
 ## 6. 验收完成后的交付收尾（提交、推送与本地安装）
 
@@ -80,7 +81,7 @@
    - 检查 `git status` / `git diff` 确认仅包含本次预期改动，使用简体中文提交信息 `git commit`，并执行 `git push` 推送到远端仓库。
    - 提交前须按第 7 节复核敏感信息、个人基础设施地址与提交作者邮箱。
 2. **直接安装到 `/Applications/Tether.app`**
-   - 执行 `./scripts/package-macos.sh --install` 将最新版本直接安装到 `/Applications/Tether.app`。
+   - 执行 `./scripts/package-macos.sh --install` 将最新版本直接安装到 `/Applications/Tether.app`。安装收尾会自动调用 `./scripts/prune-target.sh --quiet` 修剪主仓库与 `mobile/bridge` 的过期 `debug` 构建产物（保留 `release` 与最新一份 `debug` 缓存）；清理失败仅打印警告不影响安装，如需临时跳过可设置 `TETHER_SKIP_TARGET_PRUNE=1`。
 3. **严禁关闭或重启当前运行进程**
    - 安装前后**禁止**关闭、杀掉或重启用户当前正在运行的正式 `Tether` 进程（如禁止对其执行 `pkill`、`killall`、`osascript ... quit` 或自动 `open -a /Applications/Tether.app` 抢占重启），让用户在合适的时机自行重启生效。
    - （注：上述限制仅针对正式运行的 `Tether` 进程；第 5 节由 `dev-preview.sh` 启动的隔离沙箱预览进程仍应在验收完成后正常清理。）

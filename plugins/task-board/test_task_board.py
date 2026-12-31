@@ -464,6 +464,58 @@ class TestTaskBoardAndMobileManifest(unittest.TestCase):
         self.assertEqual(mobile_status["scope"], "global")
         self.assertEqual(mobile_status["surfaces"], ["card"])
 
+    def test_hidden_left_sidebar_only_updates_badge_and_refreshes_on_reopen(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            plugin = task_board.TaskBoardPlugin()
+            plugin.emitted = []  # type: ignore[attr-defined]
+            plugin.emit = lambda frame: plugin.emitted.append(frame)  # type: ignore[method-assign,attr-defined]
+            plugin.handle_frame({
+                "event": "host.init",
+                "params": {
+                    "protocol_version": 3,
+                    "data_dir": tmp.name,
+                    "app": {"active_view": "command"},
+                    "snapshot": {
+                        "workspaces": [{"id": "ws-1", "name": "工作区"}],
+                        "sessions": [{"id": "s-1", "title": "会话一", "status": "idle", "workspace_id": "ws-1"}],
+                    },
+                },
+            })
+            task = plugin.store.create(content="关联任务", workspace_id="ws-1", session_id="s-1")
+            self.assertEqual(task["status"], "todo")
+
+            plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "main_view", "visible": False}})
+            plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "left_sidebar", "visible": False}})
+            plugin.emitted.clear()  # type: ignore[attr-defined]
+
+            # 两个视图都不可见时，会话状态变化仅更新 rail 角标，不构建 left_sidebar 或 main_view。
+            plugin.handle_frame({
+                "event": "core.session_updated",
+                "params": {"session": {"id": "s-1", "title": "会话一", "status": "running", "workspace_id": "ws-1"}},
+            })
+            badges = [f for f in plugin.emitted if f.get("event") == "ui.set_badge"]  # type: ignore[attr-defined]
+            renders = [f for f in plugin.emitted if f.get("event") == "ui.render"]  # type: ignore[attr-defined]
+            self.assertEqual(len(badges), 1)
+            self.assertEqual(badges[0]["params"], {"target": "rail", "count": 1})
+            self.assertEqual(renders, [])
+
+            # 切回 left_sidebar 可见时补刷一次 left_sidebar。
+            plugin.emitted.clear()  # type: ignore[attr-defined]
+            plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "left_sidebar", "visible": True}})
+            renders = [f for f in plugin.emitted if f.get("event") == "ui.render"]  # type: ignore[attr-defined]
+            self.assertEqual([f["params"]["slot"] for f in renders], ["left_sidebar"])
+
+            # 切回 main_view 可见时补刷一次 main_view 并清零角标。
+            plugin.emitted.clear()  # type: ignore[attr-defined]
+            plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "main_view", "visible": True}})
+            renders = [f for f in plugin.emitted if f.get("event") == "ui.render"]  # type: ignore[attr-defined]
+            badges = [f for f in plugin.emitted if f.get("event") == "ui.set_badge"]  # type: ignore[attr-defined]
+            self.assertEqual([f["params"]["slot"] for f in renders], ["main_view"])
+            self.assertEqual(badges[-1]["params"], {"target": "rail", "count": 0})
+        finally:
+            tmp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

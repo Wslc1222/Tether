@@ -272,6 +272,7 @@ impl Bridge {
         if let ConnKey::Lan(id) = conn {
             self.local.outgoing.remove(id);
         }
+        self.probes.targets.retain(|(t, _)| &t.conn_id != conn);
         self.snapshot_waiters
             .retain(|r| &r.target().conn_id != conn);
         for write in &mut self.writes {

@@ -90,6 +90,10 @@ class UsagePanelTests(unittest.TestCase):
         self.assertNotIn("quota_page", str(nodes))
         self.assertNotIn("heat_page", str(nodes))
         self.assertNotIn("runner_page", str(nodes))
+        self.assertNotIn("quota_runner", str(nodes))
+        self.assertNotIn("工作区活跃会话", str(nodes))
+        self.assertNotIn("ctx-ring", str(nodes))
+        self.assertNotIn("cache-ring", str(nodes))
         return nodes
 
     def test_initial_query_and_late_reply_do_not_override_newer_focus(self):
@@ -97,14 +101,14 @@ class UsagePanelTests(unittest.TestCase):
         root = self.root()
         nodes = self.assert_single_screen_card(root)
         cards = [node for node in nodes if node.get("key", "").startswith("quota-card-")]
-        self.assertEqual(len(cards), 1)
-        self.assertEqual(cards[0]["key"], "quota-card-beta")
+        self.assertEqual([c["key"] for c in cards], ["quota-card-beta", "quota-card-alpha", "quota-card-other"])
         meter = next(n for n in walk(cards[0]) if n.get("variant") == "meter")
         self.assertEqual(meter["items"][0]["value_label"], "80%")
         header = root["children"][0]
         self.assertEqual(header["children"][-2]["action_id"], "refresh_accounts")
         self.assertEqual(header["children"][-1]["action_id"], "close_panel")
-        self.assertNotIn("runner:other", str(root))
+        self.assertIn("3 个 AI CLI", str(header))
+        self.assertIn("runner:other", str(root))
         self.assertIn("runner:alpha", str(root))
         self.reply(focus("command"))
         self.assertEqual(self.frames(), [])
@@ -112,23 +116,26 @@ class UsagePanelTests(unittest.TestCase):
     def test_member_usage_and_command_footer_follow_different_sessions(self):
         self.reply(focus("member"))
         nodes = self.assert_single_screen_card(self.root())
-        ring = next(n for n in nodes if n.get("key") == "ctx-ring")
-        self.assertEqual(ring["value_label"], "60%")
+        cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-alpha", "quota-card-beta", "quota-card-other"])
         self.panel.handle("app.changed", {"app": {"active_session_id": None}})
         self.assertEqual(self.frames(), [{"event": "ui.set_status_items", "params": {"items": []}}])
         self.panel.handle("core.session_updated", {"session": session("member", "alpha", 81)})
-        nodes = self.assert_single_screen_card(self.root())
-        ring = next(n for n in nodes if n.get("key") == "ctx-ring")
-        self.assertEqual(ring["value_label"], "81%")
+        self.assertEqual(self.frames(), [])
+        self.panel.handle("core.usage_updated", {"session_id": "member", "usage": {"context": {"used_tokens": 90, "window_tokens": 100}}})
+        self.assertEqual(self.frames(), [])
+        self.panel.handle("core.workspace_changed", {"workspaces": [{"id": "group", "name": "群聊"}]})
+        self.assertEqual(self.frames(), [])
         self.panel.handle("core.session_deleted", {"session_id": "member"})
         nodes = self.assert_single_screen_card(self.root())
-        self.assertIn("工作区活跃会话", str(nodes))
+        cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-beta", "quota-card-alpha", "quota-card-other"])
         self.panel.handle("app.focus_changed", focus("command"))
         nodes = self.assert_single_screen_card(self.root())
-        ring = next(n for n in nodes if n.get("key") == "ctx-ring")
-        self.assertEqual(ring["value_label"], "10%")
+        cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-other", "quota-card-beta", "quota-card-alpha"])
 
-    def test_refresh_in_progress_keeps_active_session_pulse(self):
+    def test_refresh_in_progress_updates_all_cards_and_ignores_duplicate(self):
         self.reply(focus())
         self.root()
         self.panel.handle("ui.action", {"action_id": "refresh_accounts"})
@@ -137,12 +144,16 @@ class UsagePanelTests(unittest.TestCase):
         self.panel.handle("ui.action", {"action_id": "refresh_accounts"})
         self.assertFalse(any("method" in f for f in self.frames()))
         self.panel.handle("app.focus_changed", focus("member"))
-        self.root()
-        for request in requests:
+        nodes = self.assert_single_screen_card(self.root())
+        refresh_btn = next(n for n in nodes if n.get("action_id") == "refresh_accounts")
+        self.assertTrue(refresh_btn["disabled"])
+        for index, request in enumerate(requests):
             self.panel.handle_reply({"id": request["id"], "ok": True, "result": {}})
             nodes = self.assert_single_screen_card(self.root())
-            ring = next(n for n in nodes if n.get("key") == "ctx-ring")
-            self.assertEqual(ring["value_label"], "60%")
+            cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+            self.assertEqual(cards, ["quota-card-alpha", "quota-card-beta", "quota-card-other"])
+            refresh_btn = next(n for n in nodes if n.get("action_id") == "refresh_accounts")
+            self.assertEqual(refresh_btn["disabled"], index < len(requests) - 1)
 
     def test_hidden_popover_uses_latest_focus_when_reopened(self):
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": False})
@@ -151,43 +162,42 @@ class UsagePanelTests(unittest.TestCase):
         self.assertEqual(self.frames(), [])
         self.panel.handle("ui.slot_state", {"slot": "popover", "visible": True})
         nodes = self.assert_single_screen_card(self.root())
-        self.assertTrue(any(n.get("key") == "quota-card-alpha" for n in nodes))
+        cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-alpha", "quota-card-beta", "quota-card-other"])
 
-    def test_empty_session_no_workspace_and_close(self):
-        self.reply(focus("command"))
-        self.root()
-        self.panel.handle("core.usage_updated", {"session_id": "command", "usage": {"updated_at_ms": 42}})
-        nodes = self.assert_single_screen_card(self.root())
-        self.assertEqual(next(n["title"] for n in nodes if n["kind"] == "empty_state"),
-                         "发送首条消息后显示用量统计")
-
-        self.panel.handle("app.focus_changed", focus(session=None, runners=(), workspace=None))
-        nodes = self.assert_single_screen_card(self.root())
+    def test_empty_runners_and_close(self):
+        self.panel.runners = {}
+        self.panel.accounts = {}
+        self.reply(focus(session=None, runners=(), workspace=None))
+        root = self.root()
+        nodes = self.assert_single_screen_card(root)
         titles = [n["title"] for n in nodes if n["kind"] == "empty_state"]
-        self.assertIn("选择会话或工作区以查看实时脉搏", titles)
-        self.assertIn("当前视图暂无关联执行器", titles)
+        self.assertEqual(titles, ["暂无已连接的 AI CLI"])
+        self.assertIn("实时额度", str(root["children"][0]))
 
         self.panel.handle("ui.action", {"action_id": "close_panel"})
         self.assertEqual(self.frames(), [{"event": "ui.set_popover", "params": {"open": False}}])
 
     def test_capsules_toggle_popover_without_right_panel(self):
         self.reply(focus("command"))
-        self.root()
+        root = self.root()
+        nodes = self.assert_single_screen_card(root)
+        footer_row = root["children"][-1]
+        self.assertTrue(footer_row["children"][0]["value"].endswith(" 更新"))
+        self.assertEqual(footer_row["children"][-1]["value"], "下拉或双击看完整账本")
+        self.assertTrue(all(item["active"] for item in self.footer))
+
         self.panel.handle("core.usage_updated", {"session_id": "command", "usage": {
             "context": {"used_tokens": 42, "window_tokens": 100},
             "last_turn": {"input_tokens": 100, "cached_input_tokens": 88},
             "last_turn_metrics": {"ttft_ms": 1180, "output_tps": 48.2},
             "session_total": {"total_tokens": 5400},
         }})
-        root = self.root()
-        nodes = self.assert_single_screen_card(root)
-        self.assertEqual({n["key"] for n in nodes if n.get("variant") == "ring"},
-                         {"ctx-ring", "cache-ring"})
-        self.assertEqual([n["label"] for n in nodes if n["kind"] == "stat"],
-                         ["TTFT", "净速率", "累计"])
-        self.assertEqual([n["value"] for n in nodes if n["kind"] == "stat"],
-                         ["1.18s", "48", "5.4k"])
-        self.assertTrue(root["children"][-1]["value"].endswith(" 更新"))
+        frames = self.frames()
+        self.assertFalse(any(f.get("event") == "ui.render" and f["params"]["slot"] == "popover" for f in frames))
+        footer_frame = next(f for f in frames if f.get("event") == "ui.set_status_items")
+        self.footer = footer_frame["params"]["items"]
+        self.assertEqual([item["label"] for item in self.footer], ["上下文 42%", "缓存 88%", "48 tok/s"])
         self.assertTrue(all(item["active"] for item in self.footer))
 
         # 浮卡可见时点击任意底栏胶囊都直接关闭浮卡，绝不打开 right_panel。
@@ -228,13 +238,74 @@ class UsagePanelTests(unittest.TestCase):
         self.assert_single_screen_card(root)
         self.assertTrue(self.footer[-1]["active"])
         card = next(n for n in walk(root) if n.get("key") == "quota-card-other")
+        self.assertTrue(any(n.get("value") == "+2" for n in walk(card)))
         meter = next(n for n in walk(card) if n.get("variant") == "meter")
-        # 浮卡严格展示双周期（2 条）胶囊额度条。
+        # 3 CLI 紧凑模式下每个执行器最多展示 2 条额度条。
         self.assertEqual(len(meter["items"]), 2)
+        self.assertEqual(meter["node_style"], {"gap": 4})
         self.assertEqual([item["color"] for item in meter["items"]],
                          ["$status.warning", "$status.error"])
         self.assertEqual([item["value_label"] for item in meter["items"]], ["20%", "5%"])
         self.assertNotEqual(meter["items"][0]["title"], meter["items"][1]["title"])
+
+    def test_limit_budget_and_layout_for_one_two_three_and_four_plus_clis(self):
+        self.reply(focus(session=None, runners=()))
+        self.root()
+
+        def set_state(specs):
+            self.panel.runners = {rid: {"id": rid, "display_name": rid.upper(), "available": True} for rid, _ in specs}
+            self.panel.accounts = {
+                rid: {"runner_id": rid, "state": "ok", "plan": {"label": "Pro"},
+                      "limits": [{"label": f"W{i}", "used_percent": 10 + i * 5} for i in range(n)]}
+                for rid, n in specs
+            }
+            self.panel.handle("core.runners_updated", {"runners": list(self.panel.runners.values())})
+            root = self.root()
+            self.assert_single_screen_card(root)
+            return root
+
+        # 1 个 CLI：最多 4 条，多余显示 +1
+        one = set_state([("a", 5)])
+        self.assertEqual(one["node_style"]["gap"], 6)
+        self.assertEqual(one["children"][0]["node_style"]["height"], 34)
+        card_a = next(n for n in walk(one) if n.get("key") == "quota-card-a")
+        self.assertEqual(len(next(n for n in walk(card_a) if n.get("variant") == "meter")["items"]), 4)
+        self.assertTrue(any(n.get("value") == "+1" for n in walk(card_a)))
+
+        # 2 个 CLI（4+2）：总预算 6 条，全部展开无隐藏提示
+        two = set_state([("agy", 4), ("codex", 2)])
+        meters_two = {n["key"]: len(n["items"]) for n in walk(two) if n.get("variant") == "meter"}
+        self.assertEqual(meters_two, {"quota-meter-agy": 4, "quota-meter-codex": 2})
+        self.assertNotIn("+1", str(two))
+        self.assertNotIn("+2", str(two))
+
+        # 2 个 CLI（5+5）：先各 2 条，剩余 2 条补给第一个 -> 4+2，分别提示 +1 / +3
+        two_overflow = set_state([("agy", 5), ("codex", 5)])
+        meters_ov = {n["key"]: len(n["items"]) for n in walk(two_overflow) if n.get("variant") == "meter"}
+        self.assertEqual(meters_ov, {"quota-meter-agy": 4, "quota-meter-codex": 2})
+        self.assertTrue(any(n.get("value") == "+1" for n in walk(next(n for n in walk(two_overflow) if n.get("key") == "quota-card-agy"))))
+        self.assertTrue(any(n.get("value") == "+3" for n in walk(next(n for n in walk(two_overflow) if n.get("key") == "quota-card-codex"))))
+
+        # 3 个 CLI：紧凑模式，每个最多 2 条
+        three = set_state([("a", 4), ("b", 3), ("c", 2)])
+        self.assertEqual(three["node_style"]["gap"], 5)
+        self.assertEqual(three["children"][0]["node_style"]["height"], 30)
+        for rid, hidden in (("a", "+2"), ("b", "+1"), ("c", None)):
+            cnode = next(n for n in walk(three) if n.get("key") == f"quota-card-{rid}")
+            self.assertEqual(cnode["node_style"]["padding"], [6, 10])
+            self.assertEqual(cnode["node_style"]["gap"], 4)
+            meter = next(n for n in walk(cnode) if n.get("variant") == "meter")
+            self.assertEqual(len(meter["items"]), 2)
+            self.assertEqual(meter["node_style"], {"gap": 4})
+            if hidden:
+                self.assertTrue(any(n.get("value") == hidden for n in walk(cnode)))
+
+        # 4+ 个 CLI：前 3 个紧凑卡片，其余以紧凑胶囊附在下方
+        five = set_state([("a", 3), ("b", 2), ("c", 2), ("d", 1), ("e", 2)])
+        cards = [n["key"] for n in walk(five) if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-a", "quota-card-b", "quota-card-c"])
+        extras = [n["key"] for n in walk(five) if n.get("key", "").startswith("quota-extra-")]
+        self.assertEqual(extras, ["quota-extra-d", "quota-extra-e"])
 
     def tab(self):
         frames = [f for f in self.frames() if f["params"].get("slot") == "command_tab"]
@@ -885,8 +956,10 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         self.assertFalse(any(n["kind"] == "divider" for n in pop_nodes))
         self.assertTrue(any(n.get("node_style", {}).get("inner_highlight") is True for n in pop_nodes))
         self.assertTrue(any(n.get("node_style", {}).get("elevation") == "card" for n in pop_nodes))
-        self.assertEqual({n["key"] for n in pop_nodes if n.get("variant") == "ring"},
-                         {"ctx-ring", "cache-ring"})
+        self.assertNotIn("ctx-ring", str(pop_nodes))
+        self.assertNotIn("cache-ring", str(pop_nodes))
+        self.assertNotIn("工作区活跃会话", str(pop_nodes))
+        self.assertTrue(any(n.get("key") == "quota-card-alpha" for n in pop_nodes))
         self.assertTrue(any(n["kind"] == "chart" and n["variant"] == "meter" for n in pop_nodes))
         self.assertNotIn("open_analytics", str(pop_nodes))
         self.assertNotIn("maximize-2", str(pop_nodes))
@@ -946,7 +1019,7 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         }
         self.assertEqual(rendered_slots, {"popover", "command_tab"})
 
-    def test_runner_chips_and_dual_cycle_summary_switch(self):
+    def test_multi_runner_tiled_cards_and_analytics_tab(self):
         self.panel.runners["beta"] = {"id": "beta", "display_name": "Beta", "available": True}
         for runner in ("alpha", "beta"):
             self.panel.accounts[runner] = dict(runner_id=runner, state="ok", plan=dict(label="Pro"), limits=[
@@ -962,17 +1035,13 @@ class SurfaceAndSchemaTests(unittest.TestCase):
 
         nodes = tree("popover")
         self.assertNotIn("quota_page", str(nodes))
+        self.assertNotIn("quota_runner", str(nodes))
         self.assertNotIn("maximize-2", str(nodes))
-        self.assertEqual([n["size"] for n in nodes if n["kind"] == "dot"], [6, 6])
-        self.assertEqual(len(next(n["items"] for n in nodes if n.get("variant") == "meter")), 2)
+        cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-alpha", "quota-card-beta"])
+        meters = {n["key"]: len(n["items"]) for n in nodes if n.get("variant") == "meter"}
+        self.assertEqual(meters, {"quota-meter-alpha": 3, "quota-meter-beta": 3})
         self.assertIn("runner:beta", str(nodes))
-        summary = next(n for n in nodes if n.get("action_id") == "quota_runner"
-                       and n.get("payload") == {"runner": "beta"} and n.get("height") == 22
-                       and not n.get("fit_content"))
-        self.panel.handle("ui.action", summary)
-        nodes = tree("popover")
-        self.assertIn("quota-meter-beta", str(nodes))
-        self.assertNotIn("quota-card-alpha", str(nodes))
 
         # 切换到全屏账本检查全局额度网格与采样提示。
         self.panel.handle("ui.slot_state", {"slot": "command_tab", "visible": True})
@@ -993,29 +1062,40 @@ class SurfaceAndSchemaTests(unittest.TestCase):
             self.assertEqual(badge.get("tone"), expected)
             if expected:
                 self.assertIn(f"{100-used}%", badge["tooltip"])
+        # 非焦点 CLI 也参与全量顶栏告警信号。
         self.panel.handle("core.account_updated", {"account": dict(
             runner_id="outside", state="ok", limits=[dict(label="测试", reached=True)])})
-        self.assertNotIn("ui.set_badge", str(self.frames()))
-        self.panel.handle("app.focus_changed", focus(None, ("outside",), workspace="w1"))
-        self.assertIn("danger", str(self.frames()))
+        badge, = [f["params"] for f in self.frames() if f.get("event") == "ui.set_badge"]
+        self.assertEqual((badge["dot"], badge["tone"]), (True, "danger"))
+        self.assertIn("outside", badge["tooltip"])
         self.panel.handle("core.account_updated", {"account": dict(runner_id="outside", state="signed_out")})
         self.assertFalse(next(f["params"]["dot"] for f in self.frames() if f.get("event") == "ui.set_badge"))
 
-    def test_workspace_heat_prioritizes_running_and_caps_at_three(self):
-        for i in range(5):
-            data = session(f"recent{i}", "alpha", 20 + i,
-                           workspace_id="w1", updated_at_ms=i, title=f"工作项{i}",
-                           status="running" if not i else "idle")
-            self.panel.handle("core.session_updated", {"session": data})
-        self.panel.handle("app.focus_changed", focus(None, ("alpha",), workspace="w1"))
+    def test_runner_sort_order_and_no_popover_rerender_on_session_events(self):
+        self.panel.runners.update({
+            "idle_reg": {"id": "idle_reg", "display_name": "Idle", "available": False},
+            "avail": {"id": "avail", "display_name": "Avail", "available": True},
+            "with_acc": {"id": "with_acc", "display_name": "Acc", "available": False},
+            "focused_r": {"id": "focused_r", "display_name": "Focused", "available": False},
+        })
+        self.panel.accounts["with_acc"] = {"runner_id": "with_acc", "state": "ok", "limits": [{"label": "周", "used_percent": 20}]}
+        self.panel.handle("app.focus_changed", focus("s1", ("focused_r", "alpha"), workspace="w1"))
         self.panel.handle("ui.slot_state", dict(slot="popover", visible=True))
         root = next(f["params"]["root"] for f in self.frames() if f.get("event") == "ui.render")
         nodes = validate_tree(root, self)
-        links = [n["payload"]["session_id"] for n in nodes if n.get("action_id") == "analysis_session"]
-        self.assertEqual(len(links), 3)
-        self.assertEqual(links[:2], ["recent0", "s1"])
-        self.panel.handle("app.focus_changed", focus(None, ("alpha",), workspace="empty"))
-        self.assertIn("当前工作区暂无相关会话采样", str(self.frames()))
+        cards = [n["key"] for n in nodes if n.get("key", "").startswith("quota-card-")]
+        self.assertEqual(cards, ["quota-card-alpha", "quota-card-focused_r", "quota-card-avail"])
+        extras = [n["key"] for n in nodes if n.get("key", "").startswith("quota-extra-")]
+        self.assertEqual(extras, ["quota-extra-with_acc", "quota-extra-idle_reg"])
+
+        for event, payload in [
+            ("core.session_updated", {"session": session("s1", "alpha", 80, workspace_id="w1")}),
+            ("core.usage_updated", {"session_id": "s1", "usage": {"context": {"used_tokens": 90, "window_tokens": 100}}}),
+            ("core.workspace_changed", {"workspaces": [{"id": "w1", "name": "重命名"}]}),
+        ]:
+            self.panel.handle(event, payload)
+            self.assertFalse(any(f.get("event") == "ui.render" and f["params"]["slot"] == "popover"
+                                 for f in self.frames()))
 
     def test_clear_filters_keeps_analysis_window_and_cache_counts(self):
         self.panel.handle("ui.slot_state", dict(slot="command_tab", visible=True))
@@ -1045,6 +1125,66 @@ class SurfaceAndSchemaTests(unittest.TestCase):
         self.assertIn("无法获取套餐额度，请稍后刷新", str(frames))
         self.panel.handle("core.account_updated", dict(account=self.panel.accounts["alpha"]))
         self.assertIn("额度 65%", str(self.frames()))
+
+    def test_usage_dedupe_status_items_dedupe_and_analysis_debounce(self):
+        from unittest.mock import patch
+
+        self.panel.handle("ui.slot_state", dict(slot="command_tab", visible=True))
+        self.frames()
+
+        # 1. 同一 usage 紧随的 core.usage_updated + core.session_updated 只写一次 SQLite。
+        self.panel.sessions["s_dedupe"] = {"id": "s_dedupe", "runner_id": "alpha", "status": "running"}
+        usage_payload = {
+            "updated_at_ms": int(usage.time.time() * 1000),
+            "context": {"used_tokens": 25, "window_tokens": 100},
+            "session_total": {"total_tokens": 250},
+        }
+        with patch.object(self.panel.ledger, "record_session_usage", wraps=self.panel.ledger.record_session_usage) as record:
+            self.panel.handle("core.usage_updated", {"session_id": "s_dedupe", "usage": usage_payload})
+            self.panel.handle("core.session_updated", {
+                "session": {"id": "s_dedupe", "runner_id": "alpha", "status": "running", "usage": usage_payload}
+            })
+            self.assertEqual(record.call_count, 1)
+
+            # 2. 元信息（如 title）变化仍需更新水位记录。
+            self.panel.handle("core.session_updated", {
+                "session": {"id": "s_dedupe", "runner_id": "alpha", "title": "新标题", "status": "running", "usage": usage_payload}
+            })
+            self.assertEqual(record.call_count, 2)
+
+        # 3. 高频 usage 更新对 command_tab 执行防抖，不立即调用 ledger.analyze()。
+        self.frames()
+        with patch.object(self.panel.ledger, "analyze", wraps=self.panel.ledger.analyze) as analyze:
+            for step in range(3):
+                self.panel.handle("core.usage_updated", {
+                    "session_id": "s_dedupe",
+                    "usage": {
+                        "updated_at_ms": int(usage.time.time() * 1000) + step + 1,
+                        "context": {"used_tokens": 30 + step, "window_tokens": 100},
+                        "session_total": {"total_tokens": 260 + step},
+                    },
+                })
+            self.assertEqual(analyze.call_count, 0)
+            self.assertIsNotNone(self.panel._analysis_due)
+            self.panel._analysis_due = usage.time.monotonic() - 0.01
+            self.panel.flush_analysis()
+            self.assertEqual(analyze.call_count, 1)
+
+        # 4. ui.set_status_items 值变化时发送一次，值未变时不重复发送。
+        self.frames()
+        self.panel.active_session_id = "s_dedupe"
+        self.panel.render_footer()
+        first = [f for f in self.frames() if f.get("event") == "ui.set_status_items"]
+        self.assertEqual(len(first), 1)
+        self.panel.render_footer()
+        second = [f for f in self.frames() if f.get("event") == "ui.set_status_items"]
+        self.assertEqual(second, [])
+
+        # 5. 用户主动切换筛选条件应立即重绘 command_tab（不等待防抖）。
+        with patch.object(self.panel.ledger, "analyze", wraps=self.panel.ledger.analyze) as analyze:
+            self.panel.handle("ui.action", {"action_id": "analysis_days", "payload": {"value": "14"}})
+            self.assertEqual(analyze.call_count, 1)
+            self.assertIsNone(self.panel._analysis_due)
 
 
 if __name__ == "__main__":

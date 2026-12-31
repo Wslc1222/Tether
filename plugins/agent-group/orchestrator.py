@@ -256,6 +256,11 @@ class Turn:
         )
 
 
+def _usage_context_pair(usage: dict | None) -> tuple[Any, Any]:
+    context = (usage or {}).get("context") or {}
+    return (context.get("used_tokens"), context.get("window_tokens"))
+
+
 class Orchestrator:
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -281,6 +286,7 @@ class Orchestrator:
         self.questions: dict[str, dict] = {}
         self._emitted_controls: set[tuple[str, str, str]] = set()
         self.usages: dict[str, dict] = {}
+        self._session_ui_state: dict[str, tuple[Any, ...]] = {}
         self._seen_ahead: dict[tuple[str, str], set[int]] = {}
         self._controls_since_init: dict[str, set[str]] = {}
         self._pending_option_sync: dict[str, dict[str, str | None]] = {}
@@ -2552,17 +2558,23 @@ class Orchestrator:
             self._control_updated(kind, params["session_id"], params[kind], emit_event=True)
         elif event == "core.usage_updated":
             session_id = params["session_id"]
-            self.usages[session_id] = params["usage"]
+            prev_usage = self.usages.get(session_id)
+            if prev_usage is None:
+                prev_usage = self.app.sessions.get(session_id, {}).get("usage")
+            new_usage = params["usage"]
+            self.usages[session_id] = new_usage
             member = self.store.member_for_session(session_id)
             if member:
                 self.record_session_activity(session_id)
-                self.app.group_changed(member["group_id"])
+                if _usage_context_pair(prev_usage) != _usage_context_pair(new_usage):
+                    getattr(self.app, "member_usage_changed", self.app.group_changed)(member["group_id"])
         elif event == "core.queue_updated":
             self._queue_updated(params["session_id"], params["queued"])
         elif event == "core.session_updated":
-            session_id = params["session"]["id"]
+            snapshot = params["session"]
+            session_id = snapshot["id"]
             member = self.store.member_for_session(session_id)
-            idle = params["session"]["status"] != "running"
+            idle = snapshot["status"] != "running"
             if idle and session_id in self._syncing_session_options:
                 self._idle_during_option_sync.add(session_id)
             if member:
@@ -2572,7 +2584,6 @@ class Orchestrator:
                         self._observed_requests.pop(session_id, None)
                     elif session_id not in self._running_sessions:
                         self.app.forget_session_unread(session_id)
-                snapshot = params["session"]
                 if idle and self.host_queues.get(session_id):
                     self._paused_queues.add(session_id)
                 else:
@@ -2583,7 +2594,8 @@ class Orchestrator:
                         turn.effective_thinking_level = snapshot["thinking_level"]
                     if "service_tier" not in turn.request_options and snapshot.get("service_tier"):
                         turn.effective_service_tier = snapshot["service_tier"]
-                if idle == (session_id in self._running_sessions):
+                status_changed = idle == (session_id in self._running_sessions)
+                if status_changed:
                     self._session_status_since[session_id] = self.app.clock()
                     if idle:
                         self._running_sessions.discard(session_id)
@@ -2592,10 +2604,30 @@ class Orchestrator:
                 if idle:
                     self._flush_pending_option_sync(session_id)
                     self._pump(member["group_id"], member["topic_id"])
-                self.app.group_changed(member["group_id"])
+                prev_key = self._session_ui_state.get(session_id)
+                new_key = (
+                    snapshot.get("status"),
+                    snapshot.get("model"),
+                    snapshot.get("runner_id"),
+                    snapshot.get("permission_mode"),
+                    snapshot.get("thinking_level"),
+                    snapshot.get("service_tier"),
+                    snapshot.get("error"),
+                )
+                prev_usage = self.usages.get(session_id)
+                new_usage = snapshot.get("usage")
+                prev_ctx = _usage_context_pair(prev_usage)
+                cur_ctx = _usage_context_pair(prev_usage if prev_usage is not None else new_usage)
+                self._session_ui_state[session_id] = new_key
+                if status_changed or prev_key is None or new_key != prev_key:
+                    self.app.group_changed(member["group_id"])
+                elif prev_usage is None and new_usage is not None and prev_ctx != cur_ctx:
+                    self.usages[session_id] = new_usage
+                    getattr(self.app, "member_usage_changed", self.app.group_changed)(member["group_id"])
         elif event == "core.session_deleted":
             session_id = params["session_id"]
             self.usages.pop(session_id, None)
+            self._session_ui_state.pop(session_id, None)
             self.host_queues.pop(session_id, None)
             self._observed_requests.pop(session_id, None)
             self._group_requests.pop(session_id, None)

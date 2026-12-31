@@ -20,6 +20,7 @@ pub(super) struct Local {
     advertiser: Option<bonjour::Service>,
     advertised_name: String,
     browser: Option<bonjour::Service>,
+    pub browse_poll: Option<Instant>,
 }
 
 impl Bridge {
@@ -129,9 +130,11 @@ impl Bridge {
     pub(super) fn update_browser(&mut self) {
         if self.local.visible.is_empty() || self.local.port.is_none() {
             self.local.browser = None;
+            self.local.browse_poll = None;
             self.local.phones.clear();
         } else if self.local.browser.is_none() {
             self.local.browser = Some(bonjour::Service::browse());
+            self.local.browse_poll = Some(Instant::now());
         }
     }
 

@@ -394,6 +394,7 @@ pub(in crate::ui) fn thinking_indicator(text: &str, color: Hsla, cx: &App) -> Di
             cx,
         ))
         .child(super::super::motion::shimmer_text(
+            "thinking-shimmer",
             text.to_owned().into(),
             StyleRefinement::default().text_sm().text_color(color),
             color,
@@ -643,8 +644,7 @@ pub(in crate::ui) fn attachment_thumbnail(
                     }
                     let image = thumbnails.image(&key)?;
                     let animated = image.animated()
-                        && window.is_window_active()
-                        && super::super::motion::LoopClock::register(window, cx);
+                        && super::super::motion::LoopClock::register_thumbnail(window, cx);
                     Some(image.frame(animated))
                 },
                 |bounds, frame, window, _| {

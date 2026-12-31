@@ -133,6 +133,7 @@ type Dispatch = Rc<dyn Fn(String, u64, PluginWebRequest, PluginWebReply)>;
 
 pub(crate) struct PluginWebViewHost {
     files: VecDeque<files::Grant>,
+    pdf_cache: Arc<std::sync::Mutex<files::PdfCache>>,
     page: Option<PluginPage>,
     root: Option<PathBuf>,
     generation: u64,
@@ -166,6 +167,7 @@ impl PluginWebViewHost {
     fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             files: VecDeque::new(),
+            pdf_cache: Default::default(),
             page: None,
             root: None,
             generation: 0,
@@ -238,6 +240,7 @@ impl PluginWebViewHost {
             timer.invalidate();
         }
         if let Some(native) = &state.native {
+            native._delegate.cancel_tasks();
             native.hide();
             // SAFETY: WebKit 在主线程停止旧页面及其资源任务。
             unsafe { native.view.stopLoading() };
@@ -265,6 +268,10 @@ impl PluginWebViewHost {
                     if host.generation == generation && host.page.is_none() {
                         host.idle = None;
                         host.native = None;
+                        host.store = None;
+                        host.dispatch = None;
+                        host.redraw = None;
+                        host.pdf_cache.lock().unwrap().clear();
                     }
                 }
             });
@@ -481,6 +488,12 @@ impl Native {
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setHidden(true);
+            DELEGATES.with_borrow_mut(|delegates| {
+                delegates.insert(
+                    Retained::as_ptr(&delegate) as usize,
+                    objc2::rc::Weak::new(&*delegate),
+                );
+            });
             Some(Self {
                 view,
                 gpui,
@@ -537,6 +550,10 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
+        self._delegate.cancel_tasks();
+        DELEGATES.with_borrow_mut(|delegates| {
+            delegates.remove(&(Retained::as_ptr(&self._delegate) as usize));
+        });
         // SAFETY: 先解绑回调，再停止加载和移除原生视图。
         unsafe {
             self.view.setNavigationDelegate(None);
@@ -551,7 +568,65 @@ impl Drop for Native {
 
 struct DelegateState {
     host: Weak<RefCell<PluginWebViewHost>>,
-    tasks: RefCell<HashMap<usize, Arc<AtomicBool>>>,
+    tasks: RefCell<HashMap<usize, SchemeTask>>,
+}
+
+struct SchemeTask {
+    task: Retained<ProtocolObject<dyn WKURLSchemeTask>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+// 后台只携带数字标识和取消标记。主线程通过弱引用找到仍挂载的代理。
+thread_local! {
+    static DELEGATES: RefCell<HashMap<usize, objc2::rc::Weak<Delegate>>> = RefCell::default();
+}
+
+struct Delivery {
+    delegate: usize,
+    key: usize,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Delivery {
+    fn complete(
+        self,
+        deliver: impl FnOnce(Self, &Delegate, &ProtocolObject<dyn WKURLSchemeTask>) + Send + 'static,
+    ) {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        files::enqueue(
+            &objc2_foundation::NSOperationQueue::mainQueue(),
+            move || {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(delegate) = DELEGATES.with_borrow(|map| map.get(&self.delegate)?.load())
+                else {
+                    return;
+                };
+                // WebKit 可在任意一次回执中同步调用 stop，调用期间不能持有 RefCell 借用。
+                let task = delegate
+                    .ivars()
+                    .tasks
+                    .borrow()
+                    .get(&self.key)
+                    .map(|entry| entry.task.clone());
+                if let Some(task) = task {
+                    deliver(self, &delegate, &task);
+                }
+            },
+        );
+    }
+}
+
+impl Delegate {
+    fn cancel_tasks(&self) {
+        let tasks = std::mem::take(&mut *self.ivars().tasks.borrow_mut());
+        for task in tasks.values() {
+            task.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 define_class!(
@@ -578,10 +653,18 @@ define_class!(
                 };
                 let key = std::ptr::from_ref(task) as usize;
                 let cancelled = Arc::new(AtomicBool::new(false));
-                self.ivars()
-                    .tasks
-                    .borrow_mut()
-                    .insert(key, cancelled.clone());
+                self.ivars().tasks.borrow_mut().insert(
+                    key,
+                    SchemeTask {
+                        task: objc2::Message::retain(task),
+                        cancelled: cancelled.clone(),
+                    },
+                );
+                let delivery = Delivery {
+                    delegate: std::ptr::from_ref(self) as usize,
+                    key,
+                    cancelled: cancelled.clone(),
+                };
                 let method = request
                     .HTTPMethod()
                     .map(|m| m.to_string())
@@ -626,8 +709,13 @@ define_class!(
                         local_resource(root, &url)
                     }
                 });
-                if let (Some(page), Some(pdf), "GET") = (pdf_page, &stream, method.as_str()) {
-                    self.start_pdf(task, key, cancelled, &url, pdf, page);
+                if let (Some(page), "GET") = (pdf_page, method.as_str()) {
+                    self.start_pdf(
+                        task,
+                        delivery,
+                        stream.take().expect("页码来自 PDF 响应"),
+                        page,
+                    );
                     return;
                 }
                 let (status, mime, data) = match resource {
@@ -682,38 +770,7 @@ define_class!(
                             && !r.region.is_empty()
                             && !cancelled.load(Ordering::Relaxed)
                     }) {
-                        // 每次主循环只交付一个分片，WebKit 取消后不再调用 task。
-                        let task = objc2::Message::retain(task);
-                        let delegate = objc2::Message::retain(self);
-                        let offset = Cell::new(stream.region.start);
-                        let tick = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
-                            if cancelled.load(Ordering::Relaxed) {
-                                timer.as_ref().invalidate();
-                                return;
-                            }
-                            let chunk = stream.chunk(offset.get());
-                            if let Ok(data) = chunk {
-                                offset.set(offset.get() + data.len() as u64);
-                                task.didReceiveData(&NSData::from_vec(data));
-                                if offset.get() < stream.region.end
-                                    && !cancelled.load(Ordering::Relaxed)
-                                {
-                                    return;
-                                }
-                                if !cancelled.load(Ordering::Relaxed) {
-                                    task.didFinish();
-                                }
-                            } else {
-                                task.didFailWithError(&NSError::errorWithDomain_code_userInfo(
-                                    &NSString::from_str("NSURLErrorDomain"),
-                                    -1100,
-                                    None,
-                                ));
-                            }
-                            delegate.ivars().tasks.borrow_mut().remove(&key);
-                            timer.as_ref().invalidate();
-                        });
-                        NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.001, true, &tick);
+                        stream.read_next(delivery);
                         return;
                     }
                     if method == "GET" && !cancelled.load(Ordering::Relaxed) && !data.is_empty() {
@@ -737,8 +794,8 @@ define_class!(
         #[unsafe(method(webView:stopURLSchemeTask:))]
         fn stop(&self, _: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
             let key = std::ptr::from_ref(task) as usize;
-            if let Some(cancelled) = self.ivars().tasks.borrow_mut().remove(&key) {
-                cancelled.store(true, Ordering::Relaxed);
+            if let Some(entry) = self.ivars().tasks.borrow_mut().remove(&key) {
+                entry.cancelled.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -837,6 +894,7 @@ define_class!(
                     state.loading_events.clear();
                     state.native = None;
                     state.files.clear();
+                    state.pdf_cache.lock().unwrap().clear();
                     if state.page.is_some() {
                         state.reloads += 1;
                         state.failed = state.reloads > RELOAD_LIMIT;
@@ -2631,6 +2689,9 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
         wait_on_main_run_loop("闲置释放插件网页", || {
             host.borrow().native.is_none().then_some(())
         });
+        assert!(host.borrow().store.is_none());
+        assert!(host.borrow().dispatch.is_none());
+        assert!(host.borrow().redraw.is_none());
         assert!(unsafe { view.superview() }.is_none());
         assert!(unsafe { view.navigationDelegate() }.is_none());
         assert!(unsafe { view.UIDelegate() }.is_none());

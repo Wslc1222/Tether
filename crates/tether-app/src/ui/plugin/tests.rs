@@ -8,6 +8,37 @@ use crate::test_support::painted_bounds;
 use crate::ui::chat::timeline::{hover_minimap, painted_thumb};
 
 #[test]
+fn minimap_infers_loaded_message_metadata_after_paging() {
+    use tether_plugins::ui::{ChatMessageRole, ChatMinimapItem, UiNode};
+    let mut item: ChatMinimapItem = serde_json::from_value(json!({
+        "id":"past","preview":"历史","substantial":true,"loaded":false
+    }))
+    .unwrap();
+    let message: UiNode = serde_json::from_value(json!({
+        "kind":"chat_message","key":"past","role":"user","blocks":[
+            {"kind":"text","text":" 你好 "},
+            {"kind":"turn_stream","session_id":"s","request_id":"r"},
+            {"kind":"quote","label":"不计入正文"},
+            {"kind":"markdown","text":" 世界！"}
+        ]
+    }))
+    .unwrap();
+    let mut index = super::timeline::TimelineIndex::default();
+    let past = index.entry(&item);
+    assert!(!past.loaded && !past.is_user && past.substantial);
+    assert_eq!(past.length, None);
+    index.record(&message, 0, true);
+    item.loaded = None;
+    let loaded = index.entry(&item);
+    assert!(loaded.loaded && loaded.is_user);
+    assert_eq!(loaded.length, Some(5));
+    item.role = Some(ChatMessageRole::Assistant);
+    item.length = Some(0);
+    assert!(!index.entry(&item).is_user);
+    assert_eq!(index.entry(&item).length, Some(0));
+}
+
+#[test]
 fn plugin_icon_resolves_bundled_rail_icons() {
     use crate::icons::AppIcon;
 
@@ -2499,6 +2530,101 @@ for line in sys.stdin:
 }
 
 #[gpui_kit::test]
+fn plugin_widget_pressure_preserves_hidden_text_attachments_and_mounted_fields(
+    cx: &mut TestAppContext,
+) {
+    use super::{FileSource, Palette, PluginRenderer, PluginWidgets, Surface};
+    use gpui_kit::{AppContext, Context, Entity, IntoElement, Render, Window};
+
+    struct Fixture(Entity<TetherWindow>, PluginWidgets, bool);
+    impl Render for Fixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |view, cx| {
+                let count = if self.2 {
+                    1
+                } else {
+                    super::RETAINED_EDITORS + 2
+                };
+                let fields = (0..count)
+                    .map(|i| {
+                        json!({
+                            "kind":"textarea", "key":format!("field-{i}"), "value":"",
+                            "action_id":"change", "allow_images":true, "emit_on_change":false
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let node =
+                    serde_json::from_value(json!({"kind":"column","children":fields})).unwrap();
+                PluginRenderer {
+                    plugin: "fixture",
+                    slot: Surface::Slot(PluginSlot::MainView),
+                    fixed_main: false,
+                    markdown_workspace: None,
+                    file_source: FileSource::Focus,
+                    thumbnails: &view.thumbnails,
+                    console: &view.state,
+                    right_panel_triggers: &view.plugins.right_panel_triggers,
+                    popover_triggers: &view.plugins.popover_triggers,
+                    header_tabs: None,
+                    context_actions: &mut None,
+                    shared_diffs: None,
+                    widgets: &mut self.1,
+                    window,
+                    surface_background: Palette::current(cx).canvas_bg,
+                    cx,
+                    primary_foreground: None,
+                    frame: Default::default(),
+                    stretch_width: true,
+                }
+                .root(&node)
+            })
+        }
+    }
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let image = runtime
+        .stage_draft_image(b"image", "image/png", None)
+        .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(680.), px(500.)), |window, cx| {
+        Fixture(
+            cx.new(|cx| TetherWindow::loading(window, cx, View::Command, false)),
+            PluginWidgets::default(),
+            false,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    handle
+        .update(&mut visual, |fixture, window, cx| {
+            let fields = &mut fixture.1.textareas;
+            fields["key/field-1"]
+                .state
+                .update(cx, |state, cx| state.set_value("未提交", window, cx));
+            fields
+                .get_mut("key/field-2")
+                .unwrap()
+                .attachments
+                .push(image.clone());
+            fixture.2 = true;
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut visual);
+    handle
+        .read_with(&visual, |fixture, cx| {
+            let fields = &fixture.1.textareas;
+            assert_eq!(fields.len(), 3);
+            assert!(fields.contains_key("key/field-0"));
+            assert_eq!(
+                fields["key/field-1"].state.read(cx).value().as_ref(),
+                "未提交"
+            );
+            assert!(Arc::ptr_eq(&fields["key/field-2"].attachments[0], &image));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn textarea_submits_and_syncs_plugin_values(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("textarea-test");
@@ -4395,6 +4521,16 @@ for line in sys.stdin:
         fs::read_to_string(plugin.join("blocks.log")).unwrap(),
         "A -> B\n"
     );
+    handle
+        .read_with(&visual, |view, _| {
+            let bytes = view.plugins.cards["diagram"].blocks.bytes;
+            assert!(
+                bytes
+                    >= size_of::<tether_plugins::UiNode>() + "插件绘图结果".len() + "A -> B".len()
+            );
+            assert!(bytes <= super::PLUGIN_BLOCK_BYTES);
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]
@@ -8385,6 +8521,7 @@ for line in sys.stdin:
             let shared = &view.plugins.cards["review"].shared_diffs.editors["key/file"];
             assert!(shared.surface.get() == super::Surface::Slot(PluginSlot::RightPanel));
             assert_eq!(shared.editor.read(cx).value(cx).as_ref(), "xy");
+            assert!(shared.has_edits(cx));
         })
         .unwrap();
     click(&mut visual, "diff-modified");
@@ -12874,4 +13011,234 @@ fn collapsed_timeline_browsing_long_history(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn collapsed_timeline_following_latest(cx: &mut TestAppContext) {
     assert_collapsed_timeline(cx, 24, false);
+}
+
+#[gpui_kit::test]
+fn hidden_catalog_changes_sync_without_redrawing_and_skipped_batches_keep_visible_updates(
+    cx: &mut TestAppContext,
+) {
+    use tether_plugins::{PluginChange, PluginHostEvent};
+
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(660.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+        view.load_test_right_panel(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    let renders = |visual: &VisualTestContext| {
+        handle
+            .read_with(visual, |view, _| view.render_count)
+            .unwrap()
+    };
+    let snapshot = handle
+        .read_with(&visual, |view, _| {
+            view.plugins.cards["panel"].snapshot.clone()
+        })
+        .unwrap();
+    let mut catalog = PluginCatalog {
+        scan: 1,
+        plugins: BTreeMap::from([("panel".into(), snapshot)]),
+        ..Default::default()
+    };
+    let mut publish = |visual: &mut VisualTestContext, changes: &[PluginChange]| {
+        for change in changes {
+            let summary = Arc::make_mut(&mut catalog.changes);
+            summary.revision += 1;
+            summary.record(PluginHostEvent {
+                plugin_id: "panel".into(),
+                change: change.clone(),
+            });
+        }
+        let mut snapshot = catalog.plugins["panel"].as_ref().clone();
+        snapshot.logs.push_back(tether_plugins::PluginLog {
+            level: "info".into(),
+            message: catalog.changes.revision.to_string(),
+        });
+        catalog.plugins.insert("panel".into(), Arc::new(snapshot));
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_plugin_catalog(catalog.clone(), window, cx)
+            })
+            .unwrap();
+    };
+    let before = renders(&visual);
+    publish(
+        &mut visual,
+        &[
+            PluginChange::Render(PluginSlot::RightPanel),
+            PluginChange::Logs,
+        ],
+    );
+    assert_eq!(renders(&visual), before);
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(
+                view.plugins.cards["panel"]
+                    .snapshot
+                    .logs
+                    .back()
+                    .unwrap()
+                    .message,
+                "2"
+            );
+            view.plugins
+                .visible
+                .insert(("panel".into(), PluginSlot::RightPanel));
+        })
+        .unwrap();
+    publish(
+        &mut visual,
+        &[
+            PluginChange::Render(PluginSlot::RightPanel),
+            PluginChange::Logs,
+        ],
+    );
+    assert!(renders(&visual) > before);
+    let before = renders(&visual);
+    publish(&mut visual, &[PluginChange::Logs]);
+    assert_eq!(renders(&visual), before);
+    publish(&mut visual, &[PluginChange::Badge, PluginChange::Logs]);
+    assert!(renders(&visual) > before);
+}
+
+#[gpui_kit::test]
+fn plugin_timeline_window_restores_target_and_pins_live_and_selected_rows(cx: &mut TestAppContext) {
+    let handle = surface_window(cx, View::Plugin("local-tab".into()));
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    let items = (0..80).map(|i| {
+        let mut message = json!({"kind":"chat_message","key":format!("row-{i}"),"role":"assistant",
+            "blocks":[{"kind":"markdown","text":format!("第 {i} 项\n\n{}", "多行内容".repeat(42))}]});
+        match i {
+            5 => message["highlighted"] = json!(true),
+            6 => message["blocks"] = json!([{"kind":"status","detail":"生成中","thinking":true}]),
+            7 => message["blocks"] = json!([{"kind":"markdown","text":"```html\n<div>预览</div>\n```"}]),
+            _ => {}
+        }
+        message
+    }).collect::<Vec<_>>();
+    let minimap = (0..80)
+        .map(|i| json!({"id":format!("row-{i}"),"preview":format!("第 {i} 项")}))
+        .collect::<Vec<_>>();
+    let render = |v: &mut VisualTestContext, revision| {
+        let tree = serde_json::from_value(json!({"kind":"chat_timeline","key":"feed","anchor_key":"long",
+            "items":items,"minimap":minimap,"scroll_to_item":"row-20","scroll_to_revision":revision})).unwrap();
+        handle
+            .update(v, |view, _, cx| {
+                let card = view.plugins.cards.get_mut("local-tab").unwrap();
+                Arc::make_mut(&mut card.snapshot)
+                    .views
+                    .insert(PluginSlot::MainView, tree);
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..3 {
+            draw(v);
+        }
+    };
+    render(&mut v, 0);
+    let viewport = handle
+        .update(&mut v, |view, _, _| {
+            view.plugins
+                .widgets_mut("local-tab", super::Surface::Slot(PluginSlot::MainView))
+                .unwrap()
+                .timeline_views
+                .get_mut("key/feed")
+                .unwrap()
+                .get_mut("long")
+                .unwrap()
+                .viewport
+                .clone()
+        })
+        .unwrap();
+    let scroll = &viewport.timeline_scroll;
+    let extent = scroll.max_offset().y;
+    for key in [
+        "chat-row:0",
+        "chat-row:5",
+        "chat-row:6",
+        "chat-row:7",
+        "chat-row:79",
+    ] {
+        assert!(v.debug_bounds(key).is_some(), "{key}");
+    }
+    let spacer = v.debug_bounds("chat-placeholder:20").unwrap();
+    assert!(v.debug_bounds("chat-row:20").is_none());
+    render(&mut v, 1);
+    let target = v.debug_bounds("chat-row:20").unwrap();
+    assert_eq!(spacer.size.height, target.size.height);
+    assert!((target.top() - scroll.bounds().top()).abs() <= px(1.));
+    assert!((extent - scroll.max_offset().y).abs() <= px(1.));
+    assert_eq!(viewport.active_index(), Some(20));
+    let previous_height = v.debug_bounds("chat-placeholder:55").unwrap().size.height;
+    handle
+        .update(&mut v, |view, _, cx| {
+            let card = view.plugins.cards.get_mut("local-tab").unwrap();
+            let timeline = Arc::make_mut(&mut card.snapshot)
+                .views
+                .get_mut(&PluginSlot::MainView)
+                .unwrap();
+            let collapsed = serde_json::from_value(json!({
+                "kind":"chat_message","role":"assistant","key":"row-55","collapsed":true,
+                "collapsed_preview":"已折叠","blocks":items[55]["blocks"]
+            }))
+            .unwrap();
+            assert!(timeline.patch_by_key("row-55", collapsed));
+            cx.notify();
+        })
+        .unwrap();
+    for _ in 0..2 {
+        draw(&mut v);
+    }
+    assert!(v.debug_bounds("chat-placeholder:55").unwrap().size.height < previous_height);
+    v.simulate_event(ScrollEvent {
+        position: scroll.bounds().center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-15.25))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut v);
+    let top = v.debug_bounds("chat-row:20").unwrap().top() - scroll.bounds().top();
+    v.simulate_resize(size(px(660.), px(600.)));
+    for _ in 0..4 {
+        draw(&mut v);
+    }
+    let resized = v.debug_bounds("chat-row:20").unwrap();
+    assert!(resized.size.height > target.size.height);
+    assert!((resized.top() - scroll.bounds().top() - top).abs() <= px(1.));
+}
+
+#[gpui_kit::test]
+fn plugin_code_remeasures_overflow_after_content_update(cx: &mut TestAppContext) {
+    let handle = surface_window(cx, View::Plugin("local-tab".into()));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for (count, overflow) in [(1, false), (200, true), (1, false)] {
+        let code = serde_json::from_value(json!({
+            "kind": "code", "key": "block", "content": "abcdefgh".repeat(count)
+        }))
+        .unwrap();
+        handle
+            .update(&mut visual, |view, _, cx| {
+                let card = view.plugins.cards.get_mut("local-tab").unwrap();
+                Arc::make_mut(&mut card.snapshot)
+                    .views
+                    .insert(PluginSlot::MainView, code);
+                cx.notify();
+            })
+            .unwrap();
+        // 首帧测量溢出，下一帧应按测量结果更新槽道，无需额外交互或强制刷新。
+        for _ in 0..2 {
+            visual.update(|window, cx| window.simulate_next_frame(cx));
+            visual.run_until_parked();
+            draw(&mut visual);
+        }
+        let body = visual.debug_bounds("code-text").unwrap();
+        let gutter = visual.debug_bounds("code-hscroll-gutter");
+        assert_eq!(gutter.is_some(), overflow, "代码长度为 {} 字节", count * 8);
+        if let Some(gutter) = gutter {
+            assert!(gutter.top() >= body.bottom());
+        }
+    }
 }

@@ -339,19 +339,15 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
             changes.recv().await.unwrap();
             let snap = host.snapshot("usage-panel").unwrap();
             if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::Popover) {
-                if snap
-                    .status_items
-                    .iter()
-                    .any(|item| item.label == "上下文 25%" && item.active)
-                {
-                    let mut ring = false;
+                if snap.status_items.iter().any(|item| {
+                    item.id == "context"
+                        && item.label == "上下文 25%"
+                        && item.active
+                        && item.tooltip.as_deref() == Some("上下文占用 25 / 100")
+                }) {
                     let mut runner_heading = false;
                     let mut remaining_bar = false;
                     tree.visit(&mut |node| match node {
-                        UiNode::Chart(chart) if chart.key.as_deref() == Some("ctx-ring") => {
-                            ring = matches!(&chart.data, ChartData::Ring { value, value_label: Some(label), .. }
-                                if value.0 == 0.25 && label == "25%");
-                        }
                         UiNode::Text { value, .. } if value == "测试执行器" => {
                             runner_heading = true;
                         }
@@ -365,7 +361,7 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                         }
                         _ => {}
                     });
-                    if ring && runner_heading && remaining_bar {
+                    if runner_heading && remaining_bar {
                         assert!(snap.status_items.iter().any(|item| item.label == "额度 20%"
                             && item.active
                             && item

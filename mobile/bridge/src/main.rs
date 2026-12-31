@@ -10,12 +10,12 @@ mod ui;
 mod upload;
 mod wire;
 
-use std::{io, time::Duration};
+use std::io;
 
 use bridge::Bridge;
 use tokio::{
     io::{AsyncBufReadExt, BufReader, BufWriter},
-    time::{sleep_until, Instant},
+    time::sleep_until,
 };
 
 fn main() -> io::Result<()> {
@@ -33,10 +33,9 @@ async fn run() -> io::Result<()> {
     // This loop owns stdout. Every producer goes through its serialized outbox.
     let mut stdout = BufWriter::new(tokio::io::stdout());
     let mut bridge = Bridge::default();
-    let mut regular = Instant::now();
 
     loop {
-        let next_tick = bridge.next_tick(regular);
+        let next_tick = bridge.next_tick();
         let stop = tokio::select! {
             line = stdin.next_line() => {
                 let Some(line) = line? else { break };
@@ -66,10 +65,12 @@ async fn run() -> io::Result<()> {
                 }
                 false
             }
-            _ = sleep_until(next_tick) => {
-                if Instant::now() >= regular {
-                    regular = Instant::now() + Duration::from_secs(1);
+            _ = async {
+                match next_tick {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
+            } => {
                 bridge.tick();
                 false
             }

@@ -1,4 +1,5 @@
 use super::*;
+use std::io::BufRead;
 use crate::{
     runners::{request, RpcInput},
     ImageAttachment, UserQuestionAnswer,
@@ -180,10 +181,10 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
 fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
     let control = std::sync::Arc::new(RunnerControl::default());
     let worker_control = control.clone();
-    let (incoming, output) = mpsc::channel();
+    let (incoming, output) = control.event_channel();
     let (input, outgoing) = mpsc::channel();
     let (events, received_events) = mpsc::channel();
-    let worker = thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let mut request = request();
         request.model = None;
         request.thinking_level = None;
@@ -783,10 +784,10 @@ fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
     request.permission_mode = PermissionMode::CliDefault;
     let control = std::sync::Arc::new(RunnerControl::default());
     let worker_control = control.clone();
-    let (incoming, output) = mpsc::channel();
+    let (incoming, output) = control.event_channel();
     let (input, outgoing) = mpsc::channel();
     let (events, received) = mpsc::channel();
-    let worker = thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         run_rpc(
             &AcpSession::new(&request, &ModelOptions::default()),
             RpcInput::new(input),

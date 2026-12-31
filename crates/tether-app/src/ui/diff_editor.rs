@@ -231,6 +231,10 @@ pub(super) struct DiffView {
     generation: u64,
     calculation: Option<Task<()>>,
     changes: Rc<Changes>,
+    #[cfg(test)]
+    original_cmp_count: usize,
+    #[cfg(test)]
+    split_defer_count: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -337,6 +341,10 @@ impl DiffView {
             generation: 0,
             calculation: None,
             changes,
+            #[cfg(test)]
+            original_cmp_count: 0,
+            #[cfg(test)]
+            split_defer_count: 0,
             _subscriptions: subscriptions,
         };
         view.recompute(Duration::ZERO, cx);
@@ -512,25 +520,52 @@ impl DiffView {
         self.spec.mode.unwrap_or_default() == DiffEditorMode::Split
     }
 
+    fn original_differs(&mut self, spec: &DiffEditor) -> bool {
+        if self.spec.original.len() != spec.original.len() {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.original_cmp_count += 1;
+        }
+        self.spec.original != spec.original
+    }
+
     pub(super) fn sync(&mut self, spec: &DiffEditor, window: &mut Window, cx: &mut Context<Self>) {
         let dark = Palette::current(cx).is_dark;
-        if self.spec == *spec && self.dark == dark {
-            return;
-        }
+        let same_dark = self.dark == dark;
+        let same_path = self.spec.path == spec.path;
+        let same_revision = self.spec.revision == spec.revision;
         // 两个槽位的声明树独立缓存，切回旧槽位只能采用它的布局。
         let stale = matches!((spec.revision, self.spec.revision), (Some(next), Some(current)) if next < current);
-        let same_path = self.spec.path == spec.path;
+        let meta_eq = same_dark
+            && same_path
+            && same_revision
+            && self.spec.mode == spec.mode
+            && self.spec.sync_mode == spec.sync_mode
+            && self.spec.read_only == spec.read_only
+            && self.spec.soft_wrap == spec.soft_wrap
+            && self.spec.grow == spec.grow
+            && self.spec.original.len() == spec.original.len()
+            && self.spec.key == spec.key
+            && self.spec.language == spec.language
+            && self.spec.save_action_id == spec.save_action_id
+            && self.spec.change_action_id == spec.change_action_id
+            && self.spec.payload == spec.payload;
+        let baseline_changed = !stale && self.original_differs(spec);
+        if meta_eq && !baseline_changed {
+            return;
+        }
         let confirmed = same_path
             && spec.sync_mode == DiffEditorSyncMode::SaveAck
             && spec.revision > self.spec.revision;
-        let reset = !stale && !confirmed && (!same_path || self.spec.revision != spec.revision);
+        let reset = !stale && !confirmed && (!same_path || !same_revision);
         if reset || confirmed {
             self.saved_baseline.clone_from(&spec.modified);
         }
         if reset {
             self.dirty = false;
         }
-        let baseline_changed = !stale && self.spec.original != spec.original;
         let work_y = self.panes[1].state.read(cx).scroll_y_f64();
         let realign = !reset
             && (baseline_changed || !self.split())
@@ -540,7 +575,7 @@ impl DiffView {
         let repaint = reset
             || baseline_changed
             || wrap_changed
-            || self.dark != dark
+            || !same_dark
             || self.spec.mode != spec.mode
             || (!stale && self.spec.read_only != spec.read_only);
         for (side, pane) in self.panes.iter_mut().enumerate() {
@@ -581,7 +616,38 @@ impl DiffView {
             self.spec.soft_wrap = spec.soft_wrap;
             self.spec.grow = spec.grow;
         } else {
-            self.spec = spec.clone();
+            if baseline_changed {
+                self.spec.original.clone_from(&spec.original);
+            }
+            if reset || confirmed {
+                self.spec.modified.clone_from(&spec.modified);
+            }
+            if self.spec.key != spec.key {
+                self.spec.key.clone_from(&spec.key);
+            }
+            if !same_path {
+                self.spec.path.clone_from(&spec.path);
+            }
+            if self.spec.language != spec.language {
+                self.spec.language.clone_from(&spec.language);
+            }
+            self.spec.revision = spec.revision;
+            self.spec.mode = spec.mode;
+            self.spec.sync_mode = spec.sync_mode;
+            self.spec.read_only = spec.read_only;
+            self.spec.soft_wrap = spec.soft_wrap;
+            self.spec.grow = spec.grow;
+            if self.spec.save_action_id != spec.save_action_id {
+                self.spec.save_action_id.clone_from(&spec.save_action_id);
+            }
+            if self.spec.change_action_id != spec.change_action_id {
+                self.spec
+                    .change_action_id
+                    .clone_from(&spec.change_action_id);
+            }
+            if self.spec.payload != spec.payload {
+                self.spec.payload.clone_from(&spec.payload);
+            }
         }
         self.dark = dark;
         if confirmed {
@@ -729,13 +795,47 @@ impl Render for DiffView {
                     .flex_shrink_0()
                     .bg(Palette::current(cx).hairline),
             );
-            // 键盘跟随光标、延迟偏移在布局中才生效，GPUI 绘制期间不会再次触发 observe。
+        }
+        if !deleted {
+            row = row.child(pane(1).when(
+                !self.spec.read_only && self.spec.save_action_id.is_some(),
+                |el| {
+                    el.key_context("EditableDiff").on_action(cx.listener(
+                        |view, _: &SaveDiff, window, cx| {
+                            view.command(DiffCommand::Save, window, cx)
+                        },
+                    ))
+                },
+            ));
+        }
+        if split {
+            // 放到两侧 pane 之后 prepaint，仅在滚动偏移或软换行宽度真实变化时才排队同步。
             let view = cx.weak_entity();
+            let last_scroll = [self.panes[0].scroll_y, self.panes[1].scroll_y];
+            let last_width = self.width;
+            let soft_wrap = self.spec.soft_wrap;
+            let pane_states = [
+                self.panes[0].state.downgrade(),
+                self.panes[1].state.downgrade(),
+            ];
             row = row.relative().child(
                 canvas(
                     move |bounds, _, cx| {
+                        let scroll_changed = pane_states.iter().enumerate().any(|(side, pane)| {
+                            pane.upgrade().is_some_and(|state| {
+                                state.read(cx).scroll_y_f64() != last_scroll[side]
+                            })
+                        });
+                        let width_changed = soft_wrap && last_width != bounds.size.width;
+                        if !scroll_changed && !width_changed {
+                            return;
+                        }
                         cx.defer(move |cx| {
                             let _ = view.update(cx, |view, cx| {
+                                #[cfg(test)]
+                                {
+                                    view.split_defer_count += 1;
+                                }
                                 for side in 0..2 {
                                     view.sync_scroll(side, cx);
                                 }
@@ -753,18 +853,6 @@ impl Render for DiffView {
                 .absolute()
                 .inset_0(),
             );
-        }
-        if !deleted {
-            row = row.child(pane(1).when(
-                !self.spec.read_only && self.spec.save_action_id.is_some(),
-                |el| {
-                    el.key_context("EditableDiff").on_action(cx.listener(
-                        |view, _: &SaveDiff, window, cx| {
-                            view.command(DiffCommand::Save, window, cx)
-                        },
-                    ))
-                },
-            ));
         }
         row
     }
@@ -1210,6 +1298,94 @@ mod tests {
             .update(&mut visual, |view, _, _| {
                 assert_eq!(view.changes.pairs.len(), 2);
                 assert!(view.changes.sides[0].lines.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sync_fast_path_and_idle_split_frames_skip_redundant_work(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let original = "alpha\n".repeat(1_000);
+        let modified = "beta\n".repeat(1_000);
+        let mut spec: DiffEditor = serde_json::from_value(json!({
+            "path": "big.rs",
+            "original": original,
+            "modified": modified,
+            "revision": 2,
+            "soft_wrap": true
+        }))
+        .unwrap();
+        let handle = cx.open_window(size(px(800.), px(360.)), |window, cx| {
+            DiffView::new(&spec, window, cx)
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let draw =
+            |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+
+        // 1. 首帧因 soft_wrap 初始宽度从 0 -> 实际宽度会触发一次同步；后续静止帧不再排队 cx.defer。
+        draw(&mut visual);
+        visual.run_until_parked();
+        let after_first_draw = handle
+            .update(&mut visual, |view, _, _| view.split_defer_count)
+            .unwrap();
+        assert!(
+            after_first_draw >= 1,
+            "首帧 soft_wrap 初始宽度变化应触发至少一次 split 同步 defer"
+        );
+        for _ in 0..5 {
+            draw(&mut visual);
+        }
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(
+                    view.split_defer_count, after_first_draw,
+                    "静止帧不应无条件排队 split 同步 defer"
+                );
+            })
+            .unwrap();
+
+        // 2. sync 快路径：stale 与长度变化零整串 memcmp；未变更 sync 单次比较 original 且不重算 diff。
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let before_cmp = view.original_cmp_count;
+                let before_gen = view.generation;
+                view.sync(&spec, window, cx);
+                assert_eq!(view.original_cmp_count, before_cmp + 1);
+                assert_eq!(view.generation, before_gen);
+
+                // 同路径同版本仅 modified 变化时，不触发重算或重载。
+                let mut modified_only = spec.clone();
+                modified_only.modified.push_str("extra\n");
+                view.sync(&modified_only, window, cx);
+                assert_eq!(view.generation, before_gen);
+
+                // 旧 revision（stale）必须跳过 original 内容比较。
+                let cmp_before_stale = view.original_cmp_count;
+                let mut stale = spec.clone();
+                stale.revision = Some(1);
+                stale.original = "stale\n".repeat(1_000);
+                view.sync(&stale, window, cx);
+                assert_eq!(view.original_cmp_count, cmp_before_stale);
+
+                // 同版本且 original 等长但内容不同时，必须仍能检测并更新左侧原文。
+                let mut same_len_orig = spec.clone();
+                same_len_orig.original.replace_range(0..5, "omega");
+                view.sync(&same_len_orig, window, cx);
+                assert!(view.panes[0]
+                    .state
+                    .read(cx)
+                    .value()
+                    .as_ref()
+                    .starts_with("omega"));
+                spec = same_len_orig;
+
+                // original 长度变化时应直接走 O(1) 长度判断，不做整串比较。
+                let cmp_before_len = view.original_cmp_count;
+                spec.original.push_str("tail\n");
+                view.sync(&spec, window, cx);
+                assert_eq!(view.original_cmp_count, cmp_before_len);
             })
             .unwrap();
     }

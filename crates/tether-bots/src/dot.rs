@@ -7,19 +7,16 @@ use crate::{
     BotConnectionState, BotDescriptor, BotError, BotStatus, BotWebNotification, BotWebPresentation,
 };
 use async_trait::async_trait;
-use serde::Deserialize;
 use std::{
     borrow::Cow,
-    env, io,
+    io,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 use tether_core::{SessionEvent, TetherRuntime};
 use tokio::{
-    process::Command,
     sync::{watch, Mutex},
     time::{sleep_until, Instant},
 };
@@ -378,10 +375,19 @@ impl Tunnel {
                 ])
                 .env("TETHER_MCP_AUTHORIZATION", authorization);
         }
+        let http = match reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => return Some(format!("无法初始化隧道健康探测（{error}）")),
+        };
         let mut child = match TunnelProcess::spawn(command) {
             Ok(child) => child,
             Err(error) => return Some(format!("无法启动 tunnel-client（{error}）")),
         };
+        // 持续等待本次启动的子进程，退出优先于探测结果，替代 health --pid。
         let pid = child.pid();
         let mut next_probe = Instant::now();
         let failure = loop {
@@ -390,33 +396,26 @@ impl Tunnel {
                 _ = stop.cancelled() => break None,
                 exit = child.wait() => break Some(match exit {
                     Ok(exit) => format!("tunnel-client 已退出（{exit}）"),
-                    Err(error) => format!("无法等待 tunnel-client 退出（{error}）"),
+                    Err(error) => format!("无法等待 tunnel-client 进程 {pid} 退出（{error}）"),
                 }),
                 result = async {
                     sleep_until(next_probe).await;
                     let started_at = Instant::now();
-                    (started_at, probe_health(&self.binary, &self.health_path, pid).await)
+                    let health = tokio::time::timeout(
+                        Duration::from_secs(2), probe_health(&http, &self.health_path),
+                    ).await.ok().flatten();
+                    (started_at, health)
                 } => result,
             };
             let (state, detail) = match health {
-                Some((health, address))
-                    if health.result == "ok"
-                        && health.control_plane_poll.is_some_and(|poll| poll.ok) =>
-                {
-                    (
-                        BotConnectionState::Connected,
-                        format!("已连接控制面 · 隧道面板 http://{address}/ui"),
-                    )
-                }
-                Some((health, _))
-                    if health.healthz.is_some_and(|check| check.ok)
-                        && health.readyz.is_some_and(|check| check.ok) =>
-                {
-                    (
-                        BotConnectionState::LocalReady,
-                        "等待 OpenAI 控制面成功轮询".into(),
-                    )
-                }
+                Some((true, address)) => (
+                    BotConnectionState::Connected,
+                    format!("已连接控制面 · 隧道面板 http://{address}/ui"),
+                ),
+                Some((false, _)) => (
+                    BotConnectionState::LocalReady,
+                    "等待 OpenAI 控制面成功轮询".into(),
+                ),
                 _ => (
                     BotConnectionState::LocalReady,
                     "等待 tunnel-client 就绪".into(),
@@ -435,24 +434,9 @@ impl Tunnel {
     }
 }
 
-#[derive(Deserialize)]
-struct HealthStatus {
-    result: String,
-    healthz: Option<Check>,
-    readyz: Option<Check>,
-    control_plane_poll: Option<Check>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-struct Check {
-    ok: bool,
-}
-
-async fn probe_health(
-    binary: &Path,
-    health_path: &Path,
-    pid: u32,
-) -> Option<(HealthStatus, SocketAddrV4)> {
+// 与 tunnel-client health --require-control-plane-poll 一致，两个本地端点就绪后
+// 还需 /metrics 中首次成功轮询的时间戳为正。缺失或无法读取指标时仅报告本地就绪。
+async fn probe_health(http: &reqwest::Client, health_path: &Path) -> Option<(bool, SocketAddrV4)> {
     let url = tokio::fs::read_to_string(health_path).await.ok()?;
     let address: SocketAddrV4 = url
         .trim()
@@ -463,32 +447,36 @@ async fn probe_health(
     if *address.ip() != Ipv4Addr::LOCALHOST || address.port() == 0 {
         return None;
     }
-    let mut command = Command::new(binary);
-    command
-        .args([
-            "health",
-            "--port",
-            &address.port().to_string(),
-            "--pid",
-            &pid.to_string(),
-            "--require-control-plane-poll",
-            "--json",
-        ])
-        .env_clear()
-        .env("NO_PROXY", "127.0.0.1,localhost,::1")
-        .env("no_proxy", "127.0.0.1,localhost,::1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(path) = env::var_os("PATH") {
-        command.env("PATH", path);
+    for path in ["healthz", "readyz"] {
+        let response = http
+            .get(format!("http://{address}/{path}"))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.bytes().await.ok()?;
     }
-    // health 在暂未完成首次轮询时仍返回 JSON，退出码为 2。
-    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    Some((serde_json::from_slice(&output.stdout).ok()?, address))
+    let polled = match http.get(format!("http://{address}/metrics")).send().await {
+        Ok(response) if response.status() == reqwest::StatusCode::OK => {
+            response.text().await.is_ok_and(|metrics| {
+                metrics
+                    .lines()
+                    .find_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let metric = fields.next()?.split('{').next()?;
+                        if metric != "commands_poll_last_successful_timestamp_seconds" {
+                            return None;
+                        }
+                        fields.next_back()?.parse::<f64>().ok()
+                    })
+                    .is_some_and(|at| at.is_finite() && at > 0.0)
+            })
+        }
+        _ => false,
+    };
+    Some((polled, address))
 }
 
 fn tunnel_io(error: io::Error) -> BotError {

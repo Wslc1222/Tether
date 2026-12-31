@@ -20,6 +20,9 @@ pub(in crate::ui) struct ChatMinimapEntry<'a> {
     pub id: &'a str,
     pub preview: &'a str,
     pub source: Option<&'a str>,
+    pub turn_number: Option<usize>,
+    pub is_user: bool,
+    pub length: Option<usize>,
     pub accent: bool,
     pub loaded: bool,
     pub can_load: bool,
@@ -28,9 +31,46 @@ pub(in crate::ui) struct ChatMinimapEntry<'a> {
 
 pub(in crate::ui) type Jump = Rc<dyn Fn(usize, &str, bool, &mut App)>;
 
-const RAIL_WIDTH: Pixels = px(20.);
+const RAIL_WIDTH: Pixels = px(24.);
+const MIN_BAR_WIDTH: Pixels = px(6.);
+const MAX_BAR_WIDTH: Pixels = px(20.);
+const MAX_BAR_CHARS: usize = 800;
 const ROW: Pixels = px(24.);
 const TOP: Pixels = px(20.);
+
+impl ChatMinimapEntry<'_> {
+    fn width(&self) -> Pixels {
+        match self.length {
+            Some(chars) => {
+                let fraction = chars.min(MAX_BAR_CHARS) as f32 / MAX_BAR_CHARS as f32;
+                MIN_BAR_WIDTH + (MAX_BAR_WIDTH - MIN_BAR_WIDTH) * fraction.sqrt()
+            }
+            None if self.substantial => px(16.),
+            None => px(9.),
+        }
+    }
+
+    fn color(&self, palette: &Palette, emphasized: bool) -> Hsla {
+        if self.is_user {
+            if emphasized {
+                palette.accent
+            } else {
+                palette
+                    .accent
+                    .opacity(if self.loaded { 0.85 } else { 0.38 })
+            }
+        } else if !emphasized {
+            palette
+                .text_secondary
+                .opacity(if self.loaded { 0.36 } else { 0.20 })
+        } else if self.accent {
+            palette.bot_accent
+        } else {
+            palette.text_primary
+        }
+    }
+}
+
 pub(super) fn hot_width() -> Pixels {
     TRACK_INSET + TRACK_WIDTH + px(2.) + RAIL_WIDTH
 }
@@ -96,15 +136,25 @@ impl ChatViewport {
             let active = self.active_index();
             let palette = Palette::current(cx);
             let bounds = self.timeline_scroll.bounds();
-            let offset = self.rail_scroll.offset().y;
+            let entries: Vec<_> = entries.collect();
+            let count = entries.len();
+            let avail_h = (bounds.size.height - TOP * 2.).max(px(0.));
+            let content_h = ROW * count as f32;
+            let overflow = content_h > avail_h;
+            let (rail_top, rail_h, offset) = if overflow {
+                (TOP, avail_h, self.rail_scroll.offset().y)
+            } else {
+                (TOP + (avail_h - content_h) / 2., content_h, px(0.))
+            };
             let row_at = move |pos: Point<Pixels>| {
                 let x = bounds.right() - inset - pos.x;
                 let y = pos.y - bounds.top();
                 (x >= hot_width() - RAIL_WIDTH
                     && x <= hot_width()
-                    && y >= TOP
-                    && y < bounds.size.height - TOP)
-                    .then(|| ((y - TOP - offset) / ROW).floor() as usize)
+                    && y >= rail_top
+                    && y < rail_top + rail_h)
+                    .then(|| ((y - rail_top - offset) / ROW).floor() as usize)
+                    .filter(|&index| index < count)
             };
             let hovered = if hot {
                 row_at(window.mouse_position())
@@ -114,15 +164,15 @@ impl ChatViewport {
             let scroll = self.rail_scroll.clone();
             let mut rail = v_flex()
                 .on_children_prepainted(move |_, window, _| {
-                    if expanded && scroll.offset().y != offset {
+                    if expanded && overflow && scroll.offset().y != offset {
                         window.request_animation_frame();
                     }
                 })
                 .id("markers")
                 .absolute()
                 .left_0()
-                .top(TOP)
-                .bottom(TOP)
+                .top(rail_top)
+                .when_else(overflow, |rail| rail.bottom(TOP), |rail| rail.h(rail_h))
                 .w(RAIL_WIDTH)
                 .opacity(sample.progress);
             if expanded {
@@ -130,8 +180,9 @@ impl ChatViewport {
                     .debug_selector(|| "turn-minimap".into())
                     .role(Role::Navigation)
                     .aria_label("对话轮次跳转")
-                    .overflow_y_scroll()
-                    .track_scroll(&self.rail_scroll)
+                    .when(overflow, |rail| {
+                        rail.overflow_y_scroll().track_scroll(&self.rail_scroll)
+                    })
                     .occlude();
                 hot_zone = hot_zone.on_mouse_move(move |event, window, _| {
                     if row_at(event.position) != hovered {
@@ -144,7 +195,7 @@ impl ChatViewport {
             }
             let mut focused = None;
             let mut targets = Vec::new();
-            for (index, item) in entries.enumerate() {
+            for (index, item) in entries.into_iter().enumerate() {
                 let loaded = item.loaded;
                 let enabled = loaded || item.can_load;
                 let item_focus = expanded.then(|| {
@@ -160,37 +211,22 @@ impl ChatViewport {
                 let selected = item_focus.as_ref().is_some_and(|f| f.is_focused(window));
                 if selected {
                     focused = Some(index);
-                    if window.last_input_was_keyboard() {
+                    if overflow && window.last_input_was_keyboard() {
                         self.rail_scroll.scroll_to_item(index);
                     }
                 }
                 let highlight =
                     expanded && (hovered == Some(index) || (hovered.is_none() && selected));
                 let is_active = active == Some(index);
-                let color = if highlight {
-                    palette.accent
-                } else if is_active {
-                    if item.accent {
-                        palette.bot_accent
-                    } else {
-                        palette.text_primary
-                    }
-                } else {
-                    palette
-                        .text_secondary
-                        .opacity(if loaded { 0.36 } else { 0.20 })
-                };
+                let emphasized = highlight || is_active;
                 let marker = div()
                     .rounded_full()
-                    .bg(color)
+                    .bg(item.color(&palette, emphasized))
+                    .w(item.width())
+                    .h(px(if emphasized { 4. } else { 3. }))
                     .when(is_active && expanded, |m| {
                         m.debug_selector(|| "turn-minimap-active".into())
-                    })
-                    .when_else(
-                        item.substantial,
-                        |m| m.w(px(16.)).h(px(3.)),
-                        |m| m.w(px(9.)).h(px(3.)),
-                    );
+                    });
                 let Some(item_focus) = item_focus else {
                     rail = rail.child(
                         h_flex()
@@ -198,6 +234,7 @@ impl ChatViewport {
                             .h(ROW)
                             .justify_center()
                             .top(offset)
+                            .debug_selector(|| format!("turn-minimap-exit:{index}"))
                             .child(marker),
                     );
                     continue;
@@ -212,15 +249,15 @@ impl ChatViewport {
                 } else {
                     "（尚未加载）"
                 };
-                let label = item.source.map_or_else(
+                let label = item.turn_number.zip(item.source).map_or_else(
                     || format!("第 {} 项 · {}{hint}", index + 1, item.preview),
-                    |source| format!("第 {} 轮 · {source}：{}{hint}", index + 1, item.preview),
+                    |(turn, source)| format!("第 {turn} 轮 · {source}：{}{hint}", item.preview),
                 );
                 if highlight {
                     let width =
                         (bounds.size.width - inset - hot_width() - px(16.)).clamp(px(0.), px(300.));
                     let height = px(32.);
-                    let y = (TOP + ROW * (index as f32 + 0.5) + offset - height / 2.)
+                    let y = (rail_top + ROW * (index as f32 + 0.5) + offset - height / 2.)
                         .clamp(px(0.), (bounds.size.height - height).max(px(0.)));
                     let right = inset + hot_width() + px(8.);
                     #[cfg(target_os = "macos")]
@@ -311,6 +348,50 @@ impl ChatViewport {
             preview,
             #[cfg(target_os = "macos")]
             preview_bounds,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{px, ChatMinimapEntry, Palette, MAX_BAR_WIDTH, MIN_BAR_WIDTH};
+    use crate::ui::palette::{luminance, ACCENTS};
+
+    #[test]
+    fn minimap_marker_contrast_and_role_colors() {
+        let mut entry = ChatMinimapEntry {
+            id: "a",
+            preview: "",
+            source: None,
+            turn_number: None,
+            is_user: true,
+            accent: false,
+            loaded: true,
+            can_load: false,
+            length: Some(0),
+            substantial: true,
+        };
+        assert_eq!(entry.width(), MIN_BAR_WIDTH);
+        entry.length = Some(200);
+        assert_eq!(entry.width(), px(13.));
+        entry.length = Some(usize::MAX);
+        assert_eq!(entry.width(), MAX_BAR_WIDTH);
+        for dark in [false, true] {
+            for hex in ACCENTS
+                .map(|(_, hex)| hex)
+                .into_iter()
+                .chain([0, 0xffffff, 0xffff00, 0x0000ff, 0x808080])
+            {
+                let palette = Palette::with_accent(dark, hex);
+                entry.is_user = true;
+                let bg = luminance(palette.canvas_bg);
+                let fg = luminance(palette.canvas_bg.blend(entry.color(&palette, false)));
+                let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(ratio >= 3., "{hex:06x} dark={dark} ratio={ratio}");
+                assert_eq!(entry.color(&palette, true), palette.accent);
+                entry.is_user = false;
+                assert_eq!(entry.color(&palette, true), palette.text_primary);
+            }
         }
     }
 }

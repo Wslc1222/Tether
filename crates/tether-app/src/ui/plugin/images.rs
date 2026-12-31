@@ -22,7 +22,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::ui::markdown::RenderCache;
+use crate::ui::markdown::{preview_source, PreviewInput, RenderCache};
 
 const INLINE_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const INLINE_IMAGE_CACHE_CAPACITY: usize = 128;
@@ -65,6 +65,16 @@ fn inline_image(
     let mut hasher = DefaultHasher::new();
     (format, encoded).hash(&mut hasher);
     let key = hasher.finish();
+    // 标准 Base64 每四个字符最多解出三个字节。超过预算时仅由挂载节点持有。
+    if encoded.len() + base64::decoded_len_estimate(encoded.len()) > INLINE_IMAGE_CACHE_BYTES {
+        let state = window.use_keyed_state(("plugin-large-image", key), cx, |_, _| {
+            STANDARD
+                .decode(encoded)
+                .ok()
+                .map(|bytes| Arc::new(Image::from_bytes(format, bytes)))
+        });
+        return state.read(cx).clone().map(|image| (key, image));
+    }
     let cache = cx.default_global::<PluginImageCache>();
     cache.clock += 1;
     let used = cache.clock;
@@ -78,8 +88,7 @@ fn inline_image(
         .decode(encoded)
         .ok()
         .map(|bytes| Arc::new(Image::from_bytes(format, bytes)));
-    let bytes = (encoded.len() + image.as_ref().map_or(0, |image| image.bytes.len()))
-        .min(INLINE_IMAGE_CACHE_BYTES);
+    let bytes = encoded.len() + image.as_ref().map_or(0, |image| image.bytes.len());
     let replaced = cache.inline.insert(
         key,
         CachedInlineImage {
@@ -91,13 +100,12 @@ fn inline_image(
         },
     );
     cache.bytes = cache.bytes + bytes - replaced.map_or(0, |entry| entry.bytes);
-    trim_inline_images(window, cx);
+    trim_inline_images(cx);
     image.map(|image| (key, image))
 }
 
-fn trim_inline_images(window: &mut Window, cx: &mut App) {
+fn trim_inline_images(cx: &mut App) {
     let cache = cx.default_global::<PluginImageCache>();
-    let mut evicted = Vec::new();
     while cache.inline.len() > INLINE_IMAGE_CACHE_CAPACITY || cache.bytes > INLINE_IMAGE_CACHE_BYTES
     {
         let Some((&oldest, _)) = cache
@@ -116,13 +124,6 @@ fn trim_inline_images(window: &mut Window, cx: &mut App) {
         };
         let entry = cache.inline.remove(&oldest).unwrap();
         cache.bytes -= entry.bytes;
-        evicted.extend(entry.image);
-    }
-    for image in evicted {
-        if let Some(rendered) = image.clone().get_render_image(window, cx) {
-            cx.drop_image(rendered, Some(window));
-        }
-        image.remove_asset(cx);
     }
 }
 
@@ -191,6 +192,35 @@ impl TextareaSubmission {
     }
 }
 
+#[derive(IntoElement)]
+struct ComposerThumbnail {
+    view: WeakEntity<TetherWindow>,
+    key: attachments::ThumbnailKey,
+    name: SharedString,
+    palette: Palette,
+}
+
+impl RenderOnce for ComposerThumbnail {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        // 在父视图完成 render 后读取同一份缓存，沿用聊天附件的可见性与重试机制。
+        self.view
+            .update(cx, |view, cx| {
+                let fallback = view
+                    .thumbnails
+                    .borrow()
+                    .failed(&self.key)
+                    .then(|| image_placeholder(self.name, self.palette).into_any_element());
+                crate::ui::chat::message::attachment_thumbnail(
+                    &view.thumbnails,
+                    self.key,
+                    fallback,
+                    cx,
+                )
+            })
+            .unwrap_or_else(|_| div())
+    }
+}
+
 pub(super) fn textarea_thumbnails(
     images: &[DraftImage],
     target: TextareaTarget,
@@ -205,8 +235,6 @@ pub(super) fn textarea_thumbnails(
         .children(images.iter().enumerate().map(|(index, image)| {
             let target = target.clone();
             let name = image.name.clone().unwrap_or_else(|| "附件".into());
-            let unavailable =
-                move || image_placeholder(name.clone().into(), palette).into_any_element();
             let path = image.path.clone();
             div()
                 .id(("plugin-attachment", index))
@@ -217,13 +245,15 @@ pub(super) fn textarea_thumbnails(
                 .overflow_hidden()
                 .bg(palette.inset_bg)
                 .debug_selector(move || format!("plugin-attachment:{index}"))
-                .child(
-                    img(path.clone())
-                        .size_full()
-                        .rounded(RADIUS_CONTROL)
-                        .object_fit(ObjectFit::Cover)
-                        .with_fallback(unavailable),
-                )
+                .child(ComposerThumbnail {
+                    view: cx.weak_entity(),
+                    key: attachments::ThumbnailKey {
+                        path: path.clone(),
+                        size: attachments::ThumbnailSize::Composer,
+                    },
+                    name: name.into(),
+                    palette,
+                })
                 .child(
                     icon_button("remove-image", AppIcon::Close, "移除图片")
                         .absolute()
@@ -489,22 +519,34 @@ impl PluginRenderer<'_, '_> {
             cache.insert(path.clone(), (now, exists), 0);
             exists
         });
-        let source = path.clone().map(ImageSource::from).or_else(|| {
-            let (mime, encoded) = inline?;
-            let (key, image) = inline_image(mime, encoded, self.window, self.cx)?;
-            // GPUI 的 Img 元素可在每帧结束后释放。由仍挂载的状态持有引用，
-            // 避免下一帧先渲染的新图片淘汰稍后才会绘制的旧图片。
-            self.window
-                .use_keyed_state(("plugin-inline-image", key), self.cx, |window, cx| {
-                    cx.on_release_in(window, |image: &mut Option<Arc<Image>>, window, cx| {
-                        image.take();
-                        trim_inline_images(window, cx);
-                    })
-                    .detach();
-                    Some(image.clone())
-                });
-            Some(ImageSource::from(image))
-        });
+        let bounds = (
+            (width.unwrap_or(160.).min(max_width.unwrap_or(f32::MAX)) * 2.)
+                .ceil()
+                .clamp(1., 4096.) as usize,
+            (height.unwrap_or(110.).min(max_height.unwrap_or(f32::MAX)) * 2.)
+                .ceil()
+                .clamp(1., 4096.) as usize,
+        );
+        let source = path
+            .clone()
+            .map(|path| PreviewInput::Paths(vec![path]))
+            .or_else(|| {
+                let (mime, encoded) = inline?;
+                let (key, image) = inline_image(mime, encoded, self.window, self.cx)?;
+                // GPUI 的 Img 元素可在每帧结束后释放。由仍挂载的状态持有引用，
+                // 避免下一帧先渲染的新图片淘汰稍后才会绘制的旧图片。
+                self.window
+                    .use_keyed_state(("plugin-inline-image", key), self.cx, |_, cx| {
+                        cx.on_release(|image: &mut Option<Arc<Image>>, cx| {
+                            image.take();
+                            cx.defer(trim_inline_images);
+                        })
+                        .detach();
+                        Some(image.clone())
+                    });
+                Some(PreviewInput::Inline(image))
+            })
+            .map(|input| preview_source(input, bounds));
         let palette = Palette::current(self.cx);
         let radius = match radius {
             Some(ImageRadius::Pixels(value)) => px(value.max(0.)),
@@ -599,6 +641,47 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn oversized_base64_is_reused_only_while_mounted(cx: &mut TestAppContext) {
+        struct LargeImage(String, Option<std::sync::Weak<gpui_kit::Image>>);
+        impl Render for LargeImage {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if !self.0.is_empty() {
+                    let (key, image) = inline_image("image/png", &self.0, window, cx).unwrap();
+                    assert!(!cx
+                        .default_global::<PluginImageCache>()
+                        .inline
+                        .contains_key(&key));
+                    if let Some(previous) = &self.1 {
+                        assert!(Arc::ptr_eq(&image, &previous.upgrade().unwrap()));
+                    }
+                    self.1 = Some(Arc::downgrade(&image));
+                }
+                Empty
+            }
+        }
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| {
+            LargeImage("AAAA".repeat(super::INLINE_IMAGE_CACHE_BYTES / 7 + 1), None)
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        for _ in 0..2 {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.0.clear();
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |view, _| {
+                assert!(view.1.as_ref().unwrap().upgrade().is_none())
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn inline_images_survive_cache_pressure_until_their_references_are_released(
         cx: &mut TestAppContext,
     ) {
@@ -620,7 +703,7 @@ mod tests {
 
                 drop(first);
                 drop(recent);
-                trim_inline_images(window, cx);
+                trim_inline_images(cx);
                 let cache = cx.global::<PluginImageCache>();
                 assert_eq!(cache.inline.len(), 128);
                 assert!(!cache.inline.contains_key(&key));

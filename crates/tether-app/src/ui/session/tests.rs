@@ -294,10 +294,10 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
 }
 
 use super::{
-    minimap::{turn_minimap_items, TurnMinimapItem},
-    process_run, recent_session_events, session_indicator, session_turn_starts,
-    workspace_activity_indicator, workspace_session_limit, Palette, SessionEvent, SessionEventKind,
-    SessionIndicator, TetherWindow, View, SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
+    minimap::turn_minimap_items, process_run, recent_session_events, session_indicator,
+    session_turn_starts, workspace_activity_indicator, workspace_session_limit, Palette,
+    SessionEvent, SessionEventKind, SessionIndicator, TetherWindow, View, SESSION_TURN_PAGE,
+    WORKSPACE_SESSION_PAGE,
 };
 use super::{
     parse_workspace_session_order, serialize_workspace_session_order, sort_workspace_sessions,
@@ -369,6 +369,33 @@ fn sorts_sessions_and_recovers_from_invalid_preferences() {
     for invalid in ["", "{", "[]", r#"{"work": false}"#] {
         assert!(parse_workspace_session_order(invalid).is_empty());
     }
+}
+
+#[test]
+fn sidebar_order_tracks_renames_moves_and_manual_order() {
+    let runtime = minimap_test_runtime(&[("alpha", 0), ("beta", 0)]);
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    let mut cache = super::SidebarOrder::default();
+    let mut manual = WorkspaceSessionOrder::default();
+    cache.sync(&state, SessionSortMode::Title, &manual);
+    let alpha = cache.sorted["workspace"][0];
+    let beta = cache.sorted["workspace"][1];
+    state.sessions[alpha].session.title = "Zeta".into();
+    cache.sync(&state, SessionSortMode::Title, &manual);
+    assert_eq!(cache.sorted["workspace"], [beta, alpha]);
+    state.sessions.swap(alpha, beta);
+    cache.sync(&state, SessionSortMode::Title, &manual);
+    assert_eq!(cache.sorted["workspace"], [alpha, beta]);
+    manual.insert("workspace".into(), vec!["alpha".into(), "beta".into()]);
+    cache.sync(&state, SessionSortMode::Manual, &manual);
+    assert_eq!(cache.sorted["workspace"], [beta, alpha]);
+    manual.get_mut("workspace").unwrap().reverse();
+    cache.sync(&state, SessionSortMode::Manual, &manual);
+    assert_eq!(cache.sorted["workspace"], [alpha, beta]);
+    state.sessions[alpha].session.workspace_id = "other".into();
+    cache.sync(&state, SessionSortMode::Manual, &manual);
+    assert_eq!(cache.sorted["workspace"], [beta]);
+    assert_eq!(cache.sorted["other"], [alpha]);
 }
 
 #[gpui_kit::test]
@@ -2247,6 +2274,20 @@ fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
             locations: vec![],
             content: vec![],
         },
+        SessionEventKind::ThoughtDelta {
+            text: "仅思考".into(),
+        },
+        SessionEventKind::Plan {
+            entries: vec![tether_core::PlanEntry {
+                content: "不计入正文".into(),
+                status: tether_core::PlanStatus::Completed,
+                priority: None,
+            }],
+        },
+        SessionEventKind::Completed {
+            summary: " ".into(),
+            changed_files: vec![],
+        },
         prompt(" local ", "合计字符数".into(), Vec::new()),
         SessionEventKind::ThoughtDelta {
             text: "想".repeat(79),
@@ -2267,39 +2308,67 @@ fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
     .collect();
     let starts = session_turn_starts(&events);
     assert!(turn_minimap_items(&[], &[], 0).is_empty());
-    assert_eq!(
-        turn_minimap_items(&events, &starts, 2),
-        [
-            TurnMinimapItem {
-                index: 0,
-                loaded: false,
-                from_bot: false,
-                substantial: false,
-                preview: "先前的错误".into()
-            },
-            TurnMinimapItem {
-                index: 1,
-                loaded: false,
-                from_bot: true,
-                substantial: false,
-                preview: format!("{first_line}…")
-            },
-            TurnMinimapItem {
-                index: 2,
-                loaded: true,
-                from_bot: false,
-                substantial: true,
-                preview: "图片消息".into()
-            },
-            TurnMinimapItem {
-                index: 3,
-                loaded: true,
-                from_bot: false,
-                substantial: true,
-                preview: "合计字符数".into()
-            },
-        ]
-    );
+    let items = turn_minimap_items(&events, &starts, 2);
+    assert_eq!(items.len(), 6);
+    assert_eq!(items[0].preview, "先前的错误");
+    assert_eq!(items[1].preview, format!("{first_line}…"));
+    assert!(items[1].from_bot && !items[1].is_user);
+    assert_eq!(items[2].preview, "收到。");
+    assert!(!items[2].loaded);
+    assert!(items[3].loaded && items[3].is_user);
+    assert_eq!(items[3].preview, "图片消息");
+    assert_eq!(items[3].length, 0);
+    assert_eq!(items[4].preview, "合计字符数");
+    assert_eq!(items[5].length, 81);
+    assert_eq!(items[5].event_index, 10);
+}
+
+#[test]
+fn minimap_splits_steered_replies_within_one_turn() {
+    let prompt = |text: &str| SessionEventKind::Prompt {
+        sender: "你".into(),
+        text: text.into(),
+        images: vec![],
+    };
+    let events: Vec<_> = [
+        prompt("一"),
+        SessionEventKind::AssistantDelta { text: "答".into() },
+        prompt("二"),
+        SessionEventKind::Plan { entries: vec![] },
+        SessionEventKind::AssistantDelta { text: " ".into() },
+        SessionEventKind::AssistantDelta {
+            text: "答二".into(),
+        },
+        SessionEventKind::AssistantDelta { text: "续".into() },
+        prompt("三"),
+        SessionEventKind::Completed {
+            summary: "摘要".into(),
+            changed_files: vec![],
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, kind)| SessionEvent {
+        id: i.to_string(),
+        session_id: "s".into(),
+        request_id: Some("r".into()),
+        timestamp_ms: 0,
+        kind,
+    })
+    .collect();
+    let items = turn_minimap_items(&events, &session_turn_starts(&events), 0);
+    assert_eq!(items.len(), 6);
+    for (i, (event, length)) in [(0, 1), (1, 1), (2, 1), (5, 3), (7, 1), (8, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let item = &items[i];
+        assert_eq!(
+            (item.index, item.turn_index, item.event_index),
+            (i, 0, event)
+        );
+        assert_eq!((item.is_user, item.length), (i % 2 == 0, length));
+    }
 }
 
 #[test]
@@ -2879,6 +2948,61 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
 }
 
 #[gpui_kit::test]
+fn session_state_reclaims_only_empty_drafts_and_keeps_turn_anchors(cx: &mut TestAppContext) {
+    let ids = [
+        "empty", "typed", "picture", "a", "b", "c", "d", "e", "f", "g", "h", "i",
+    ];
+    let runtime = minimap_test_runtime(&ids.map(|id| (id, 1)));
+    let attachment = runtime
+        .stage_draft_image(b"image", "image/png", None)
+        .unwrap();
+    cx.update(gpui_kit::init);
+    cx.open_window(size(px(900.), px(680.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        for id in ids {
+            view.select_session(id, window, cx);
+            let anchor = if id == "empty" {
+                ReadingAnchor::Latest
+            } else {
+                ReadingAnchor::Turn(format!("{id}-0-prompt"))
+            };
+            view.session_viewports
+                .insert(id.into(), super::ChatViewport::new(anchor.clone()));
+            view.session_reading_anchors.insert(id.into(), anchor);
+            view.session_turn_limits.insert(id.into(), 30);
+            view.toggle_event(&format!("key-{id}"), cx);
+            if id == "typed" {
+                view.drafts[id].update(cx, |state, cx| state.set_value(" ", window, cx));
+            }
+            if id == "picture" {
+                view.draft_images
+                    .insert(id.into(), vec![attachment.clone()]);
+            }
+        }
+        assert!(!view.drafts.contains_key("empty"));
+        assert_eq!(view.drafts["typed"].read(cx).value().as_ref(), " ");
+        assert!(view.drafts.contains_key("picture"));
+        assert!(Arc::ptr_eq(&view.draft_images["picture"][0], &attachment));
+        assert!(!view.session_turn_limits.contains_key("empty"));
+        assert_eq!(view.session_turn_limits["typed"], 30);
+        assert_eq!(view.session_reading_anchors.len(), ids.len());
+        assert_eq!(
+            view.session_reading_anchors["typed"],
+            ReadingAnchor::Turn("typed-0-prompt".into())
+        );
+        assert!(!view.session_viewports.contains_key("typed"));
+        assert!(!view.expanded_events.contains_key("key-typed"));
+        assert!(
+            view.session_viewports.contains_key("i") && view.expanded_events.contains_key("key-i")
+        );
+        assert_eq!(view.session_viewports.len(), 9);
+        view
+    });
+}
+
+#[gpui_kit::test]
 fn collapsed_external_prompt_keeps_its_attachment_visible(cx: &mut TestAppContext) {
     let runtime = minimap_test_runtime(&[("long-image", 1)]);
     cx.update(gpui_kit::init);
@@ -2906,7 +3030,7 @@ fn collapsed_external_prompt_keeps_its_attachment_visible(cx: &mut TestAppContex
 fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppContext) {
     let runtime = minimap_test_runtime(MINIMAP_TEST_SESSIONS);
     cx.update(gpui_kit::init);
-    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+    let handle = cx.open_window(size(px(820.), px(740.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
@@ -2938,22 +3062,78 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     select("one", &mut visual);
     assert!(painted_thumb(&mut visual).is_none());
     assert!(visual.debug_bounds("turn-minimap").is_none());
+    hover_minimap(&mut visual);
+    visual.executor().advance_clock(Duration::from_millis(200));
+    draw(&mut visual);
+    let timeline = visual.debug_bounds("timeline").unwrap();
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    assert_eq!(rail.size.height, px(48.));
+    assert!((rail.center().y - timeline.center().y).abs() <= px(0.5));
+    for (selector, source) in [("turn-minimap:0", "你"), ("turn-minimap:1", "AI")] {
+        let row = visual.debug_bounds(selector).unwrap();
+        visual.simulate_mouse_move(row.center(), None, Default::default());
+        draw(&mut visual);
+        let card = visual.debug_bounds("turn-minimap-preview").unwrap();
+        assert!((card.center().y - row.center().y).abs() <= px(0.5));
+        visual.update(|window, _| {
+            assert!(texts(window).into_iter().any(
+                |text| text.visible() && text.text().contains(&format!("第 1 轮 · {source}："))
+            ));
+        });
+    }
+    for y in [rail.top() - px(1.), rail.bottom()] {
+        visual.simulate_mouse_move(point(rail.center().x, y), None, Default::default());
+        draw(&mut visual);
+        assert!(visual.debug_bounds("turn-minimap-preview").is_none());
+    }
+    visual.simulate_mouse_move(timeline.center(), None, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    assert_eq!(
+        visual.debug_bounds("turn-minimap-exit:0").unwrap().top(),
+        rail.top()
+    );
     select("many", &mut visual);
     draw(&mut visual);
     assert!(visual.debug_bounds("turn-minimap").is_none());
     assert!(painted_thumb(&mut visual).is_some());
     hover_minimap(&mut visual);
-    for index in 0..7 {
+    for index in 0..14 {
         let selector = format!("turn-minimap:{index}").leak();
         assert!(visual.debug_bounds(selector).is_some());
     }
-    assert!(visual.debug_bounds("turn-minimap:7").is_none());
+    assert!(visual.debug_bounds("turn-minimap:14").is_none());
     assert!(visual.debug_bounds("prompt:many-0-prompt").is_none());
     assert!(visual
         .debug_bounds("process-group:many-0-thought")
         .is_none());
-    assert_active(&mut visual, "turn-minimap:6");
+    assert_active(&mut visual, "turn-minimap:13");
 
+    // 第二轮的回答尚未加载。切回时清掉扩页数量，仅靠事件锚点恢复。
+    let answer = visual.debug_bounds("turn-minimap:3").unwrap();
+    visual.simulate_click(answer.center(), Default::default());
+    for _ in 0..3 {
+        draw(&mut visual);
+    }
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.session_turn_limits["many"], 6);
+            assert_eq!(
+                view.session_reading_anchors["many"],
+                ReadingAnchor::Turn("many-1-reply".into())
+            );
+            view.session_turn_limits.remove("many");
+        })
+        .unwrap();
+    select("one", &mut visual);
+    select("many", &mut visual);
+    for _ in 0..3 {
+        draw(&mut visual);
+    }
+    assert_active(&mut visual, "turn-minimap:3");
+    assert!(visual.debug_bounds("turn-prompt:many-0-prompt").is_none());
+    let reply = visual.debug_bounds("assistant-reply:many-1-reply").unwrap();
+    assert!((reply.top() - visual.debug_bounds("timeline").unwrap().top()).abs() <= px(1.));
     let first = visual.debug_bounds("turn-minimap:0").unwrap();
     visual.simulate_click(first.center(), Default::default());
     draw(&mut visual);
@@ -2978,7 +3158,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         .unwrap();
     assert_active(&mut visual, "turn-minimap:0");
 
-    let last = visual.debug_bounds("turn-minimap:6").unwrap();
+    let last = visual.debug_bounds("turn-minimap:13").unwrap();
     visual.simulate_click(last.center(), Default::default());
     draw(&mut visual);
     handle
@@ -2988,7 +3168,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
             assert_eq!(scroll.offset().y, -scroll.max_offset().y);
         })
         .unwrap();
-    assert_active(&mut visual, "turn-minimap:6");
+    assert_active(&mut visual, "turn-minimap:13");
 
     visual.simulate_event(ScrollEvent {
         position: timeline.center(),
@@ -3005,7 +3185,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     draw(&mut visual);
     hover_minimap(&mut visual);
     let rail = visual.debug_bounds("turn-minimap").unwrap();
-    let latest = visual.debug_bounds("turn-minimap:21").unwrap();
+    let latest = visual.debug_bounds("turn-minimap:43").unwrap();
     assert!(rail.contains(&latest.center()));
     let offset = visual.update(|window, cx| {
         let view = window.root::<TetherWindow>().unwrap().unwrap();
@@ -3036,6 +3216,34 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         })
         .unwrap();
 
+    visual.simulate_event(ScrollEvent {
+        position: rail.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap:0").unwrap().top() < rail.top());
+    visual.simulate_resize(size(px(820.), px(1600.)));
+    draw(&mut visual);
+    hover_minimap(&mut visual);
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    assert_eq!(rail.size.height, px(44. * 24.));
+    assert_eq!(
+        visual.debug_bounds("turn-minimap:0").unwrap().top(),
+        rail.top()
+    );
+    assert!(
+        (rail.center().y - visual.debug_bounds("timeline").unwrap().center().y).abs() <= px(0.5)
+    );
+    select("one", &mut visual);
+    hover_minimap(&mut visual);
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    assert_eq!(rail.size.height, px(48.));
+    assert!(
+        (rail.center().y - visual.debug_bounds("timeline").unwrap().center().y).abs() <= px(0.5)
+    );
     handle
         .update(&mut visual, |view, window, cx| {
             view.begin_session(window, cx)
@@ -3162,7 +3370,7 @@ fn minimap_shares_the_edge_with_dragging_and_keyboard_navigation(cx: &mut TestAp
     }
     let active = visual.debug_bounds("turn-minimap-active").unwrap();
     assert!(visual
-        .debug_bounds("turn-minimap:20")
+        .debug_bounds("turn-minimap:42")
         .unwrap()
         .contains(&active.center()));
     visual.simulate_keystrokes("escape");
@@ -3268,21 +3476,21 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
     visual.run_until_parked();
     draw(&mut visual);
     hover_minimap(&mut visual);
-    click(&mut visual, "turn-minimap:4");
+    click(&mut visual, "turn-minimap:8");
     wheel(&mut visual, "timeline", -90.);
     let (many_top, many_max) = position(&mut visual, "many");
     assert!(many_top > px(0.) && many_top + px(24.) < many_max);
-    active(&mut visual, "turn-minimap:4");
+    active(&mut visual, "turn-minimap:8");
 
     click(&mut visual, "session-row:overflow");
     let (top, max) = position(&mut visual, "overflow");
     assert!(max > px(0.));
     assert_eq!(top, max);
-    active(&mut visual, "turn-minimap:21");
+    active(&mut visual, "turn-minimap:43");
     click(&mut visual, "session-row:many");
     assert!(position(&mut visual, "many").0 < many_top);
     assert_many_prompt_at_top(&mut visual);
-    active(&mut visual, "turn-minimap:4");
+    active(&mut visual, "turn-minimap:8");
 
     click(&mut visual, "session-row:overflow");
     hover_minimap(&mut visual);
@@ -3318,13 +3526,13 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
     let (top, max) = position(&mut visual, "overflow");
     assert_eq!(top, max);
     assert!(top > history_top);
-    active(&mut visual, "turn-minimap:23");
+    active(&mut visual, "turn-minimap:45");
 
     append(&mut visual, prompt(24));
     let (top, new_max) = position(&mut visual, "overflow");
     assert_eq!(top, new_max);
     assert!(new_max > px(0.));
-    active(&mut visual, "turn-minimap:24");
+    active(&mut visual, "turn-minimap:46");
 
     runtime.delete_session("overflow").unwrap();
     handle
@@ -3341,7 +3549,7 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
         .unwrap();
     draw(&mut visual);
     assert_many_prompt_at_top(&mut visual);
-    active(&mut visual, "turn-minimap:4");
+    active(&mut visual, "turn-minimap:8");
 }
 
 #[gpui_kit::test]
@@ -3536,7 +3744,7 @@ fn first_open_stays_at_latest_through_multiple_layouts_without_runtime_events(
     let (top, max) = position(&mut visual);
     assert!(max > px(0.));
     assert_eq!(top, max);
-    assert!(visual.debug_bounds("turn-minimap-trigger").is_none());
+    assert!(visual.debug_bounds("turn-minimap-trigger").is_some());
     assert!(painted_thumb(&mut visual).is_some());
 
     // 与嵌入卡片测高一样，只刷新窗口，保持视口和运行时事件不变。
@@ -4032,7 +4240,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
     let a_set = HashSet::from(["running"]);
     assert_eq!(
         workspace_activity_indicator(
-            &[&completed_unread, &failed_read, &running_unread],
+            [&completed_unread, &failed_read, &running_unread],
             &q_set,
             &empty,
             palette,
@@ -4041,7 +4249,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
     );
     assert_eq!(
         workspace_activity_indicator(
-            &[&completed_unread, &failed_read, &running_unread],
+            [&completed_unread, &failed_read, &running_unread],
             &empty,
             &a_set,
             palette,
@@ -4050,7 +4258,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
     );
     assert_eq!(
         workspace_activity_indicator(
-            &[&completed_unread, &failed_read, &running_unread],
+            [&completed_unread, &failed_read, &running_unread],
             &empty,
             &empty,
             palette,
@@ -4058,12 +4266,12 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
         Some(("有会话运行中", palette.status_ok))
     );
     assert_eq!(
-        workspace_activity_indicator(&[&completed_unread, &failed_read], &empty, &empty, palette),
+        workspace_activity_indicator([&completed_unread, &failed_read], &empty, &empty, palette),
         Some(("有会话执行错误", palette.status_error))
     );
     assert_eq!(
         workspace_activity_indicator(
-            &[&completed_read, &completed_unread],
+            [&completed_read, &completed_unread],
             &empty,
             &empty,
             palette
@@ -4072,7 +4280,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
     );
     assert_eq!(
         workspace_activity_indicator(
-            &[&completed_read, &cancelled_unread],
+            [&completed_read, &cancelled_unread],
             &empty,
             &empty,
             palette
@@ -4161,6 +4369,43 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
     // 三个圆点在各自不同行，且横向中心对齐。
     assert_eq!(running_dot.center().x, failed_dot.center().x);
     assert_eq!(failed_dot.center().x, unread_dot.center().x);
+
+    // 等待首次布局和切换会话的过渡结束，再观察独立时钟的连续两次采样。
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let renders = handle
+        .read_with(&visual, |view, _| view.render_count)
+        .unwrap();
+    let ticks = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| crate::ui::motion::LoopClock::ticks(window, cx))
+    };
+    let mut previous = ticks(&mut visual);
+    for _ in 0..2 {
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(42));
+        visual.run_until_parked();
+        let current = ticks(&mut visual);
+        assert!(current > previous);
+        previous = current;
+        assert_eq!(
+            visual.debug_bounds("session-running-dot"),
+            Some(running_dot)
+        );
+        if gpui_kit::GPUI_FAST {
+            assert_eq!(
+                handle
+                    .read_with(&visual, |view, _| view.render_count)
+                    .unwrap(),
+                renders
+            );
+        }
+    }
 
     // 点击蓝点后会选中对应会话并清除未读蓝点。
     visual.simulate_click(unread_dot.center(), Default::default());
@@ -4502,11 +4747,10 @@ fn all_six_animated_attachments_become_ready_and_keep_visible_textures(cx: &mut 
                     .map(|key| {
                         assert!(cache.is_visible(key));
                         let animation = cache.image(key).expect("每张可见动图都应完成加载");
-                        assert_eq!(animation.images.len(), 25);
-                        assert!(animation
-                            .images
-                            .iter()
-                            .any(|frame| window.has_image_atlas_entry(frame)));
+                        let (image, _) = animation.frame(false);
+                        assert_eq!(image.frame_count(), 25);
+                        assert!((0..image.frame_count())
+                            .any(|i| window.has_image_frame_atlas_entry(image.id, i)));
                         animation
                     })
                     .collect::<Vec<_>>()
@@ -4549,10 +4793,10 @@ fn leaving_command_releases_visible_thumbnails_into_the_offscreen_lru(cx: &mut T
                     .map(|key| {
                         assert!(cache.is_visible(key));
                         let thumbnail = cache.image(key).unwrap();
-                        assert!(thumbnail
-                            .images
-                            .iter()
-                            .any(|frame| window.has_image_atlas_entry(frame)));
+                        let (image, _) = thumbnail.frame(false);
+                        assert_eq!(image.frame_count(), 25);
+                        assert!((0..image.frame_count())
+                            .any(|i| window.has_image_frame_atlas_entry(image.id, i)));
                         thumbnail
                     })
                     .collect::<Vec<_>>()
@@ -4574,10 +4818,9 @@ fn leaving_command_releases_visible_thumbnails_into_the_offscreen_lru(cx: &mut T
                     assert!(!cache.is_visible(key), "{target:?} 仍保留可见标记");
                     if cache.image(key).is_none() {
                         evicted += 1;
-                        assert!(thumbnail
-                            .images
-                            .iter()
-                            .all(|frame| !window.has_image_atlas_entry(frame)));
+                        let (image, _) = thumbnail.frame(false);
+                        assert!((0..image.frame_count())
+                            .all(|i| !window.has_image_frame_atlas_entry(image.id, i)));
                     }
                 }
                 assert!(evicted > 0, "{target:?} 没有淘汰超出预算的缩略图");
@@ -5065,4 +5308,129 @@ fn streaming_session_holds_history_until_user_scrolls_down(cx: &mut TestAppConte
     wheel(&mut v, -100000.);
     assert_eq!(scroll.offset().y, -scroll.max_offset().y);
     assert!(!viewport.browsing_state().0);
+}
+
+#[gpui_kit::test]
+fn session_timeline_placeholders_preserve_minimap_targets_and_expanded_turns(
+    cx: &mut TestAppContext,
+) {
+    let runtime = minimap_test_runtime(&[("many", 20)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(920.), px(660.)), |window, cx| {
+        cx.set_reduce_motion(true);
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.session_turn_limits.insert("many".into(), 20);
+        view.draft("many", window, cx);
+        view.expanded_events
+            .insert("process-group:many-3-thought".into(), "many".into());
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |v: &mut VisualTestContext| v.update(|w, cx| w.draw(cx).clear(cx));
+    for _ in 0..3 {
+        draw(&mut visual);
+    }
+    let viewport = handle
+        .read_with(&visual, |view, _| view.session_viewports["many"].clone())
+        .unwrap();
+    let scroll = &viewport.timeline_scroll;
+    let extent = scroll.max_offset().y;
+    let old = visual
+        .debug_bounds("timeline-placeholder:many-10-reply")
+        .unwrap();
+    assert!(visual
+        .debug_bounds("assistant-reply:many-10-reply")
+        .is_none());
+    assert!(visual.debug_bounds("turn-prompt:many-0-prompt").is_some());
+    assert!(visual.debug_bounds("turn-prompt:many-19-prompt").is_some());
+    assert!(visual
+        .debug_bounds("assistant-reply:many-3-reply")
+        .is_some());
+    handle
+        .update(&mut visual, |view, w, cx| view.timeline_focus.focus(w, cx))
+        .unwrap();
+    draw(&mut visual);
+    assert!(visual
+        .debug_bounds("assistant-reply:many-10-reply")
+        .is_some());
+    handle
+        .update(&mut visual, |view, w, cx| view.focus_composer(w, cx))
+        .unwrap();
+    draw(&mut visual);
+    assert!(visual
+        .debug_bounds("timeline-placeholder:many-10-reply")
+        .is_some());
+    hover_minimap(&mut visual);
+    viewport.rail_scroll.scroll_to_item(21);
+    draw(&mut visual);
+    let target = visual.debug_bounds("turn-minimap:21").unwrap();
+    visual.simulate_click(target.center(), Default::default());
+    for _ in 0..3 {
+        draw(&mut visual);
+    }
+    let real = visual
+        .debug_bounds("assistant-reply:many-10-reply")
+        .unwrap();
+    assert!((real.top() - scroll.bounds().top()).abs() <= px(1.));
+    assert_eq!(old.size.height, real.size.height);
+    assert!((scroll.max_offset().y - extent).abs() <= px(1.));
+    assert_eq!(viewport.active_index(), Some(21));
+    visual.simulate_resize(size(px(760.), px(600.)));
+    for _ in 0..3 {
+        draw(&mut visual);
+    }
+    let resized = visual
+        .debug_bounds("assistant-reply:many-10-reply")
+        .unwrap();
+    assert!((resized.top() - scroll.bounds().top()).abs() <= px(1.));
+    assert!(resized.size.width < real.size.width);
+}
+
+#[gpui_kit::test]
+fn session_composer_only_notifies_parent_on_control_changes(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let runtime = minimap_test_runtime(&[("typing", 1)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        cx.set_reduce_motion(true);
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.state.active_mut().unwrap().session.status = SessionStatus::Running;
+        view.focus_composer(window, cx);
+        view
+    });
+    let mut v = VisualTestContext::from_window(handle.into(), cx);
+    v.run_until_parked();
+    let notified = Rc::new(Cell::new(0));
+    let _subscription = v.update(|w, cx| {
+        let root = w.root::<TetherWindow>().unwrap().unwrap();
+        let notified = notified.clone();
+        cx.observe(&root, move |_, _| notified.set(notified.get() + 1))
+    });
+    v.simulate_input("你");
+    assert!(notified.get() > 0);
+    assert!(v.debug_bounds("composer-alternate").is_some());
+    notified.set(0);
+    let renders = handle.read_with(&v, |view, _| view.render_count).unwrap();
+    v.simulate_input("好");
+    v.simulate_input("世界");
+    assert_eq!(notified.get(), 0);
+    if gpui_kit::GPUI_FAST {
+        assert_eq!(
+            handle.read_with(&v, |view, _| view.render_count).unwrap(),
+            renders
+        );
+    }
+    handle
+        .update(&mut v, |view, w, cx| {
+            let input = &view.drafts["typing"];
+            assert_eq!(input.read(cx).value().as_str(), "你好世界");
+            input.update(cx, |input, cx| input.set_value("  ", w, cx));
+        })
+        .unwrap();
+    assert!(notified.get() > 0);
+    assert!(v.debug_bounds("composer-alternate").is_none());
 }

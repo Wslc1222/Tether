@@ -13,11 +13,10 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::Path,
     process::{Command, Stdio},
     sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -56,15 +55,7 @@ pub(super) fn run_with_control(
             control.mark_turn_ended();
             return Ok(RunnerOutcome::Cancelled);
         };
-        let stdout = process.stdout.take().expect("已配置 stdout 管道");
-        let (send, output) = mpsc::sync_channel(32);
-        thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if send.send(line).is_err() {
-                    break;
-                }
-            }
-        })?;
+        let output = process.read_lines()?;
         let result = run_rpc(
             &session,
             BufWriter::new(process.stdin.as_mut().expect("已配置 stdin 管道")),
@@ -102,13 +93,14 @@ pub(super) fn run_with_control(
             }
         }
         // 首次进程已关闭 stdin 并回收。恢复同一会话，退避期间仍可取消。
-        let delay = if cfg!(test) { 2 } else { 20 };
-        for _ in 0..delay {
+        let delay = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
+        let deadline = Instant::now() + delay;
+        while Instant::now() < deadline {
             if cancellation.is_cancelled() {
                 control.mark_turn_ended();
                 return Ok(RunnerOutcome::Cancelled);
             }
-            thread::sleep(Duration::from_millis(25));
+            control.wait_for_event(Some(deadline));
         }
     }
 }
@@ -544,10 +536,13 @@ fn drive_session(
             }
         }
 
-        let line = match output.recv_timeout(Duration::from_millis(25)) {
+        let line = match output.try_recv() {
             Ok(line) => line?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                control.wait_for_event(cancel_deadline);
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
         };
         if line.trim().is_empty() {
             continue;

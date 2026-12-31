@@ -25,3 +25,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
+
+# 仅优化两个 UI 依赖，避免 macOS 调试及测试链接的 __eh_frame 超过 16 MiB。
+[profile.dev.package.gpui-base]
+opt-level = 1
+
+[profile.dev.package.gpui-component]
+opt-level = 1

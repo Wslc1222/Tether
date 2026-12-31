@@ -350,9 +350,11 @@ class PluginTests(unittest.TestCase):
     def test_heartbeat_and_timeouts(self):
         turn = self.run_turn("heartbeat")
         progress = [e for e in turn.events if e["type"] == "tool_call"]
-        self.assertIn("运行中 · 0m08s", progress[1]["summary"])
         self.assertEqual(len({e["call_id"] for e in progress}), 1)
+        self.assertTrue(any("运行中" in e["summary"] for e in progress))
+        self.assertFalse(any("运行中 · 0m08s" in e["summary"] for e in progress))
         self.assertEqual(progress[-1]["status"], "completed")
+        self.assertTrue(any(e["type"] == "activity" for e in turn.events))
         with patch.object(engine, "ALLOCATE_TIMEOUT", .3):
             self.run_turn("allocating", "failed")
         with patch.object(engine, "DISPATCH_TIMEOUT", .4):
@@ -361,6 +363,7 @@ class PluginTests(unittest.TestCase):
         with patch.object(engine, "STALE_TIMEOUT", .3), patch.object(engine, "HEARTBEAT", .6):
             stalled = self.run_turn("hang", "failed", external_session_id="existing")
             self.assertIn("无更新", stalled.events[-1]["message"])
+            self.assertFalse(any(e["type"] == "activity" for e in stalled.events))
         turn = self.turn("hang", external_session_id="original")
         turn.deadline = time.monotonic() + .6
         turn.run()
@@ -495,6 +498,7 @@ class PluginTests(unittest.TestCase):
         plugin.settings = self.settings
         plugin.paths = {"w": str(self.ws)}
         with patch.object(plugin.rpc, "write"), patch.object(plugin.rpc, "call", return_value={"workspace_id": "w"}):
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="right_panel", visible=True)))
             plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w")))
             for thread in list(plugin.jobs.values()):
                 thread.join(3)
@@ -507,6 +511,197 @@ class PluginTests(unittest.TestCase):
                     thread.join(3)
             self.assertIn("已取消预建", plugin.message)
             self.assertNotIn("prepare-pool", [a[0] for a, _ in self.calls()])
+
+    def test_hidden_focus_change_skips_diagnose_and_refreshes_on_visible(self):
+        ws2 = self.root / "workspace2"
+        ws2.mkdir()
+        plugin = Plugin()
+        plugin.settings = self.settings
+        plugin.paths = {"w1": str(self.ws), "w2": str(ws2)}
+        with patch.object(plugin.rpc, "write"), patch.object(plugin.rpc, "call"):
+            plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w1")))
+            plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w2")))
+            self.assertEqual(plugin.jobs, {})
+            self.assertFalse((self.root / "calls").exists())
+            self.assertTrue(plugin.diag_dirty)
+
+            # 首次变为可见且工作区已变，仅补刷一次当前工作区 w2。
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="right_panel", visible=True)))
+            for thread in list(plugin.jobs.values()):
+                thread.join(3)
+            check_count = sum(1 for a, _ in self.calls() if a[0] == "check")
+            self.assertEqual(check_count, 1)
+            self.assertEqual(plugin.last_diag_workspace, str(ws2))
+            self.assertIn(str(ws2), plugin.diag_cache)
+
+            # 第二个槽位也变为可见时，不重复刷新。
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="settings_section", visible=True)))
+            self.assertEqual(plugin.jobs, {})
+            self.assertEqual(sum(1 for a, _ in self.calls() if a[0] == "check"), 1)
+
+            # 全部隐藏再打开且工作区未变，不重复刷新。
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="right_panel", visible=False)))
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="settings_section", visible=False)))
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="right_panel", visible=True)))
+            self.assertEqual(plugin.jobs, {})
+            self.assertEqual(sum(1 for a, _ in self.calls() if a[0] == "check"), 1)
+
+            # 切到未缓存 w1 时刷新并写入缓存；再切回已缓存 w2 命中缓存不派生进程。
+            plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w1")))
+            for thread in list(plugin.jobs.values()):
+                thread.join(3)
+            self.assertEqual(sum(1 for a, _ in self.calls() if a[0] == "check"), 2)
+            self.assertIn(str(self.ws), plugin.diag_cache)
+
+            plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w2")))
+            self.assertEqual(plugin.jobs, {})
+            self.assertEqual(plugin.diag["mount"], str(ws2))
+            self.assertEqual(sum(1 for a, _ in self.calls() if a[0] == "check"), 2)
+
+            # 隐藏态切到与上次诊断（w1）不同的已缓存工作区（w2），再打开面板会补刷一次。
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="right_panel", visible=False)))
+            plugin.handle(dict(event="app.focus_changed", params=dict(workspace_id="w2")))
+            self.assertEqual(plugin.jobs, {})
+            self.assertEqual(sum(1 for a, _ in self.calls() if a[0] == "check"), 2)
+            plugin.handle(dict(event="ui.slot_state", params=dict(slot="right_panel", visible=True)))
+            for thread in list(plugin.jobs.values()):
+                thread.join(3)
+            self.assertEqual(sum(1 for a, _ in self.calls() if a[0] == "check"), 3)
+
+    def test_state_poll_throttled_but_cancel_and_final_read_immediate(self):
+        self.settings["poll_sec"] = 2
+        turn = self.turn("verified", external_session_id="existing")
+        calls = []
+        orig_state = turn.state
+
+        def counted_state(pid):
+            calls.append(time.monotonic())
+            return orig_state(pid)
+
+        turn.state = counted_state
+        thread = threading.Thread(target=turn.run)
+        thread.start()
+        self.ready()
+        time.sleep(0.8)
+        # 2s 轮询节流：运行前 0.8s 内仅应读取 1 次（首次基线），不会每 0.25s 读盘。
+        self.assertEqual(len(calls), 1)
+        cancel_start = time.monotonic()
+        turn.cancel()
+        thread.join(2)
+        self.assertLess(time.monotonic() - cancel_start, 0.8)
+        # 退出后最终状态必须绕过节流立即读取，以正确核验 stop_verified。
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(turn.verified)
+        self.assertEqual(turn.events[-1]["type"], "cancelled")
+
+    def test_poll_interval_minimum_and_deadline_constants(self):
+        self.assertEqual(engine.MAX_CONTINUE_MULTIPLIER, 3)
+        self.settings["poll_sec"] = 0
+        self.settings["timeout_min"] = 10
+        turn = self.turn()
+        self.assertEqual(turn.poll_interval, engine.MIN_POLL_INTERVAL)
+        expected = turn.started + 10 * 60 * engine.MAX_CONTINUE_MULTIPLIER + engine.DEADLINE_GRACE_SEC
+        self.assertAlmostEqual(turn.deadline, expected, places=3)
+
+    def test_no_fake_activity_when_files_unchanged(self):
+        self.settings["poll_sec"] = 0.25
+        with patch.object(engine, "HEARTBEAT", 0.3), patch.object(engine, "STALE_TIMEOUT", 60):
+            turn = self.turn("hang", external_session_id="existing")
+            thread = threading.Thread(target=turn.run)
+            thread.start()
+            self.ready()
+            deadline = time.monotonic() + 2
+            while turn.phase != "running" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(turn.phase, "running")
+            time.sleep(1.0)
+            turn.cancel()
+            thread.join(3)
+        self.assertFalse(any(e["type"] == "activity" for e in turn.events))
+        # running 阶段无心跳重复 tool_call。
+        running_calls = [e for e in turn.events
+                         if e["type"] == "tool_call" and "运行中" in e["summary"]]
+        self.assertEqual(len(running_calls), 1)
+
+    def test_activity_emitted_only_when_mtime_advances(self):
+        self.settings["poll_sec"] = 0.25
+        with patch.object(engine, "HEARTBEAT", 0.3), patch.object(engine, "STALE_TIMEOUT", 60):
+            turn = self.turn("hang", external_session_id="existing")
+            thread = threading.Thread(target=turn.run)
+            thread.start()
+            self.ready()
+            deadline = time.monotonic() + 2
+            while turn.phase != "running" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(turn.phase, "running")
+            time.sleep(0.5)
+            self.assertEqual(sum(e["type"] == "activity" for e in turn.events), 0)
+            # 推进 .alive 的 mtime 触发真实进展事件。
+            alive = next(self.tasks.glob("*/.alive"))
+            future = time.time() + 5
+            os.utime(alive, (future, future))
+            time.sleep(0.6)
+            turn.cancel()
+            thread.join(3)
+        self.assertGreaterEqual(sum(e["type"] == "activity" for e in turn.events), 1)
+
+    def test_process_group_sigterm_and_sigkill_cleanup(self):
+        import signal
+        child_script = self.root / "group_cli"
+        child_pid_file = self.root / "grandchild.pid"
+        child_script.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "ignore = os.environ.get('IGNORE_TERM') == '1'\n"
+            "def on_term(*_):\n"
+            "    if ignore: return\n"
+            "    sys.exit(130)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)' if ignore "
+            "else 'import time; time.sleep(60)'])\n"
+            f"Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+            "time.sleep(60)\n"
+        )
+        child_script.chmod(0o700)
+
+        for ignore_term in (False, True):
+            with self.subTest(ignore_term=ignore_term), \
+                    patch.object(engine, "STOP_TIMEOUT", 0.3), \
+                    patch.dict(os.environ, IGNORE_TERM="1" if ignore_term else "0"), \
+                    patch.object(engine.os, "killpg", wraps=os.killpg) as killpg:
+                child_pid_file.unlink(missing_ok=True)
+                job = engine.Job(dict(binary_path=str(child_script)))
+                job.path = str(child_script)
+                thread = threading.Thread(target=lambda: job.command([], 30))
+                thread.start()
+                deadline = time.monotonic() + 3
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(child_pid_file.exists())
+                grandchild_pid = int(child_pid_file.read_text())
+                job.cancel()
+                thread.join(3)
+                signals = [call.args[1] for call in killpg.call_args_list]
+                self.assertIn(signal.SIGTERM, signals)
+                if ignore_term:
+                    self.assertIn(signal.SIGKILL, signals)
+                    self.assertTrue(job.killed)
+                else:
+                    self.assertNotIn(signal.SIGKILL, signals)
+                    self.assertFalse(job.killed)
+                # 确认同进程组孙进程也已被清理（不留孤儿）。
+                deadline = time.monotonic() + 2
+                alive = True
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(grandchild_pid, 0)
+                        time.sleep(0.02)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                self.assertFalse(alive, f"grandchild {grandchild_pid} still alive")
 
     def test_manifest_v3(self):
         schema = json.loads((HERE.parents[1] / "schemas/plugin-manifest-v3.schema.json").read_text())

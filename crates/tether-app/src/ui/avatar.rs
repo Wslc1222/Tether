@@ -1,11 +1,12 @@
 //! 桌面插件共享头像。矢量坐标和取样顺序与 agent-group-v2/js/avatars.js 一致。
 use std::{
+    cell::RefCell,
     fmt::Write,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui_kit::*;
@@ -230,7 +231,7 @@ fn generated_image(seed: &str, variant: AvatarVariant) -> Image {
 
 // GPUI 的普通路径资源只按路径缓存。把文件版本放入资源键，换图后连解码失败也能重试。
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-enum Portrait {
+pub(super) enum Portrait {
     Generated(AvatarVariant, Arc<str>),
     File(PathBuf, SystemTime, u64),
 }
@@ -241,7 +242,23 @@ impl Asset for Portrait {
 
     fn load(source: Self, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         let task: Pin<Box<dyn Future<Output = Self::Output> + Send>> = match source {
-            Self::File(path, ..) => Box::pin(ImageAssetLoader::load(path.into(), cx)),
+            Self::File(path, ..) => {
+                let fallback = ImageAssetLoader::load(path.clone().into(), cx);
+                #[cfg(target_os = "macos")]
+                let renderer = cx.svg_renderer();
+                Box::pin(async move {
+                    #[cfg(target_os = "macos")]
+                    if let Some(preview) = crate::attachments::decode_preview(
+                        crate::attachments::PreviewSource::File(&path),
+                        (128, 128),
+                        true,
+                        renderer,
+                    ) {
+                        return Ok(preview.frame(false).0);
+                    }
+                    fallback.await
+                })
+            }
             Self::Generated(variant, seed) => {
                 let renderer = cx.svg_renderer();
                 Box::pin(async move {
@@ -255,7 +272,12 @@ impl Asset for Portrait {
     }
 }
 
-struct AvatarCache(RenderCache<Portrait, Option<Hsla>>);
+#[derive(Default)]
+struct AvatarEntry {
+    accent: Option<Hsla>,
+    charged: bool,
+}
+struct AvatarCache(RenderCache<Portrait, AvatarEntry>);
 impl Global for AvatarCache {}
 impl Default for AvatarCache {
     fn default() -> Self {
@@ -263,36 +285,61 @@ impl Default for AvatarCache {
     }
 }
 
+const METADATA_TTL: Duration = Duration::from_secs(3);
+thread_local! {
+    static METADATA: RefCell<RenderCache<PathBuf, (Instant, Option<Portrait>)>> =
+        RefCell::new(RenderCache::new(256, usize::MAX));
+}
+
 impl Portrait {
-    fn file(src: &Path, workspace: Option<&Path>) -> Option<Self> {
+    pub(super) fn file(src: &Path, workspace: Option<&Path>) -> Option<Self> {
         let path = if src.is_absolute() {
             src.to_owned()
         } else {
             workspace?.join(src)
         };
-        let meta = path.metadata().ok()?;
-        if !meta.is_file() || meta.len() > 10 << 20 {
-            return None;
-        }
-        Some(Self::File(path, meta.modified().ok()?, meta.len()))
+        METADATA.with_borrow_mut(|cache| {
+            let now = Instant::now();
+            if let Some((checked, file)) = cache.get_mut(&path) {
+                if now.duration_since(*checked) < METADATA_TTL {
+                    return file.clone();
+                }
+            }
+            let file = path
+                .metadata()
+                .ok()
+                .filter(|meta| meta.is_file() && meta.len() <= 10 << 20)
+                .and_then(|meta| Some(Self::File(path.clone(), meta.modified().ok()?, meta.len())));
+            cache.insert(path, (now, file.clone()), 0);
+            file
+        })
     }
 
     fn asset(&self, window: &mut Window, cx: &mut App) -> Option<<Self as Asset>::Output> {
+        let result = window.use_asset::<Portrait>(self, cx);
         let cache = &mut cx.default_global::<AvatarCache>().0;
-        if cache.get_mut(self).is_none() {
-            let bytes = match self {
-                Self::Generated(_, seed) => 64 * 64 * 4 + seed.len(),
-                Self::File(_, _, len) => *len as usize,
-            };
-            // 淘汰时同时释放图集和 GPUI 解码缓存，避免只清理键而仍持有图像。
-            for (old, _) in cache.insert(self.clone(), None, bytes) {
+        let ready = result.as_ref().and_then(|result| result.as_ref().ok());
+        if cache
+            .get_mut(self)
+            .is_some_and(|entry| entry.charged || ready.is_none())
+        {
+            return result;
+        }
+        let bytes = ready.map_or(0, |image| crate::attachments::pixel_bytes(image));
+        let entry = AvatarEntry {
+            accent: None,
+            charged: ready.is_some(),
+        };
+        for (old, _) in cache.insert(self.clone(), entry, bytes) {
+            // 加载完成后用实际 BGRA 字节替换占位条目，保留同一个解码资源。
+            if &old != self {
                 if let Some(Ok(image)) = window.get_asset::<Portrait>(&old, cx) {
                     cx.drop_image(image, Some(window));
                 }
                 cx.remove_asset::<Portrait>(&old);
             }
         }
-        window.use_asset::<Portrait>(self, cx)
+        result
     }
 
     fn image(self, radius: Pixels) -> Img {
@@ -352,17 +399,16 @@ fn image_accent(bytes: &[u8], width: usize, height: usize) -> Hsla {
 }
 
 pub(super) fn accent_color(
-    src: Option<&Path>,
-    workspace: Option<&Path>,
+    file: Option<&Portrait>,
     seed: Option<&str>,
     variant: Option<AvatarVariant>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Hsla> {
-    if let Some(file) = src.and_then(|path| Portrait::file(path, workspace)) {
+    if let Some(file) = file {
         if let Some(Ok(image)) = file.asset(window, cx) {
-            let cached = cx.default_global::<AvatarCache>().0.get_mut(&file)?;
-            return Some(*cached.get_or_insert_with(|| {
+            let cached = cx.default_global::<AvatarCache>().0.get_mut(file)?;
+            return Some(*cached.accent.get_or_insert_with(|| {
                 let size = image.size(0);
                 image_accent(
                     image.as_bytes(0).unwrap(),
@@ -392,6 +438,22 @@ pub(super) fn portrait(
     radius: Pixels,
     fallback: impl Fn() -> AnyElement + 'static,
 ) -> AnyElement {
+    resolved_portrait(
+        src.and_then(|path| Portrait::file(path, workspace)),
+        seed,
+        variant,
+        radius,
+        fallback,
+    )
+}
+
+pub(super) fn resolved_portrait(
+    file: Option<Portrait>,
+    seed: Option<&str>,
+    variant: Option<AvatarVariant>,
+    radius: Pixels,
+    fallback: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
     let generated = seed.map(|seed| Portrait::Generated(variant.unwrap_or_default(), seed.into()));
     let backup = move || match &generated {
         Some(art) => div()
@@ -401,7 +463,7 @@ pub(super) fn portrait(
             .into_any_element(),
         None => fallback(),
     };
-    match src.and_then(|path| Portrait::file(path, workspace)) {
+    match file {
         Some(file) => file.image(radius).with_fallback(backup).into_any_element(),
         None => backup(),
     }
@@ -513,8 +575,7 @@ mod tests {
     impl Render for Preview {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.1 = super::accent_color(
-                Some(Path::new("member.svg")),
-                Some(&self.0),
+                Portrait::file(Path::new("member.svg"), Some(&self.0)).as_ref(),
                 Some("member:lead"),
                 None,
                 window,
@@ -529,6 +590,37 @@ mod tests {
                 || panic!("应优先降级到种子"),
             ))
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn local_avatar_uses_retina_pixels_and_charges_all_bgra_frames(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("animated.gif");
+        std::fs::write(&path, crate::attachments::tests::animated_gif()).unwrap();
+        let file = Portrait::file(&path, None).unwrap();
+        struct LocalAvatar(Portrait);
+        impl Render for LocalAvatar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(64.)).child(self.0.clone().image(px(8.)))
+            }
+        }
+        let window = cx.open_window(size(px(80.), px(80.)), |_, _| LocalAvatar(file.clone()));
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        window
+            .update(&mut visual, |_, window, cx| {
+                let image = window.get_asset::<Portrait>(&file, cx).unwrap().unwrap();
+                assert_eq!(image.size(0), size(DevicePixels(128), DevicePixels(128)));
+                assert_eq!(image.frame_count(), 25);
+                assert_eq!(
+                    cx.default_global::<super::AvatarCache>().0.bytes,
+                    128 * 128 * 4 * 25
+                );
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]
@@ -547,7 +639,14 @@ mod tests {
         };
         draw(&mut visual);
         assert!(visual.debug_bounds("avatar-generated").is_some());
+        let expire = || {
+            super::METADATA.with_borrow_mut(|cache| {
+                cache.get_mut(&path).unwrap().0 -= super::METADATA_TTL;
+            })
+        };
         std::fs::write(&path, b"broken").unwrap();
+        assert!(Portrait::file(&path, None).is_none());
+        expire();
         draw(&mut visual);
         assert!(visual.debug_bounds("avatar-generated").is_some());
         assert_eq!(
@@ -556,19 +655,12 @@ mod tests {
         );
         visual.update(|w, cx| {
             for variant in [AvatarVariant::Face, AvatarVariant::Pixel] {
-                let tint =
-                    super::accent_color(None, None, Some("member:lead"), Some(variant), w, cx);
+                let tint = super::accent_color(None, Some("member:lead"), Some(variant), w, cx);
                 assert_eq!(tint, Some(gpui_kit::rgb(0xf771a3).into()));
             }
-            assert_eq!(super::accent_color(None, None, None, None, w, cx), None);
-            let bauhaus = super::accent_color(
-                None,
-                None,
-                Some("🚀协作"),
-                Some(AvatarVariant::Bauhaus),
-                w,
-                cx,
-            );
+            assert_eq!(super::accent_color(None, None, None, w, cx), None);
+            let bauhaus =
+                super::accent_color(None, Some("🚀协作"), Some(AvatarVariant::Bauhaus), w, cx);
             assert_eq!(bauhaus, Some(gpui_kit::rgb(0x466edb).into()));
         });
         let seed = Portrait::Generated(AvatarVariant::Face, "member:lead".into());
@@ -584,6 +676,9 @@ mod tests {
                     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 + index as u64),
                 )
                 .unwrap();
+            let previous = Portrait::file(&path, None);
+            expire();
+            assert_ne!(previous, Portrait::file(&path, None));
             draw(&mut visual);
             assert!(visual.debug_bounds("avatar-generated").is_none());
             let key = Portrait::file(&path, None).unwrap();
@@ -594,7 +689,7 @@ mod tests {
                     cx.default_global::<super::AvatarCache>()
                         .0
                         .get_mut(&key)
-                        .copied(),
+                        .map(|entry| entry.accent),
                     Some(Some(tint))
                 );
                 assert!(cx.has_asset::<Portrait>(&key));

@@ -3808,6 +3808,8 @@
         "loaded": {"type": ["boolean", "null"]},
         "accent": {"type": ["boolean", "null"]},
         "substantial": {"type": ["boolean", "null"]},
+        "role": {"enum": ["user", "assistant", "system", null]},
+        "length": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295},
         "on_jump_unloaded_action_id": {"type": ["string", "null"]},
         "on_jump_unloaded_payload": {}
       },

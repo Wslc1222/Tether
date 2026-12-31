@@ -7429,6 +7429,75 @@ class ProtocolTests(unittest.TestCase):
         self.slot_visible("right_panel", True)
         self.assertEqual(set(self.render()), {"right_panel"})
 
+    def test_hidden_left_sidebar_skips_build_and_usage_events_do_not_drop_patches(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "开发", "runner")
+        store.update_member(member["id"], session_id="s-usage")
+        self.plugin.sessions["s-usage"] = {"id": "s-usage", "status": "idle", "model": "m1"}
+        self.plugin.select_group(group_id)
+        self.render()
+
+        # 1. left_sidebar 隐藏时，后台接力仅维持去重后的 ui.set_badge，不构建 left_sidebar。
+        self.slot_visible("left_sidebar", False)
+        store.append_message(group_id, "member", "开发", "后台更新", sender_id=member["id"])
+        self.plugin.group_changed(group_id)
+        with patch.object(ui, "build_left_sidebar") as build_sidebar:
+            roots = self.render()
+            self.assertNotIn("left_sidebar", roots)
+            build_sidebar.assert_not_called()
+        # 切回可见时补刷一次 left_sidebar。
+        self.slot_visible("left_sidebar", True)
+        with patch.object(ui, "build_left_sidebar", wraps=ui.build_left_sidebar) as build_sidebar:
+            roots = self.render()
+            self.assertIn("left_sidebar", roots)
+            self.assertEqual(build_sidebar.call_count, 1)
+
+        # 2. core.usage_updated 与仅 usage 微调的 core.session_updated 不触发 group_changed，也不丢弃 patch_ids。
+        self.plugin.orchestrator.handle_event("core.session_updated", {
+            "session": {"id": "s-usage", "status": "idle", "model": "m1"},
+        })
+        self.render()
+        self.plugin.patch_ids.add(42)
+        self.plugin.dirty_slots.clear()
+        self.plugin.needs_render = False
+        self.plugin.context_dirty = False
+        with patch.object(self.plugin, "group_changed", wraps=self.plugin.group_changed) as changed:
+            self.plugin.handle_frame({
+                "event": "core.usage_updated",
+                "params": {"session_id": "s-usage", "usage": {"context": {"used_tokens": 50, "window_tokens": 100}}},
+            })
+            self.plugin.handle_frame({
+                "event": "core.session_updated",
+                "params": {"session": {"id": "s-usage", "status": "idle", "model": "m1",
+                                       "usage": {"context": {"used_tokens": 50, "window_tokens": 100}}}},
+            })
+            changed.assert_not_called()
+        self.assertIn(42, self.plugin.patch_ids)
+        self.assertFalse(self.plugin.needs_render)
+        self.assertNotIn("main_view", self.plugin.dirty_slots)
+        self.assertIn("right_panel", self.plugin.dirty_slots)
+        self.plugin.patch_ids.discard(42)
+
+        # 仅非上下文字段变化的 core.usage_updated 不应标脏任何槽位。
+        self.plugin.dirty_slots.clear()
+        self.plugin.handle_frame({
+            "event": "core.usage_updated",
+            "params": {"session_id": "s-usage", "usage": {
+                "context": {"used_tokens": 50, "window_tokens": 100},
+                "session_total": {"total_tokens": 999},
+            }},
+        })
+        self.assertEqual(self.plugin.dirty_slots, set())
+
+        # 状态真实变化时仍须触发 group_changed。
+        with patch.object(self.plugin, "group_changed", wraps=self.plugin.group_changed) as changed:
+            self.plugin.handle_frame({
+                "event": "core.session_updated",
+                "params": {"session": {"id": "s-usage", "status": "running", "model": "m1"}},
+            })
+            changed.assert_called_once_with(group_id)
+
     def test_reopening_pinned_stream_renders_each_delta_once_with_or_without_selected_member(self):
         store = self.plugin.store
         for focus_member in (False, True):

@@ -126,14 +126,20 @@ fn gif_frames_are_cropped_with_delays_and_visible_images_are_never_evicted() {
     fs::write(&key(0).path, animated_gif()).unwrap();
     let renderer = SvgRenderer::new(Arc::new(()));
     let image = load_thumbnail(&key(0), renderer).unwrap();
-    assert_eq!(image.images.len(), 25);
+    let (render_image, first_index) = image.frame(false);
+    assert_eq!(first_index, 0);
+    assert_eq!(render_image.frame_count(), 25);
+    assert_eq!(image.frame(true).0.id, render_image.id);
     assert_eq!(image.bytes, 240 * 180 * 4 * 25);
     assert_eq!(image.frame_ends[0], Duration::from_millis(40));
     assert_eq!(image.frame_ends[1], Duration::from_millis(200));
-    for (i, frame) in image.images.iter().enumerate() {
-        assert_eq!(frame.size(0), gpui_kit::size(240u32.into(), 180u32.into()));
+    for i in 0..render_image.frame_count() {
         assert_eq!(
-            &frame.as_bytes(0).unwrap()[..4],
+            render_image.size(i),
+            gpui_kit::size(240u32.into(), 180u32.into())
+        );
+        assert_eq!(
+            &render_image.as_bytes(i).unwrap()[..4],
             if i % 2 == 0 {
                 &[0, 0, 255, 255]
             } else {

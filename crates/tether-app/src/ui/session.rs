@@ -50,6 +50,7 @@ use super::{
         process::{self, process_run},
         timeline::{
             timeline_content, ChatViewport, ReadingColumn, Timeline, TimelineItem, TimelineMeasure,
+            TimelineRow, WINDOW_ROWS,
         },
     },
     icon_button,
@@ -212,6 +213,110 @@ fn grouped_workspace_sessions<'a>(
     groups
 }
 
+// 只缓存索引，行状态仍从当前会话读取。每次比较排序输入，无需在各个写入入口手动失效。
+struct SessionOrderInput {
+    id: String,
+    workspace: String,
+    title: String,
+    attention: Option<i64>,
+    created: i64,
+    updated: i64,
+}
+
+#[derive(Default)]
+pub(super) struct SidebarOrder {
+    mode: SessionSortMode,
+    manual: WorkspaceSessionOrder,
+    inputs: Vec<SessionOrderInput>,
+    workspaces: Vec<(String, Option<String>)>,
+    groups: Vec<String>,
+    sorted: HashMap<String, Vec<usize>>,
+}
+
+impl SidebarOrder {
+    fn sync(
+        &mut self,
+        state: &crate::state::ConsoleState,
+        mode: SessionSortMode,
+        manual: &WorkspaceSessionOrder,
+    ) {
+        let sessions = &state.sessions;
+        if self.mode == mode
+            && self.manual == *manual
+            && self
+                .groups
+                .iter()
+                .eq(state.workspace_groups.iter().map(|g| &g.id))
+            && self
+                .workspaces
+                .iter()
+                .map(|(id, group)| (id, group))
+                .eq(state.workspaces.iter().map(|w| (&w.id, &w.group_id)))
+            && self.inputs.len() == sessions.len()
+            && self.inputs.iter().zip(sessions).all(|(key, row)| {
+                let s = &row.session;
+                key.id == s.id
+                    && key.workspace == s.workspace_id
+                    && key.attention == s.last_attention_at_ms
+                    && match mode {
+                        SessionSortMode::Title => key.title == s.title,
+                        SessionSortMode::RecentCreated => key.created == s.created_at_ms,
+                        SessionSortMode::RecentUpdated | SessionSortMode::Manual => {
+                            key.updated == s.updated_at_ms
+                        }
+                    }
+            })
+        {
+            return;
+        }
+        self.mode = mode;
+        self.manual.clone_from(manual);
+        self.groups = state
+            .workspace_groups
+            .iter()
+            .map(|g| g.id.clone())
+            .collect();
+        self.workspaces = state
+            .workspaces
+            .iter()
+            .map(|w| (w.id.clone(), w.group_id.clone()))
+            .collect();
+        self.inputs = sessions
+            .iter()
+            .map(|row| {
+                let s = &row.session;
+                SessionOrderInput {
+                    id: s.id.clone(),
+                    workspace: s.workspace_id.clone(),
+                    title: if mode == SessionSortMode::Title {
+                        s.title.clone()
+                    } else {
+                        String::new()
+                    },
+                    attention: s.last_attention_at_ms,
+                    created: s.created_at_ms,
+                    updated: s.updated_at_ms,
+                }
+            })
+            .collect();
+        let indices: HashMap<_, _> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (&row.session.id, i))
+            .collect();
+        self.sorted =
+            grouped_workspace_sessions(sessions.iter().map(|row| &row.session), mode, manual)
+                .into_iter()
+                .map(|(workspace, group)| {
+                    (
+                        workspace.to_owned(),
+                        group.iter().map(|s| indices[&s.id]).collect(),
+                    )
+                })
+                .collect();
+    }
+}
+
 struct SessionDrag {
     session_id: String,
     workspace_id: String,
@@ -330,18 +435,19 @@ impl TetherWindow {
             .filter(|row| row.pending_approval.is_some())
             .map(|row| row.session.id.as_str())
             .collect();
-        let sessions_by_workspace = grouped_workspace_sessions(
-            self.state.sessions.iter().map(|row| &row.session),
+        self.sidebar_order.sync(
+            &self.state,
             self.session_sort_mode,
             &self.workspace_session_order,
         );
+        let sessions_by_workspace = &self.sidebar_order.sorted;
         if let Some(selected) =
             selected.filter(|session| !self.collapsed_workspaces.contains(&session.workspace_id))
         {
             let id = &selected.workspace_id;
             let selected_index = sessions_by_workspace[id.as_str()]
                 .iter()
-                .position(|session| session.id == selected.id);
+                .position(|&index| self.state.sessions[index].session.id == selected.id);
             let limit = self
                 .workspace_session_limits
                 .get(id)
@@ -384,7 +490,7 @@ impl TetherWindow {
                 let activity = collapsed
                     .then(|| {
                         workspace_activity_indicator(
-                            sessions,
+                            sessions.iter().map(|&i| &self.state.sessions[i].session),
                             &pending_sessions,
                             &pending_approvals,
                             palette,
@@ -413,7 +519,8 @@ impl TetherWindow {
                     .get(id)
                     .copied()
                     .unwrap_or(WORKSPACE_SESSION_PAGE);
-                for session in sessions.iter().take(visible_count) {
+                for &index in sessions.iter().take(visible_count) {
+                    let session = &self.state.sessions[index].session;
                     if self.locate_scroll_target.as_deref() == Some(session.id.as_str()) {
                         locate_index = Some(rows.len());
                     }
@@ -813,11 +920,11 @@ impl TetherWindow {
             let (selector, dot) = match kind {
                 SessionIndicator::WaitingQuestion => (
                     "session-pending-question",
-                    running_dot(palette.status_warning, cx),
+                    super::motion::halo_dot(palette.status_warning).into_any_element(),
                 ),
                 SessionIndicator::WaitingApproval => (
                     "session-pending-approval",
-                    running_dot(palette.status_warning, cx),
+                    super::motion::halo_dot(palette.status_warning).into_any_element(),
                 ),
                 SessionIndicator::Running => {
                     ("session-running-dot", running_dot(palette.status_ok, cx))
@@ -1229,12 +1336,45 @@ impl TetherWindow {
             .child(self.runner_icon(&session.runner_id, px(13.5), cx))
     }
 
+    pub(super) fn trim_session_views(&mut self, cx: &App) {
+        const RECENT_VIEWS: usize = 8;
+        let active = self.state.active().map(|row| row.session.id.as_str());
+        if self.recent_session_views.last().map(String::as_str) == active {
+            return;
+        }
+        if let Some(previous) = self.recent_session_views.last() {
+            if self.draft_images.get(previous).is_none_or(Vec::is_empty)
+                && !self.submitting_images.contains(previous)
+                && self.drafts.get(previous).is_some_and(|draft| {
+                    let input = draft.read(cx);
+                    input.text().len() == 0 && !input.is_composing()
+                })
+            {
+                self.drafts.remove(previous);
+                self.draft_images.remove(previous);
+            }
+            if self.session_reading_anchors.get(previous) == Some(&ReadingAnchor::Latest) {
+                self.session_turn_limits.remove(previous);
+            }
+        }
+        if let Some(active) = active {
+            self.recent_session_views.retain(|id| id != active);
+            self.recent_session_views.push(active.to_owned());
+        }
+        while self.recent_session_views.len() > RECENT_VIEWS + usize::from(active.is_some()) {
+            let oldest = self.recent_session_views.remove(0);
+            self.session_viewports.remove(&oldest);
+            self.expanded_events.retain(|_, session| *session != oldest);
+        }
+    }
+
     pub(super) fn draft(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
+        self.trim_session_views(cx);
         self.drafts
             .entry(id.into())
             .or_insert_with(|| {
@@ -1247,26 +1387,22 @@ impl TetherWindow {
                 let focus = input.read(cx).focus_handle(cx);
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
                 cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
-                cx.observe(&input, |_, _, cx| cx.notify()).detach();
                 let id = id.to_owned();
                 cx.subscribe_in(&input, window, move |view, input, event, window, cx| {
                     if view.composer_id() != Some(id.as_str()) {
                         return;
                     }
-                    match event {
-                        InputEvent::Change => cx.notify(),
-                        InputEvent::PressEnter {
-                            secondary: false,
-                            shift: false,
-                        } => {
-                            let composing = input.update(cx, |input, cx| {
-                                input.marked_text_range(window, cx).is_some()
-                            });
-                            if !composing {
-                                view.submit_prompt(window, cx);
-                            }
+                    if let InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    } = event
+                    {
+                        let composing = input.update(cx, |input, cx| {
+                            input.marked_text_range(window, cx).is_some()
+                        });
+                        if !composing {
+                            view.submit_prompt(window, cx);
                         }
-                        _ => {}
                     }
                 })
                 .detach();
@@ -1551,9 +1687,25 @@ impl TetherWindow {
 
     pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let backdrop = self.plugins.tabs(&self.view).active.is_some();
+        let editor = self
+            .composer_id()
+            .or_else(|| self.state.active().map(|row| row.session.id.as_str()))
+            .and_then(|id| {
+                self.drafts.get(id).map(|input| {
+                    (
+                        SharedString::from(id.to_owned()),
+                        composer::DraftEditor::mount(input, window, cx),
+                    )
+                })
+            });
         if !backdrop {
             self.prepare_question_draft(window, cx);
-            self.refresh_slash_composer(window, cx);
+            if editor
+                .as_ref()
+                .is_none_or(|(_, editor)| editor.read(cx).refresh_slash())
+            {
+                self.refresh_slash_composer(window, cx);
+            }
         }
         let viewport = self.state.active().map(|row| {
             let id = &row.session.id;
@@ -1569,20 +1721,16 @@ impl TetherWindow {
                 })
                 .clone()
         });
-        let Some(id) = self
-            .composer_id()
-            .or_else(|| self.state.active().map(|row| row.session.id.as_str()))
-            .filter(|id| self.runtime.is_some() && self.drafts.contains_key(*id))
-        else {
+        let Some((session_id, editor)) = editor.filter(|_| self.runtime.is_some()) else {
             return self.empty_console(cx);
         };
+        let id = session_id.as_str();
         let row = self.state.active();
         let session = row.map(|row| &row.session);
         let runner = self.composer_runner(id);
         let palette = Palette::current(cx);
-        let input = &self.drafts[id];
-        let input_state = input.read(cx);
-        let focused = input_state.focus_handle(cx).is_focused(window);
+        let controls = editor.read(cx);
+        let focused = controls.focus.is_focused(window);
         let running = session.is_some_and(|session| session.status == SessionStatus::Running);
         let supports_images = runner.is_some_and(|runner| runner.supports_images);
         let images = self
@@ -1601,7 +1749,7 @@ impl TetherWindow {
         } else {
             missing_composer_requirement(runner, model, thinking_level, session.is_none())
         };
-        let has_draft = !input_state.value().trim().is_empty() || !images.is_empty();
+        let has_draft = controls.has_text || !images.is_empty();
         let can_send = missing.is_none() && has_draft && (supports_images || images.is_empty());
         let workspace = session
             .and_then(|session| {
@@ -1625,30 +1773,40 @@ impl TetherWindow {
                 .last()
                 .is_none_or(|event| matches!(event.kind, SessionEventKind::Prompt { .. }));
         let mut minimap_cache = self.turn_minimap.borrow_mut();
-        let (starts, minimap_items) = minimap_cache.update(
-            id,
-            all_events,
-            row.and_then(|row| row.take_timeline_change()),
-        );
+        let changed_from = row.and_then(|row| row.take_timeline_change());
+        let (starts, minimap_items) = minimap_cache.update(id, all_events, changed_from);
         let total_turns = starts.len();
-        let show_minimap = total_turns >= 2;
-        let (visible_turns, target_turn, tail_padding) =
+        let show_minimap = minimap_items.len() >= 2;
+        let visible_items = minimap_items.len()
+            - minimap_items.partition_point(|item| {
+                item.turn_index < total_turns.saturating_sub(visible_turns)
+            });
+        let (required_items, target_item, tail_padding) =
             viewport
                 .as_ref()
-                .map_or((visible_turns, None, px(0.)), |viewport| {
+                .map_or((visible_items, None, px(0.)), |viewport| {
                     viewport.prepare(
-                        starts
+                        minimap_items
                             .iter()
-                            .map(|&start| Some(all_events[start].id.as_str())),
-                        visible_turns,
+                            .map(|item| Some(all_events[item.event_index].id.as_str())),
+                        visible_items,
                         true,
                     )
                 });
+        let first_needed = minimap_items.len().saturating_sub(required_items);
+        let visible_turns = minimap_items
+            .get(first_needed)
+            .map_or(visible_turns, |item| {
+                visible_turns.max(total_turns - item.turn_index)
+            });
         let (events, earlier_turns) = recent_session_events(all_events, starts, visible_turns);
-        let mut turn_starts = starts[earlier_turns..].iter().copied().peekable();
+        let mut anchors = minimap_items
+            .iter()
+            .skip_while(|item| item.turn_index < earlier_turns)
+            .peekable();
         let first_event = all_events.len() - events.len();
         let mut turn_children = Vec::new();
-        let track_rows = viewport.as_ref().is_some_and(ChatViewport::tracking_rows);
+        let viewport = viewport.unwrap_or_else(|| ChatViewport::new(ReadingAnchor::Latest));
         let mut reading_rows = Vec::new();
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
@@ -1656,7 +1814,7 @@ impl TetherWindow {
         let message_menu = std::rc::Rc::new(self.plugin_menu_entries(true));
         let expanded = |key: &str| self.expanded_events.contains_key(key);
         let view = cx.weak_entity();
-        let source = super::markdown::FileSource::Session(SharedString::from(id.to_owned()));
+        let source = super::markdown::FileSource::Session(session_id.clone());
         let disclosures = process::DisclosureState {
             view: super::chat::blocks::BlockView {
                 workspace,
@@ -1677,6 +1835,68 @@ impl TetherWindow {
             window,
             cx,
         );
+        let header_len = usize::from(earlier_turns > 0);
+        // 先确定逻辑行，过程组仅占一行，空计划不占行。构建占位时仍保留每个导航目标。
+        let mut event_rows = Vec::with_capacity(events.len());
+        let track_rows = events.len() >= WINDOW_ROWS || viewport.tracking_rows();
+        let first_anchor = anchors.peek().map(|item| item.event_index);
+        let last_anchor = minimap_items.last().map(|item| item.event_index);
+        let mut turn = earlier_turns;
+        let mut index = 0;
+        while index < events.len() {
+            let event = &events[index];
+            if starts.get(turn + 1) == Some(&(first_event + index)) {
+                turn += 1;
+            }
+            let run = process_run(&events[index..]);
+            let count = run.as_ref().map_or(1, |run| run.events.len());
+            if track_rows
+                && !matches!(&event.kind, SessionEventKind::Plan { entries } if entries.is_empty())
+            {
+                let mut display =
+                    TimelineRow::new(&event.id, header_len + reading_rows.len(), turn);
+                if events.len() >= WINDOW_ROWS {
+                    let opened = !self.expanded_events.is_empty()
+                        && events[index..index + count].iter().any(|part| {
+                            expanded(&part.id)
+                                || expanded(&format!("prompt:{}", part.id))
+                                || expanded(&format!("process-group:{}", part.id))
+                        });
+                    let pending = event.request_id.as_deref().is_some_and(|request| {
+                        row.is_some_and(|row| {
+                            row.pending_question
+                                .as_ref()
+                                .is_some_and(|q| q.request_id == request)
+                                || row
+                                    .pending_approval
+                                    .as_ref()
+                                    .is_some_and(|a| a.request_id == request)
+                        })
+                    });
+                    display.protected = opened
+                        || pending
+                        || first_anchor == Some(first_event + index)
+                        || last_anchor == Some(first_event + index)
+                        || (running && event.request_id.as_deref() == latest_request)
+                        || changed_from
+                            .is_some_and(|changed| changed < first_event + index + count)
+                        || match &event.kind {
+                            SessionEventKind::Prompt { text, .. }
+                            | SessionEventKind::AssistantDelta { text } => {
+                                TimelineRow::has_embed(text)
+                            }
+                            SessionEventKind::Completed { summary, .. } => {
+                                TimelineRow::has_embed(summary)
+                            }
+                            _ => false,
+                        };
+                }
+                reading_rows.push(display);
+            }
+            event_rows.push((index, run));
+            index += count;
+        }
+        viewport.window_rows(&mut reading_rows, &column, &self.timeline_focus, window, cx);
         let model = model
             .or_else(|| runner.and_then(|r| r.default_model.as_deref()))
             .map(|model| runner.map_or(model, |r| r.model_display_name(model)));
@@ -1694,23 +1914,25 @@ impl TetherWindow {
             _ => None,
         });
         let mut last_visible_request: Option<Option<&str>> = None;
-        let mut remaining = events;
-        while let Some((event, rest)) = remaining.split_first() {
-            let index = events.len() - remaining.len();
-            if turn_starts.next_if_eq(&(first_event + index)).is_some() {
+        for (index, run) in event_rows {
+            let event = &events[index];
+            let remaining = &events[index + run.as_ref().map_or(1, |run| run.events.len())..];
+            if let Some(item) = anchors.next_if(|item| item.event_index == first_event + index) {
                 // 连续的思考与工具调用可能合并成一个时间线条目。
                 turn_children.push(TimelineItem {
                     id: event.id.clone(),
-                    index: earlier_turns + turn_children.len(),
-                    child: items.len() + usize::from(earlier_turns > 0),
+                    index: item.index,
+                    child: items.len() + header_len,
                 });
             }
             if index == 0
                 || events[index - 1].request_id != event.request_id
-                || (event.request_id.is_none()
-                    && matches!(event.kind, SessionEventKind::Prompt { .. }))
+                || matches!(event.kind, SessionEventKind::Prompt { .. })
             {
                 has_reply = false;
+            }
+            if matches!(&event.kind, SessionEventKind::Plan { entries } if entries.is_empty()) {
+                continue;
             }
             if matches!(&event.kind, SessionEventKind::AssistantDelta { text } if !text.trim().is_empty())
             {
@@ -1727,37 +1949,6 @@ impl TetherWindow {
                         | SessionEventKind::Failed { .. }
                         | SessionEventKind::Cancelled
                 );
-            let mut message =
-                Message::new(&event.id, tether_plugins::ui::ChatMessageRole::Assistant);
-            message.workspace = workspace;
-            message.outside_avatar = column.outside_avatar;
-            if let SessionEventKind::Plan { entries } = &event.kind {
-                remaining = rest;
-                if entries.is_empty() {
-                    continue;
-                }
-                message.blocks.push(
-                    div()
-                        .id(SharedString::from(format!("plan/{}", event.id)))
-                        .child(super::chat::blocks::plan(entries, palette))
-                        .into_any_element(),
-                );
-            } else if let Some(run) = process_run(remaining) {
-                remaining = &remaining[run.events.len()..];
-                message.processes.push(
-                    process::render_events(
-                        run,
-                        live,
-                        remaining.is_empty(),
-                        &disclosures,
-                        window,
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-            } else {
-                remaining = rest;
-            }
             let empty_completion = matches!(&event.kind, SessionEventKind::Completed { summary, changed_files }
                 if (has_reply || summary.trim().is_empty()) && changed_files.is_empty());
             if !empty_completion {
@@ -1771,6 +1962,51 @@ impl TetherWindow {
                 } else {
                     Some(event.request_id.as_deref())
                 };
+            }
+            let margin = if index == 0 || empty_completion {
+                0.
+            } else if continuation {
+                6.
+            } else {
+                18.
+            };
+            if let Some(height) = reading_rows
+                .get(items.len())
+                .and_then(|row| row.placeholder)
+            {
+                items.push(
+                    div()
+                        .debug_selector(|| format!("timeline-placeholder:{}", event.id))
+                        .mt(px(margin))
+                        .h(height)
+                        .flex_shrink_0()
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let mut message =
+                Message::new(&event.id, tether_plugins::ui::ChatMessageRole::Assistant);
+            message.workspace = workspace;
+            message.outside_avatar = column.outside_avatar;
+            if let SessionEventKind::Plan { entries } = &event.kind {
+                message.blocks.push(
+                    div()
+                        .id(SharedString::from(format!("plan/{}", event.id)))
+                        .child(super::chat::blocks::plan(entries, palette))
+                        .into_any_element(),
+                );
+            } else if let Some(run) = run {
+                message.processes.push(
+                    process::render_events(
+                        run,
+                        live,
+                        remaining.is_empty(),
+                        &disclosures,
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             }
             let item = if empty_completion {
                 div().id(SharedString::from(event.id.clone()))
@@ -1799,9 +2035,7 @@ impl TetherWindow {
                     );
                 }
                 self.chat_event(event, message, has_reply, cx)
-                    .when(index > 0, |row| {
-                        row.mt(px(if continuation { 6. } else { 18. }))
-                    })
+                    .mt(px(margin))
             };
             let item = if let Some(request) = event.request_id.as_deref().filter(|request| {
                 remaining
@@ -1816,13 +2050,6 @@ impl TetherWindow {
             } else {
                 item
             };
-            // 阅读锚点细化到实际消息行，缩略图和持久化仍以轮次为单位。
-            if track_rows {
-                reading_rows.push((
-                    event.id.clone(),
-                    items.len() + usize::from(earlier_turns > 0),
-                ));
-            }
             if message_menu.is_empty() || empty_completion {
                 items.push(item.into_any_element());
             } else {
@@ -2023,14 +2250,13 @@ impl TetherWindow {
                     .into_any_element()
             }))
             .collect();
-        let viewport = viewport.unwrap_or_else(|| ChatViewport::new(ReadingAnchor::Latest));
         let content = timeline_content(header, items, footer, None, px(0.), tail_padding);
         let content = viewport.measure(
             content,
             TimelineMeasure {
                 items: turn_children,
                 reading_rows,
-                target: target_turn,
+                target: target_item,
                 on_anchor: Some(std::rc::Rc::new({
                     let id = id.to_owned();
                     let view = cx.weak_entity();
@@ -2052,20 +2278,27 @@ impl TetherWindow {
             cx,
         );
         let rail = show_minimap.then(|| {
-            let turns = minimap_items
-                .iter()
-                .zip(starts)
-                .map(|(item, &start)| ChatMinimapEntry {
-                    id: &all_events[start].id,
-                    preview: &item.preview,
-                    source: Some(if item.from_bot { "Bot 指令" } else { "你" }),
-                    accent: item.from_bot,
-                    loaded: item.index >= earlier_turns,
-                    can_load: true,
-                    substantial: item.substantial,
-                });
+            let turns = minimap_items.iter().map(|item| ChatMinimapEntry {
+                id: &all_events[item.event_index].id,
+                is_user: item.is_user,
+                length: Some(item.length),
+                turn_number: Some(item.turn_index + 1),
+                preview: &item.preview,
+                source: Some(if item.from_bot {
+                    "Bot 指令"
+                } else if item.is_user {
+                    "你"
+                } else {
+                    "AI"
+                }),
+                accent: item.from_bot,
+                loaded: item.turn_index >= earlier_turns,
+                can_load: true,
+                substantial: false,
+            });
             let session_id = id.to_owned();
             let view = cx.weak_entity();
+            let turn_indices: Vec<_> = minimap_items.iter().map(|item| item.turn_index).collect();
             let jump: Jump = std::rc::Rc::new(move |index, turn_id, loaded, cx| {
                 let _ = view.update(cx, |view, cx| {
                     if view.composer_id() != Some(session_id.as_str()) {
@@ -2079,9 +2312,9 @@ impl TetherWindow {
                             .session_turn_limits
                             .entry(session_id.clone())
                             .or_default();
-                        *limit = (*limit).max(total_turns - index);
+                        *limit = (*limit).max(total_turns - turn_indices[index]);
                     }
-                    let anchor = viewport.jump(index, turn_id, index + 1 == total_turns);
+                    let anchor = viewport.jump(index, turn_id, index + 1 == turn_indices.len());
                     view.record_session_reading_anchor(&session_id, anchor, cx);
                     cx.notify();
                 });
@@ -2207,7 +2440,7 @@ impl TetherWindow {
                                             view.focus_composer(window, cx);
                                         }),
                                     )
-                                    .child(composer::editor(input)),
+                                    .child(editor),
                             )
                             .child(
                                 composer::toolbar(
@@ -2386,7 +2619,14 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.drafts.contains_key(&session_id) {
+        // 异步选图期间切换会话可能已释放空输入框，仍应将图片归还给原会话。
+        if !self.drafts.contains_key(&session_id)
+            && !self
+                .state
+                .sessions
+                .iter()
+                .any(|row| row.session.id == session_id)
+        {
             return;
         }
         if !self
@@ -2411,7 +2651,13 @@ impl TetherWindow {
         cx.spawn_in(window, async move |view, cx| {
             let (mut images, mut warning) = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
-                if view.drafts.contains_key(&session_id) {
+                if view.drafts.contains_key(&session_id)
+                    || view
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|row| row.session.id == session_id)
+                {
                     let draft = view.draft_images.entry(session_id.clone()).or_default();
                     let accepted = images.len().min(MAX_IMAGES - draft.len());
                     draft.extend(images.drain(..accepted));
@@ -2712,14 +2958,14 @@ fn session_indicator(
     }
 }
 
-fn workspace_activity_indicator(
-    sessions: &[&Session],
+fn workspace_activity_indicator<'a>(
+    sessions: impl IntoIterator<Item = &'a Session>,
     pending_questions: &HashSet<&str>,
     pending_approvals: &HashSet<&str>,
     palette: Palette,
 ) -> Option<(&'static str, Hsla)> {
     sessions
-        .iter()
+        .into_iter()
         .filter_map(|session| {
             session_indicator(
                 session,

@@ -129,6 +129,8 @@ class AgentGroupPlugin:
         self.scroll_to_revision = 0
         self.expanded_messages = set()
         self.needs_render = False
+        self.sidebar_dirty = False
+        self._last_rail_badge = None
         self.dirty_slots = {"main_view", "main_header", "header_tools", "right_panel", "command_tab"}
         self.render_requests = 0
         self.patch_ids = set()
@@ -234,6 +236,11 @@ class AgentGroupPlugin:
         if group_id is None or group_id == self.group_id:
             self.context_dirty = True
             self.dirty_slots.update(("main_view", "main_header", "header_tools", "right_panel", "popover", "command_tab"))
+
+    def member_usage_changed(self, group_id=None):
+        # 用量百分比仅在面板/浮卡/工作台成员视图展示，避免冲掉 main_view patch 与重绘侧栏。
+        if group_id is None or group_id == self.group_id:
+            self.dirty_slots.update(("right_panel", "popover", "command_tab"))
 
     def message_changed(self, group_id, message_id):
         if self.visible and group_id == self.group_id and message_id in self.displayed:
@@ -583,6 +590,8 @@ class AgentGroupPlugin:
         }
 
     def render_views(self, sidebar, selection):
+        sidebar_visible = self.slot_visibility.get("left_sidebar", True)
+        build_sidebar = sidebar and sidebar_visible
         main_visible = self.visible and "main_view" in self.dirty_slots
         header_visible = self.slot_visibility.get("main_header", self.visible) and "main_header" in self.dirty_slots
         tools_visible = self.slot_visibility.get("header_tools", self.visible) and "header_tools" in self.dirty_slots
@@ -596,9 +605,16 @@ class AgentGroupPlugin:
         if main_visible or header_visible or tools_visible or surfaces:
             group, members = selection or self.selected_group()
         topics, topic_states, active_ids = [], {}, set()
-        if sidebar or header_visible or tools_visible:
-            groups = self.store.list_groups() if sidebar else ([group] if group else [])
+        if sidebar and (build_sidebar or self.settings["show_rail_badge"]):
+            groups = self.store.list_groups()
+        elif header_visible or tools_visible:
+            groups = [group] if group else []
+        else:
+            groups = []
+        if build_sidebar or header_visible or tools_visible:
             for item in groups:
+                if not build_sidebar and item["id"] != self.group_id:
+                    continue
                 item_topics = self.store.list_topics(item["id"], status="active")
                 for topic in item_topics:
                     tone = self.orchestrator.topic_activity(item["id"], topic["id"])
@@ -723,15 +739,21 @@ class AgentGroupPlugin:
             self.displayed.clear()
             main = ui.build_main_view(None)
 
-        templates = self.store.list_member_templates() if sidebar or (workspace and self.tab_section == "members") else []
+        templates = self.store.list_member_templates() if build_sidebar or (workspace and self.tab_section == "members") else []
         if sidebar:
             badge = {"target": "rail", "count": 0, "dot": False}
             if self.settings["show_rail_badge"]:
                 badge["count"] = sum(group["unread_count"] for group in groups)
                 badge["dot"] = any(self.orchestrator.controls_for_group(group["id"]) for group in groups)
-            self.send_render("ui.set_badge", badge)
-            root = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids, len(templates), self.group_query)
-            self.send_render("ui.render", {"slot": "left_sidebar", "root": root})
+            if badge != self._last_rail_badge:
+                self._last_rail_badge = badge
+                self.send_render("ui.set_badge", badge)
+            if build_sidebar:
+                root = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids, len(templates), self.group_query)
+                self.send_render("ui.render", {"slot": "left_sidebar", "root": root})
+                self.sidebar_dirty = False
+            else:
+                self.sidebar_dirty = True
         if header_visible:
             root = ui.build_main_header(
                 group, topics=topics, topic_states=topic_states,
@@ -2030,7 +2052,12 @@ class AgentGroupPlugin:
             elif event == "app.changed":
                 self.update_app(params["app"])
             elif event == "ui.slot_state":
-                if params["slot"] in ("main_view", "main_header", "header_tools"):
+                if params["slot"] == "left_sidebar":
+                    visible = bool(params["visible"])
+                    self.slot_visibility["left_sidebar"] = visible
+                    if visible and self.sidebar_dirty:
+                        self.needs_render = True
+                elif params["slot"] in ("main_view", "main_header", "header_tools"):
                     slot = params["slot"]
                     self.slot_visibility[slot] = params["visible"]
                     if slot == "main_view":

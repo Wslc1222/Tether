@@ -370,21 +370,29 @@ impl TetherWindow {
             })
         })();
         // 同一页面跨槽位只变布局，不撤销文件授权。待确认时始终呈现原挂载。
-        if self.plugins.flushing {
-            if let Some(mounted) = self.plugins.mounted_web.clone() {
-                mounted.restore(self, cx);
+        let navigation_changed = self
+            .plugins
+            .mounted_web
+            .as_ref()
+            .is_none_or(|m| !m.matches(self));
+        if self.plugins.flushing || self.plugin_webview.borrow().needs_flush(page.as_ref()) {
+            let next = (!self.plugins.flushing).then(|| super::WebNavigation::capture(self));
+            if navigation_changed {
+                if let Some(mounted) = self.plugins.mounted_web.clone() {
+                    mounted.restore(self, cx);
+                }
+            }
+            if next.is_some() {
+                self.flush_before_leaving(next, window, cx);
             }
             return;
         }
-        if self.plugin_webview.borrow().needs_flush(page.as_ref()) {
-            let next = super::WebNavigation::capture(self);
-            if let Some(mounted) = self.plugins.mounted_web.clone() {
-                mounted.restore(self, cx);
-            }
-            self.flush_before_leaving(Some(next), window, cx);
-            return;
+        // 同一页面迁移槽位或标签变化时也要更新草稿恢复点。
+        if page.is_none() {
+            self.plugins.mounted_web = None;
+        } else if navigation_changed {
+            self.plugins.mounted_web = Some(super::WebNavigation::capture(self));
         }
-        self.plugins.mounted_web = page.as_ref().map(|_| super::WebNavigation::capture(self));
         let id = page.as_ref().map(|page| page.id.clone());
         if let Some(generation) = PluginWebViewHost::activate(&self.plugin_webview, page) {
             ensure_gpui_first_responder(window);

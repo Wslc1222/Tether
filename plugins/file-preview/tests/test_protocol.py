@@ -1216,3 +1216,8 @@ class ProtocolTests(unittest.TestCase):
         self.web("save",path=str(path),revision=doc["revision"],content="replace")
         self.assertFalse(self.payload("save.result")["ok"])
         self.assertEqual(path.read_text(),prefix+"末尾")
+
+    def test_manifest_uses_on_demand_activation(self):
+        manifest = Path(__file__).resolve().parents[1] / "plugin.toml"
+        text = manifest.read_text(encoding="utf-8")
+        self.assertIn('activation = "on_demand"', text)

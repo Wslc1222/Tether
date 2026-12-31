@@ -43,6 +43,10 @@ class RPC:
             ready.set()
 
 
+_UNSET = object()
+_PANEL_SLOTS = ("settings_section", "right_panel")
+
+
 class Plugin:
     def __init__(self):
         self.rpc = RPC()
@@ -55,6 +59,10 @@ class Plugin:
         self.paths = {}
         self.revision = 0
         self.focus_events = 0
+        self.visible_slots = set()
+        self.diag_cache = {}
+        self.last_diag_workspace = _UNSET
+        self.diag_dirty = False
         self.turns = {}
         self.jobs = {}
         self.preparing = False
@@ -63,6 +71,10 @@ class Plugin:
     @property
     def workspace(self):
         return self.paths.get(self.workspace_id)
+
+    @property
+    def panel_visible(self):
+        return bool(self.visible_slots)
 
     def render(self):
         root = panel(self.info, self.diag, self.workspace, len(self.turns),
@@ -83,9 +95,33 @@ class Plugin:
             self.jobs[job] = thread
             thread.start()
 
+    def _reset_workspace_diag(self):
+        if not self.diag.get("detecting"):
+            self.diag = {k: self.diag[k] for k in ("available", "check", "app", "model")
+                         if k in self.diag}
+
+    def on_workspace_changed(self):
+        ws = self.workspace
+        cached = self.diag_cache.get(ws)
+        if cached is not None:
+            info, diag = cached
+            self.info = dict(info)
+            self.diag = dict(diag)
+            self.diag_dirty = ws != self.last_diag_workspace
+            self.render()
+            return
+        if self.panel_visible:
+            self.refresh()
+        else:
+            self.diag_dirty = True
+            self._reset_workspace_diag()
+            self.render()
+
     def refresh(self):
         self.revision += 1
         revision, workspace = self.revision, self.workspace
+        self.diag_dirty = False
+        self.last_diag_workspace = workspace
         job = Job(self.settings)
 
         def detect():
@@ -95,6 +131,8 @@ class Plugin:
                     return
                 changed = any(self.info[k] != info[k] for k in ("available", "detected_models"))
                 self.info, self.diag = info, diag
+                if "error" not in diag:
+                    self.diag_cache[workspace] = (dict(info), dict(diag))
                 self.render()
                 if changed:
                     self.rpc.call("core.detect_runners", {}, wait=False)
@@ -111,7 +149,7 @@ class Plugin:
         with self.lock:
             if not self.focus_events and self.workspace_id != focus.get("workspace_id"):
                 self.workspace_id = focus.get("workspace_id")
-                self.refresh()
+                self.on_workspace_changed()
 
     def prepare(self):
         mount = self.diag.get("mount")
@@ -140,7 +178,12 @@ class Plugin:
                 self.preparing = False
                 if self.revision == revision:
                     self.message = notice
-                    self.refresh()
+                    self.diag_cache.pop(workspace, None)
+                    if self.panel_visible:
+                        self.refresh()
+                    else:
+                        self.diag_dirty = True
+                        self.render()
                 else:
                     self.render()
 
@@ -199,19 +242,43 @@ class Plugin:
                 self.launch(Job(self.settings), self.initial_focus)
             elif event == "settings.updated":
                 self.settings = p["settings"]
+                self.diag_cache.clear()
                 self.refresh()
             elif event == "app.focus_changed":
                 self.focus_events += 1
                 if self.workspace_id != p.get("workspace_id"):
                     self.workspace_id = p.get("workspace_id")
                     self.message = ""
-                    self.refresh()
+                    self.on_workspace_changed()
             elif event == "core.workspace_changed":
+                old_ws = self.workspace
                 self.paths = {w["id"]: w["path"] for w in p["workspaces"]}
-                self.refresh()
+                valid = set(self.paths.values()) | {None}
+                self.diag_cache = {k: v for k, v in self.diag_cache.items() if k in valid}
+                new_ws = self.workspace
+                if new_ws != old_ws:
+                    self.diag_cache.pop(old_ws, None)
+                    self.diag_cache.pop(new_ws, None)
+                    if self.panel_visible:
+                        self.refresh()
+                    else:
+                        self.diag_dirty = True
+                        self._reset_workspace_diag()
+            elif event == "ui.slot_state":
+                slot = p.get("slot")
+                if slot in _PANEL_SLOTS:
+                    was_visible = self.panel_visible
+                    if p.get("visible"):
+                        self.visible_slots.add(slot)
+                    else:
+                        self.visible_slots.discard(slot)
+                    if (not was_visible and self.panel_visible
+                            and (self.diag_dirty or self.workspace != self.last_diag_workspace)):
+                        self.refresh()
             elif event == "ui.action":
                 if p["action_id"] == "refresh":
                     self.message = ""
+                    self.diag_cache.pop(self.workspace, None)
                     self.refresh()
                 elif p["action_id"] == "prepare":
                     self.prepare()

@@ -96,7 +96,7 @@ pub enum ControlResponse {
 struct TurnInbox {
     runner_id: String,
     session_id: String,
-    events: mpsc::Sender<PluginTurnEvent>,
+    events: tether_core::runner::RunnerSender<PluginTurnEvent>,
 }
 
 struct Bridge {
@@ -385,7 +385,7 @@ impl AgentRunner for PluginRunner {
     ) -> Result<RunnerOutcome, RunnerError> {
         let request_id = request.request_id.clone();
         let session_id = request.session_id.clone();
-        let (events, inbox) = mpsc::channel();
+        let (events, inbox) = control.event_channel();
         self.bridge
             .turns
             .lock()
@@ -503,10 +503,13 @@ impl AgentRunner for PluginRunner {
                 for approval_id in resolved {
                     approvals.remove(&approval_id);
                 }
-                let event = match inbox.recv_timeout(Duration::from_millis(50)) {
+                let event = match inbox.try_recv() {
                     Ok(event) => event,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        control.wait_for_event(None);
+                        continue;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
                 };
                 let event = match event {
                     PluginTurnEvent::Activity {} => RunnerEvent::Activity,

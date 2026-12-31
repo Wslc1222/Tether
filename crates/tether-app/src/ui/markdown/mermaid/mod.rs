@@ -1,10 +1,18 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    hash::{DefaultHasher, Hash, Hasher},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{component::ActiveTheme, App, SharedString, Window};
 
-use crate::ui::markdown::{
-    rich_block::{RichBlockInput, RichBlockRender, RichBlockRenderer},
-    RenderCache,
+use crate::ui::{
+    markdown::{
+        rich_block::{RichBlockInput, RichBlockRender, RichBlockRenderer},
+        RenderCache,
+    },
+    palette::Palette,
 };
 
 mod layout;
@@ -38,8 +46,15 @@ impl RichBlockRenderer for MermaidRenderer {
             body: window.text_style().font(),
             mono: gpui_kit::font(cx.theme().mono_font_family.clone()),
         };
+        let font_key = SceneFontKey {
+            body: fonts.body.clone(),
+            mono: fonts.mono.clone(),
+            font_size_bits: f32_bits(layout::FONT_SIZE),
+            scale_bits: f32_bits(window.scale_factor()),
+        };
+        let palette_key = ScenePaletteKey::from_palette(input.palette);
         let text_system = window.text_system();
-        let scene = layout::layout(diagram.clone_for_layout(), |line| {
+        let scene = cached_scene(input.code, &diagram, font_key, palette_key, |line| {
             let (text, runs) = fonts.line(line, input.palette);
             if runs.is_empty() {
                 return 0.;
@@ -52,24 +67,250 @@ impl RichBlockRenderer for MermaidRenderer {
         });
         Some(RichBlockRender {
             label: label.into(),
-            body: view::render(scene, fonts, input.palette, input.block_key),
+            body: view::render(&scene, fonts, input.palette, input.block_key),
             extra_actions: vec![],
             source_override: None,
         })
     }
 }
 
+const DIAGRAM_CACHE_CAPACITY: usize = 64;
+const DIAGRAM_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const SCENE_CACHE_CAPACITY: usize = 64;
+const SCENE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SceneFontKey {
+    body: gpui_kit::Font,
+    mono: gpui_kit::Font,
+    font_size_bits: u32,
+    scale_bits: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct ScenePaletteKey {
+    is_dark: bool,
+    colors: [[u32; 4]; 10],
+}
+
+fn f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+fn hsla_bits(color: gpui_kit::Hsla) -> [u32; 4] {
+    [
+        f32_bits(color.h),
+        f32_bits(color.s),
+        f32_bits(color.l),
+        f32_bits(color.a),
+    ]
+}
+
+impl ScenePaletteKey {
+    fn from_palette(palette: Palette) -> Self {
+        Self {
+            is_dark: palette.is_dark,
+            colors: [
+                hsla_bits(palette.md_code),
+                hsla_bits(palette.text_primary),
+                hsla_bits(palette.text_body),
+                hsla_bits(palette.text_secondary),
+                hsla_bits(palette.hairline),
+                hsla_bits(palette.inset_bg),
+                hsla_bits(palette.control_border),
+                hsla_bits(palette.soft_bg),
+                hsla_bits(palette.accent),
+                hsla_bits(palette.canvas_bg),
+            ],
+        }
+    }
+}
+
+struct CachedScene {
+    code_hash: u64,
+    code: SharedString,
+    font_key: SceneFontKey,
+    palette_key: ScenePaletteKey,
+    scene: Arc<layout::Scene>,
+}
+
+fn hash_code(code: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn scene_cache_key(
+    code_hash: u64,
+    font_key: &SceneFontKey,
+    palette_key: &ScenePaletteKey,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    code_hash.hash(&mut hasher);
+    font_key.hash(&mut hasher);
+    palette_key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn estimate_label_bytes(label: &parser::Label) -> usize {
+    label
+        .iter()
+        .map(|line| {
+            std::mem::size_of::<Vec<parser::Span>>()
+                + line
+                    .iter()
+                    .map(|span| std::mem::size_of::<parser::Span>() + span.text.len())
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+fn estimate_diagram_bytes(diagram: &parser::Diagram) -> usize {
+    use parser::{Diagram, Event};
+
+    std::mem::size_of::<Diagram>()
+        + match diagram {
+            Diagram::Graph(_, graph) => {
+                graph
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        std::mem::size_of::<parser::Node>() + estimate_label_bytes(&node.text)
+                    })
+                    .sum::<usize>()
+                    + graph
+                        .edges
+                        .iter()
+                        .map(|edge| {
+                            std::mem::size_of::<parser::Edge>()
+                                + edge.text.as_ref().map_or(0, estimate_label_bytes)
+                        })
+                        .sum::<usize>()
+                    + graph
+                        .groups
+                        .iter()
+                        .map(|group| {
+                            std::mem::size_of::<parser::Group>() + estimate_label_bytes(&group.text)
+                        })
+                        .sum::<usize>()
+                    + graph.ids_bytes()
+            }
+            Diagram::Sequence(sequence) => {
+                sequence
+                    .participants
+                    .iter()
+                    .map(|name| std::mem::size_of::<parser::Label>() + estimate_label_bytes(name))
+                    .sum::<usize>()
+                    + sequence
+                        .events
+                        .iter()
+                        .map(|event| {
+                            std::mem::size_of::<Event>()
+                                + match event {
+                                    Event::Message(edge) => {
+                                        edge.text.as_ref().map_or(0, estimate_label_bytes)
+                                    }
+                                    Event::Note { text, .. }
+                                    | Event::Open(text)
+                                    | Event::Branch(text) => estimate_label_bytes(text),
+                                    Event::End => 0,
+                                }
+                        })
+                        .sum::<usize>()
+                    + sequence.ids_bytes()
+            }
+        }
+}
+
+fn estimate_scene_bytes(scene: &layout::Scene) -> usize {
+    std::mem::size_of::<layout::Scene>()
+        + scene
+            .frames
+            .iter()
+            .map(|frame| {
+                std::mem::size_of::<layout::Frame>() + estimate_label_bytes(&frame.title.lines)
+            })
+            .sum::<usize>()
+        + scene
+            .nodes
+            .iter()
+            .map(|node| {
+                std::mem::size_of::<layout::BoxNode>() + estimate_label_bytes(&node.text.lines)
+            })
+            .sum::<usize>()
+        + scene
+            .connectors
+            .iter()
+            .map(|connector| {
+                std::mem::size_of::<layout::Connector>()
+                    + connector.points.len() * std::mem::size_of::<layout::Point>()
+            })
+            .sum::<usize>()
+        + scene
+            .captions
+            .iter()
+            .map(|caption| {
+                std::mem::size_of::<layout::Caption>() + estimate_label_bytes(&caption.text.lines)
+            })
+            .sum::<usize>()
+}
+
+fn cached_scene(
+    code: &str,
+    diagram: &parser::Diagram,
+    font_key: SceneFontKey,
+    palette_key: ScenePaletteKey,
+    measure: impl Fn(&[parser::Span]) -> f32,
+) -> Arc<layout::Scene> {
+    thread_local! {
+        static CACHE: RefCell<RenderCache<u64, CachedScene>> =
+            RefCell::new(RenderCache::new(SCENE_CACHE_CAPACITY, SCENE_CACHE_BYTES));
+    }
+    let code_hash = hash_code(code);
+    let key = scene_cache_key(code_hash, &font_key, &palette_key);
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(entry) = cache.get_mut(&key) {
+            if entry.code_hash == code_hash
+                && entry.code.as_ref() == code
+                && entry.font_key == font_key
+                && entry.palette_key == palette_key
+            {
+                return Arc::clone(&entry.scene);
+            }
+        }
+        let scene = Arc::new(layout::layout(diagram.clone_for_layout(), measure));
+        let bytes = std::mem::size_of::<CachedScene>() + code.len() + estimate_scene_bytes(&scene);
+        cache.insert(
+            key,
+            CachedScene {
+                code_hash,
+                code: code.into(),
+                font_key,
+                palette_key,
+                scene: Arc::clone(&scene),
+            },
+            bytes,
+        );
+        scene
+    })
+}
+
 fn parsed_diagram(code: &str) -> Option<Rc<parser::Diagram>> {
     thread_local! {
         static CACHE: RefCell<RenderCache<SharedString, Option<Rc<parser::Diagram>>>> =
-            RefCell::new(RenderCache::new(64, 2 * 1024 * 1024));
+            RefCell::new(RenderCache::new(DIAGRAM_CACHE_CAPACITY, DIAGRAM_CACHE_BYTES));
     }
     CACHE.with_borrow_mut(|cache| {
         if let Some(diagram) = cache.get_mut(code) {
             return diagram.clone();
         }
         let diagram = parser::parse(code).map(Rc::new);
-        cache.insert(code.into(), diagram.clone(), code.len());
+        let bytes = code.len() + diagram.as_deref().map_or(0, estimate_diagram_bytes);
+        cache.insert(code.into(), diagram.clone(), bytes);
         diagram
     })
 }

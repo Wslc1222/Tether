@@ -447,6 +447,9 @@ class TaskBoardPlugin:
         self.main_view_visible = False
         self.main_slot_visible = None
         self.main_view_dirty = True
+        self.left_sidebar_visible = True
+        self.left_sidebar_dirty = False
+        self._last_rail_badge: int | None = None
 
         self.view_mode: str = "kanban"
         self.view_mode_override: bool = False
@@ -1872,7 +1875,9 @@ class TaskBoardPlugin:
 
     def _render_rail_badge(self) -> None:
         count = self.store.unread_count if self.settings.get("show_rail_badge", True) else 0
-        self.notify("ui.set_badge", target="rail", count=count)
+        if count != self._last_rail_badge:
+            self._last_rail_badge = count
+            self.notify("ui.set_badge", target="rail", count=count)
 
     def _sync_view_context(self) -> None:
         # 筛选暂时隐藏选中项时只切换上报的上下文，不改变列表的选中状态。
@@ -1897,10 +1902,25 @@ class TaskBoardPlugin:
     def render_all(self) -> None:
         self._sync_view_context()
         self._render_rail_badge()
-        self.notify("ui.render", slot="left_sidebar", root=self.build_left_sidebar())
+        if self.left_sidebar_visible:
+            self._render_left_sidebar()
+        else:
+            self.left_sidebar_dirty = True
         self.main_view_dirty = True
         if self.main_view_visible:
             self._render_main_view()
+
+    def _render_left_sidebar(self) -> None:
+        self.notify("ui.render", slot="left_sidebar", root=self.build_left_sidebar())
+        self.left_sidebar_dirty = False
+
+    def _set_left_sidebar_visible(self, visible: bool) -> None:
+        became_visible = visible and not self.left_sidebar_visible
+        self.left_sidebar_visible = visible
+        if not visible:
+            self.left_sidebar_dirty = True
+        elif became_visible and self.left_sidebar_dirty:
+            self._render_left_sidebar()
 
     def _render_main_view(self) -> None:
         self.notify("ui.render", slot="main_view", root=self.build_main_view())
@@ -1971,9 +1991,12 @@ class TaskBoardPlugin:
             return True
 
         if event == "ui.slot_state":
-            if params.get("slot") == "main_view":
+            slot = params.get("slot")
+            if slot == "main_view":
                 self.main_slot_visible = bool(params.get("visible"))
                 self._set_main_view_visible(self.main_slot_visible)
+            elif slot == "left_sidebar":
+                self._set_left_sidebar_visible(bool(params.get("visible")))
             return True
 
         if event == "settings.updated":
@@ -2015,7 +2038,13 @@ class TaskBoardPlugin:
                 badge_changed or (workspace_changed and not task.get("workspace_id"))
                 for task in linked_tasks
             ):
-                self.render_all()
+                if not self.main_view_visible and not self.left_sidebar_visible:
+                    self._sync_view_context()
+                    self._render_rail_badge()
+                    self.left_sidebar_dirty = True
+                    self.main_view_dirty = True
+                else:
+                    self.render_all()
             elif workspace_changed and linked_tasks:
                 self._sync_view_context()
             return True

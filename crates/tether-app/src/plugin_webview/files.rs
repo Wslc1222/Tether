@@ -1,8 +1,9 @@
 //! 保留打开的文件描述符，授权后不再通过路径重新打开文件。
 use super::*;
+use objc2_foundation::NSOperationQueue;
 use std::{
     ops::Range,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     sync::{mpsc, Mutex},
 };
 
@@ -15,7 +16,8 @@ pub(super) const FILE_CSP: &str =
 pub(super) struct Grant {
     plugin: String,
     route: String,
-    file: Rc<fs::File>,
+    file: Arc<fs::File>,
+    lease: Arc<()>,
     mime: &'static str,
     size: u64,
     html: Option<HtmlPreview>,
@@ -24,7 +26,7 @@ pub(super) struct Grant {
 
 struct HtmlPreview {
     base: Option<PathBuf>,
-    draft: Option<Rc<str>>,
+    draft: Option<Arc<str>>,
 }
 
 impl Grant {
@@ -70,7 +72,7 @@ impl PluginWebViewHost {
             Some(HtmlPreview {
                 // 上游已按规范路径判定工作区。文档所在目录是工作区的子集。
                 base: path.parent().filter(|_| workspace).map(Path::to_owned),
-                draft: draft.map(Rc::from),
+                draft: draft.map(Arc::from),
             }),
             scope,
         )
@@ -119,16 +121,21 @@ impl PluginWebViewHost {
             .map_or(meta.len(), |s| s.len() as u64);
         let url = format!("{SCHEME}://{plugin}{route}");
         let entries = &mut self.files;
+        let previous = entries.len();
         entries.retain(Grant::live);
         if entries.iter().filter(|g| g.plugin == plugin).count() >= MAX_GRANTS {
             if let Some(i) = entries.iter().position(|g| g.plugin == plugin) {
                 entries.remove(i);
             }
         }
+        if entries.len() != previous {
+            self.pdf_cache.lock().unwrap().prune();
+        }
         entries.push_back(Grant {
             plugin: plugin.into(),
             route,
-            file: Rc::new(file),
+            file: Arc::new(file),
+            lease: Arc::new(()),
             mime,
             size,
             html,
@@ -142,6 +149,7 @@ impl PluginWebViewHost {
             g.plugin != plugin
                 || url.is_some_and(|url| url != format!("{SCHEME}://{plugin}{}", g.route))
         });
+        self.pdf_cache.lock().unwrap().prune();
     }
 
     pub(super) fn html_document(&self, plugin: &str, route: &str) -> bool {
@@ -166,9 +174,9 @@ impl PluginWebViewHost {
             region: 0..grant.size,
             content_range: None,
             mime: grant.mime,
-            file: Rc::downgrade(&grant.file),
+            file: grant.file.clone(),
+            lease: Arc::downgrade(&grant.lease),
             scope: grant.scope.clone(),
-            asset: None,
             draft: None,
             header: Vec::new(),
             csp: None,
@@ -208,7 +216,7 @@ impl PluginWebViewHost {
             let file = fs::File::open(path).map_err(|_| 404)?;
             response.region.end = file.metadata().map_err(|_| 404)?.len();
             response.mime = mime;
-            response.asset = Some(file);
+            response.file = Arc::new(file);
         }
         Ok(response)
     }
@@ -241,9 +249,9 @@ impl PluginWebViewHost {
             region,
             content_range,
             mime: grant.mime,
-            file: Rc::downgrade(&grant.file),
+            file: grant.file.clone(),
+            lease: Arc::downgrade(&grant.lease),
             scope: grant.scope.clone(),
-            asset: None,
             draft: None,
             header: Vec::new(),
             csp: None,
@@ -278,20 +286,75 @@ pub(super) struct FileResponse {
     pub region: Range<u64>,
     pub content_range: Option<String>,
     pub mime: &'static str,
-    pub(super) file: Weak<fs::File>,
+    file: Arc<fs::File>,
+    lease: std::sync::Weak<()>,
     scope: Scope,
-    asset: Option<fs::File>,
-    draft: Option<Rc<str>>,
+    draft: Option<Arc<str>>,
     header: Vec<u8>,
     pub csp: Option<String>,
 }
 
+// NSOperationQueue 拷贝 block，闭包只捕获 Send 数据；每次提交最多执行一次。
+pub(super) fn enqueue(queue: &NSOperationQueue, job: impl FnOnce() + Send + 'static) {
+    let pending = Mutex::new(Some(job));
+    let block = RcBlock::new(move || {
+        let job = pending.lock().unwrap().take();
+        if let Some(job) = job {
+            job();
+        }
+    });
+    // SAFETY: Mutex 保护一次性的 Send 闭包，符合 addOperationWithBlock 的跨线程要求。
+    unsafe { queue.addOperationWithBlock(&block) };
+}
+
+static READ_QUEUE: LazyLock<Retained<NSOperationQueue>> = LazyLock::new(|| {
+    let queue = NSOperationQueue::new();
+    queue.setMaxConcurrentOperationCount(2);
+    queue
+});
+
 impl FileResponse {
-    pub fn chunk(&self, position: u64) -> std::io::Result<Vec<u8>> {
-        if self.scope.as_ref().is_some_and(|s| s.strong_count() == 0) {
+    fn live(&self) -> bool {
+        self.lease.strong_count() != 0 && self.scope.as_ref().is_none_or(|s| s.strong_count() != 0)
+    }
+
+    pub(super) fn read_next(mut self, delivery: Delivery) {
+        enqueue(&READ_QUEUE, move || {
+            if delivery.cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let chunk = self.chunk(self.region.start);
+            delivery.complete(move |delivery, delegate, task| {
+                // SAFETY: complete 在主队列重新取得未取消的 WebKit 任务。
+                unsafe {
+                    if let Some(bytes) = chunk.ok().filter(|_| self.live()) {
+                        self.region.start += bytes.len() as u64;
+                        task.didReceiveData(&NSData::from_vec(bytes));
+                        if delivery.cancelled.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if !self.region.is_empty() {
+                            self.read_next(delivery);
+                            return;
+                        }
+                        task.didFinish();
+                    } else {
+                        task.didFailWithError(&NSError::errorWithDomain_code_userInfo(
+                            &NSString::from_str("NSURLErrorDomain"),
+                            -1100,
+                            None,
+                        ));
+                    }
+                }
+                delegate.ivars().tasks.borrow_mut().remove(&delivery.key);
+            });
+        });
+    }
+
+    fn chunk(&self, position: u64) -> std::io::Result<Vec<u8>> {
+        if !self.live() {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        let file = self.file.upgrade().ok_or(std::io::ErrorKind::NotFound)?;
         let length = (self.region.end - position).min(256 * 1024) as usize;
         if position < self.header.len() as u64 {
             return Ok(self.header[position as usize..].to_vec());
@@ -302,10 +365,7 @@ impl FileResponse {
             return Ok(draft.as_bytes()[start..start + length].to_vec());
         }
         let mut bytes = vec![0; length];
-        self.asset
-            .as_ref()
-            .unwrap_or(&file)
-            .read_exact_at(&mut bytes, offset)?;
+        self.file.read_exact_at(&mut bytes, offset)?;
         Ok(bytes)
     }
 }
@@ -386,6 +446,93 @@ static PDF_QUEUE: LazyLock<mpsc::SyncSender<PdfJob>> = LazyLock::new(|| {
     send
 });
 
+const PDF_EDGE: usize = 2048;
+const PDF_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const PDF_CACHE_PAGES: usize = 4;
+
+#[derive(PartialEq, Eq)]
+struct PdfKey {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    page: usize,
+    edge: usize,
+}
+
+impl PdfKey {
+    fn new(file: &fs::File, page: usize) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            page,
+            edge: PDF_EDGE,
+        })
+    }
+}
+
+struct CachedPage {
+    key: PdfKey,
+    lease: std::sync::Weak<()>,
+    scope: Scope,
+    count: usize,
+    png: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct PdfCache(VecDeque<CachedPage>);
+
+impl PdfCache {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn prune(&mut self) {
+        self.0.retain(|entry| {
+            entry.lease.strong_count() != 0
+                && entry.scope.as_ref().is_none_or(|s| s.strong_count() != 0)
+        });
+    }
+
+    fn get(&mut self, source: &FileResponse, key: &PdfKey) -> Option<(usize, Arc<Vec<u8>>)> {
+        self.prune();
+        let index = self
+            .0
+            .iter()
+            .position(|entry| entry.lease.ptr_eq(&source.lease) && entry.key == *key)?;
+        let entry = self.0.remove(index)?;
+        let result = (entry.count, entry.png.clone());
+        self.0.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, source: &FileResponse, key: PdfKey, count: usize, png: Vec<u8>) {
+        if !source.live() || png.len() > PDF_CACHE_BYTES {
+            return;
+        }
+        self.prune();
+        self.0
+            .retain(|entry| !entry.lease.ptr_eq(&source.lease) || entry.key != key);
+        self.0.push_back(CachedPage {
+            key,
+            lease: source.lease.clone(),
+            scope: source.scope.clone(),
+            count,
+            png: Arc::new(png),
+        });
+        while self.0.len() > PDF_CACHE_PAGES
+            || self.0.iter().map(|entry| entry.png.len()).sum::<usize>() > PDF_CACHE_BYTES
+        {
+            self.0.pop_front();
+        }
+    }
+}
+
 #[derive(Default)]
 struct PdfPage {
     count: usize,
@@ -446,10 +593,10 @@ fn draw_pdf_page(page: &objc2_core_graphics::CGPDFPage) -> Option<Vec<u8>> {
     if CGPDFPage::rotation_angle(Some(page)) % 180 != 0 {
         std::mem::swap(&mut size.width, &mut size.height);
     }
-    let scale = 2048. / size.width.max(size.height);
+    let scale = PDF_EDGE as f64 / size.width.max(size.height);
     let width = (size.width * scale).round() as usize;
     let height = (size.height * scale).round() as usize;
-    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+    if !(1..=PDF_EDGE).contains(&width) || !(1..=PDF_EDGE).contains(&height) {
         return None;
     }
     let space = CGColorSpace::with_name(Some(unsafe { objc2_core_graphics::kCGColorSpaceSRGB }))?;
@@ -482,93 +629,213 @@ impl Delegate {
     pub(super) fn start_pdf(
         &self,
         task: &ProtocolObject<dyn WKURLSchemeTask>,
-        key: usize,
-        cancelled: Arc<AtomicBool>,
-        url: &NSURL,
-        response: &FileResponse,
+        delivery: Delivery,
+        source: FileResponse,
         page: usize,
     ) {
-        let scope = response.scope.clone();
-        let source = response.file.clone();
-        let file = source.upgrade().and_then(|f| f.try_clone().ok());
-        let (send, recv) = mpsc::channel();
-        // 队列满时丢弃本次发送端，由下面的回执逻辑返回可重试的错误。
-        let _ = PDF_QUEUE.try_send(PdfJob {
+        let Some(host) = self.ivars().host.upgrade() else {
+            return;
+        };
+        let cache = host.borrow().pdf_cache.clone();
+        let key = delivery.key;
+        let cancelled = delivery.cancelled.clone();
+        let queued = PDF_QUEUE.try_send(PdfJob {
             cancelled: cancelled.clone(),
             draw: Box::new(move || {
-                let result = objc2::rc::autoreleasepool(|_| file.and_then(|f| pdf_page(f, page)));
-                let _ = send.send(result);
+                let result = objc2::rc::autoreleasepool(|_| {
+                    if !source.live() {
+                        return None;
+                    }
+                    let key = PdfKey::new(&source.file, page)?;
+                    let hit = cache.lock().unwrap().get(&source, &key);
+                    if let Some((count, png)) = hit {
+                        return Some(PdfPage {
+                            count,
+                            png: Some((*png).clone()),
+                        });
+                    }
+                    let result = pdf_page(source.file.try_clone().ok()?, page)?;
+                    if let Some(png) = &result.png {
+                        if !delivery.cancelled.load(Ordering::Relaxed) {
+                            let copy = png.clone();
+                            cache
+                                .lock()
+                                .unwrap()
+                                .insert(&source, key, result.count, copy);
+                        }
+                    }
+                    Some(result)
+                });
+                delivery.complete(move |delivery, delegate, task| {
+                    let page = result.filter(|_| source.live()).unwrap_or_default();
+                    delegate.finish_pdf(
+                        task,
+                        delivery.key,
+                        &delivery.cancelled,
+                        Some(&source),
+                        page,
+                    );
+                });
             }),
         });
-        let task = objc2::Message::retain(task);
-        let delegate = objc2::Message::retain(self);
-        let url = objc2::Message::retain(url);
-        // SAFETY: WebKit 的回执只在 AppKit 主循环发送，取消和撤销均停止交付。
-        unsafe {
-            let tick = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
-                if cancelled.load(Ordering::Relaxed) {
-                    timer.as_ref().invalidate();
-                    return;
-                }
-                let result = match recv.try_recv() {
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                    Ok(Some(result))
-                        if source.upgrade().is_some()
-                            && scope.as_ref().is_none_or(|s| s.strong_count() > 0) =>
-                    {
-                        Some(result)
-                    }
-                    _ => None,
-                };
-                timer.as_ref().invalidate();
-                let PdfPage { count, png } = result.unwrap_or_default();
-                let status = if png.is_some() { 200 } else { 422 };
-                let headers = NSDictionary::from_slices(
-                    &[
-                        &*NSString::from_str("Content-Type"),
-                        &*NSString::from_str("X-PDF-Pages"),
-                        &*NSString::from_str("Content-Security-Policy"),
-                        &*NSString::from_str("Cache-Control"),
-                    ],
-                    &[
-                        &*NSString::from_str("image/png"),
-                        &*NSString::from_str(&count.to_string()),
-                        &*NSString::from_str(FILE_CSP),
-                        &*NSString::from_str("no-store"),
-                    ],
-                );
-                if let Some(response) =
-                    NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
-                        NSHTTPURLResponse::alloc(),
-                        &url,
-                        status,
-                        Some(&NSString::from_str("HTTP/1.1")),
-                        Some(&headers),
-                    )
-                {
-                    task.didReceiveResponse(&response);
-                    if let Some(bytes) = png.filter(|_| !cancelled.load(Ordering::Relaxed)) {
-                        task.didReceiveData(&NSData::from_vec(bytes));
-                    }
-                    if !cancelled.load(Ordering::Relaxed) {
-                        task.didFinish();
-                    }
-                } else {
-                    task.didFailWithError(&NSError::errorWithDomain_code_userInfo(
-                        &NSString::from_str("NSURLErrorDomain"),
-                        -1011,
-                        None,
-                    ));
-                }
-                delegate.ivars().tasks.borrow_mut().remove(&key);
-            });
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.01, true, &tick);
+        if queued.is_err() {
+            // 队列已满，沿用原有的 422 响应，避免阻塞主线程。
+            self.finish_pdf(task, key, &cancelled, None, PdfPage::default());
         }
+    }
+
+    fn finish_pdf(
+        &self,
+        task: &ProtocolObject<dyn WKURLSchemeTask>,
+        key: usize,
+        cancelled: &AtomicBool,
+        source: Option<&FileResponse>,
+        page: PdfPage,
+    ) {
+        let PdfPage { count, png } = page;
+        // SAFETY: 只在 WebKit 的主线程回调或主队列完成回调中交付。
+        unsafe {
+            let url = task.request().URL().expect("启动时已校验 URL");
+            let status = if png.is_some() { 200 } else { 422 };
+            let headers = NSDictionary::from_slices(
+                &[
+                    &*NSString::from_str("Content-Type"),
+                    &*NSString::from_str("X-PDF-Pages"),
+                    &*NSString::from_str("Content-Security-Policy"),
+                    &*NSString::from_str("Cache-Control"),
+                ],
+                &[
+                    &*NSString::from_str("image/png"),
+                    &*NSString::from_str(&count.to_string()),
+                    &*NSString::from_str(FILE_CSP),
+                    &*NSString::from_str("no-store"),
+                ],
+            );
+            if let Some(response) =
+                NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                    NSHTTPURLResponse::alloc(),
+                    &url,
+                    status,
+                    Some(&NSString::from_str("HTTP/1.1")),
+                    Some(&headers),
+                )
+            {
+                task.didReceiveResponse(&response);
+                if let Some(bytes) = png.filter(|_| {
+                    !cancelled.load(Ordering::Relaxed) && source.is_some_and(FileResponse::live)
+                }) {
+                    task.didReceiveData(&NSData::from_vec(bytes));
+                }
+                if !cancelled.load(Ordering::Relaxed) {
+                    task.didFinish();
+                }
+            } else {
+                task.didFailWithError(&NSError::errorWithDomain_code_userInfo(
+                    &NSString::from_str("NSURLErrorDomain"),
+                    -1011,
+                    None,
+                ));
+            }
+        }
+        self.ivars().tasks.borrow_mut().remove(&key);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_range_chunks_are_ordered_and_revocation_invalidates_pending_bytes() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("movie.mov");
+        let bytes: Vec<u8> = (0..600_000).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &bytes).unwrap();
+        let mut host = PluginWebViewHost::default();
+        let grant = host.grant_file("preview", &path).unwrap();
+        let url = grant["url"].as_str().unwrap();
+        let route = url.strip_prefix("tether-plugin://preview").unwrap();
+        let stream = host
+            .file_response("preview", route, Some("bytes=17-550000"))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        enqueue(&READ_QUEUE, move || {
+            let mut output = Vec::new();
+            let mut lengths = Vec::new();
+            while stream.region.start + (output.len() as u64) < stream.region.end {
+                let chunk = stream
+                    .chunk(stream.region.start + output.len() as u64)
+                    .unwrap();
+                lengths.push(chunk.len());
+                output.extend(chunk);
+            }
+            let _ = tx.send((stream, output, lengths, std::thread::current().id()));
+        });
+        let (stream, output, lengths, reader) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(reader, std::thread::current().id());
+        assert_eq!(output, bytes[17..=550_000]);
+        assert_eq!(lengths, [262144, 262144, 25696]);
+        assert!(stream.live());
+        host.revoke_files("preview", Some(url));
+        assert!(!stream.live());
+        assert!(stream.chunk(17).is_err());
+    }
+
+    #[test]
+    fn pdf_cache_bounds_lru_and_respects_version_and_grants() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("preview.pdf");
+        fs::write(&path, b"initial").unwrap();
+        let mut host = PluginWebViewHost::default();
+        let grant = host.grant_file("preview", &path).unwrap();
+        let url = grant["url"].as_str().unwrap();
+        let stream = host
+            .file_response(
+                "preview",
+                url.trim_start_matches("tether-plugin://preview"),
+                None,
+            )
+            .unwrap();
+        let other = host.grant_file("preview", &path).unwrap();
+        let other = host
+            .file_response(
+                "preview",
+                other["url"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("tether-plugin://preview"),
+                None,
+            )
+            .unwrap();
+        let key = |page| PdfKey::new(&stream.file, page).unwrap();
+        {
+            let mut cache = host.pdf_cache.lock().unwrap();
+            for number in 1..=4 {
+                cache.insert(&stream, key(number), 8, vec![number as u8]);
+            }
+            assert_eq!(cache.get(&stream, &key(1)).unwrap().0, 8);
+            cache.insert(&stream, key(5), 8, vec![5]);
+            assert!(cache.get(&stream, &key(2)).is_none());
+            assert_eq!(cache.get(&stream, &key(1)).unwrap().1.as_slice(), [1]);
+            assert!(cache.get(&other, &key(1)).is_none());
+            let mut smaller = key(1);
+            smaller.edge /= 2;
+            assert!(cache.get(&stream, &smaller).is_none());
+            fs::write(&path, b"revised version").unwrap();
+            assert!(cache.get(&stream, &key(1)).is_none());
+            cache.insert(&stream, key(6), 8, vec![0; PDF_CACHE_BYTES]);
+            assert_eq!(cache.0.len(), 1);
+            cache.insert(&stream, key(7), 8, vec![0; PDF_CACHE_BYTES + 1]);
+            assert!(cache.get(&stream, &key(7)).is_none());
+            assert!(cache.get(&stream, &key(6)).is_some());
+        }
+        host.revoke_files("preview", Some(url));
+        let mut cache = host.pdf_cache.lock().unwrap();
+        assert!(cache.0.is_empty());
+        cache.insert(&stream, key(1), 8, vec![1]);
+        assert!(cache.0.is_empty(), "撤销授权后返回的绘制结果不可重新入缓存");
+    }
+
     #[test]
     fn absent_pdf_page_is_distinct_from_bad_page() {
         use super::page_number;

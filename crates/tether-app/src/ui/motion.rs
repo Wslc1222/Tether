@@ -330,8 +330,8 @@ pub(super) fn apply_preference(reduced: bool, cx: &mut App) {
         for clock in cx
             .default_global::<WindowLoopClocks>()
             .0
-            .drain()
-            .filter_map(|(_, clock)| clock.upgrade())
+            .values()
+            .filter_map(Weak::upgrade)
         {
             clock.cancel();
         }
@@ -511,43 +511,44 @@ impl Global for WindowLoopClocks {}
 pub(super) struct LoopClock {
     start: Instant,
     sample: Cell<Duration>,
-    needed: Cell<bool>,
-    last_refresh: Cell<Option<Instant>>,
+    visible: RefCell<HashMap<EntityId, WeakEntity<LoopView>>>,
+    thumbnail: Cell<bool>,
     pending: RefCell<Option<Task<()>>>,
     #[cfg(test)]
     refreshes: Cell<usize>,
 }
 
 impl LoopClock {
-    pub fn begin_frame(window: &mut Window, cx: &mut App) -> Option<Rc<Self>> {
-        if cx.reduce_motion() {
-            return None;
-        }
-        let now = cx.background_executor().now();
-        let clock = window
-            .use_keyed_state("window-loop-clock", cx, |_, _| {
-                Rc::new(Self {
-                    start: now,
-                    sample: Cell::default(),
-                    needed: Cell::default(),
-                    last_refresh: Cell::default(),
-                    pending: RefCell::default(),
-                    #[cfg(test)]
-                    refreshes: Cell::default(),
-                })
-            })
-            .read(cx)
-            .clone();
+    pub fn install<T: 'static>(window: &mut Window, cx: &mut Context<T>) {
+        let clock = Rc::new(Self {
+            start: cx.background_executor().now(),
+            sample: Cell::default(),
+            visible: RefCell::default(),
+            thumbnail: Cell::default(),
+            pending: RefCell::default(),
+            #[cfg(test)]
+            refreshes: Cell::default(),
+        });
         let clocks = &mut cx.default_global::<WindowLoopClocks>().0;
         clocks.retain(|_, clock| clock.strong_count() > 0);
         clocks.insert(window.window_handle().window_id(), Rc::downgrade(&clock));
-        clock.needed.set(false);
-        let elapsed = now.saturating_duration_since(clock.start);
-        let since_tick = elapsed.as_nanos() % LOOP_INTERVAL.as_nanos();
-        clock
-            .sample
-            .set(elapsed - Duration::from_nanos(since_tick as u64));
-        Some(clock)
+        let activation = clock.clone();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            activation.cancel();
+            activation.schedule(window, cx);
+        })
+        .detach();
+        window
+            .observe_window_visibility(move |_, window, cx| {
+                clock.cancel();
+                clock.schedule(window, cx);
+            })
+            .detach();
+    }
+
+    #[cfg(test)]
+    pub fn ticks(window: &Window, cx: &App) -> usize {
+        Self::current(window, cx).unwrap().refreshes.get()
     }
 
     fn current(window: &Window, cx: &App) -> Option<Rc<Self>> {
@@ -560,80 +561,140 @@ impl LoopClock {
             .upgrade()
     }
 
-    pub fn register(window: &Window, cx: &App) -> bool {
+    pub fn register_thumbnail(window: &Window, cx: &App) -> bool {
         let Some(clock) = Self::current(window, cx) else {
             return false;
         };
-        clock.needed.set(true);
+        clock.thumbnail.set(true);
+        clock.schedule(window, cx);
         true
     }
 
     fn cancel(&self) {
         self.pending.borrow_mut().take();
-        self.last_refresh.set(None);
     }
 
-    pub fn finish_frame(self: &Rc<Self>, window: &Window, cx: &App) {
-        if !self.needed.get() || cx.reduce_motion() {
+    fn remove(&self, id: EntityId) {
+        self.visible.borrow_mut().remove(&id);
+        if self.visible.borrow().is_empty() && !self.thumbnail.get() {
             self.cancel();
-        } else if self.pending.borrow().is_none() {
-            let now = cx.background_executor().now();
-            let delay = self.last_refresh.get().map_or(LOOP_INTERVAL, |last| {
-                LOOP_INTERVAL.saturating_sub(now.saturating_duration_since(last))
-            });
-            let clock = Rc::downgrade(self);
-            let timer = cx.background_executor().timer(delay);
-            *self.pending.borrow_mut() = Some(window.spawn(cx, async move |cx| {
-                timer.await;
-                let Some(clock) = clock.upgrade() else { return };
-                let _ = cx.update(|window, cx| {
-                    // 把任务保留到本次刷新完成，下一帧才允许安排后续 tick。
-                    let _completed = clock.pending.borrow_mut().take();
-                    if clock.needed.get() && !cx.reduce_motion() {
-                        clock.last_refresh.set(Some(cx.background_executor().now()));
-                        #[cfg(test)]
-                        clock.refreshes.set(clock.refreshes.get() + 1);
-                        window.refresh();
-                    }
-                });
-            }));
         }
     }
+
+    fn schedule(self: &Rc<Self>, window: &Window, cx: &App) {
+        if self.pending.borrow().is_some()
+            || !window.is_visible()
+            || cx.reduce_motion()
+            || (self.visible.borrow().is_empty() && !self.thumbnail.get())
+        {
+            return;
+        }
+        let delay = if window.is_window_active() {
+            LOOP_INTERVAL
+        } else {
+            Duration::from_millis(250)
+        };
+        let clock = Rc::downgrade(self);
+        let timer = cx.background_executor().timer(delay);
+        *self.pending.borrow_mut() = Some(window.spawn(cx, async move |cx| {
+            timer.await;
+            let Some(clock) = clock.upgrade() else { return };
+            let _ = cx.update(|window, cx| {
+                let _completed = clock.pending.borrow_mut().take();
+                if !window.is_visible() || cx.reduce_motion() {
+                    return;
+                }
+                clock.sample.set(
+                    cx.background_executor()
+                        .now()
+                        .saturating_duration_since(clock.start),
+                );
+                #[cfg(test)]
+                clock.refreshes.set(clock.refreshes.get() + 1);
+                if clock.thumbnail.replace(false) {
+                    // 缩略图在画布预绘制时重新登记，仅这一帧需要刷新窗口。
+                    window.refresh();
+                } else {
+                    clock.visible.borrow_mut().retain(|id, view| {
+                        if view.upgrade().is_none() {
+                            return false;
+                        }
+                        cx.notify(*id);
+                        true
+                    });
+                }
+                clock.schedule(window, cx);
+            });
+        }));
+    }
 }
+
+type DrawLoop = Box<dyn Fn(f32) -> AnyElement>;
 
 #[derive(IntoElement)]
-struct LoopAnimation<F: FnOnce(f32) -> AnyElement + 'static> {
-    restart: Option<ElementId>,
+struct LoopAnimation {
+    key: ElementId,
     duration: Duration,
-    render: F,
+    draw: DrawLoop,
 }
 
-impl<F> RenderOnce for LoopAnimation<F>
-where
-    F: FnOnce(f32) -> AnyElement + 'static,
-{
+impl RenderOnce for LoopAnimation {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let clock = LoopClock::current(window, cx);
-        let phase = clock.as_ref().map_or(0., |clock| {
-            let sample = clock.sample.get();
-            let elapsed = if let Some(id) = self.restart {
-                let start = window.use_keyed_state(id, cx, |_, _| sample);
-                sample.saturating_sub(*start.read(cx))
-            } else {
-                sample
-            };
-            (elapsed.as_nanos() % self.duration.as_nanos()) as f32 / self.duration.as_nanos() as f32
-        });
+        let Some(clock) = LoopClock::current(window, cx) else {
+            return (self.draw)(0.);
+        };
+        // use_keyed_state 会自动观察子实体并通知父视图。这里只保留身份，不转发通知。
+        window.with_global_id(self.key, |id, window| {
+            window.with_element_state(id, |previous: Option<Entity<LoopView>>, _| {
+                let view = if let Some(view) = previous {
+                    view.update(cx, |view, _| {
+                        view.draw = self.draw;
+                        view.duration = self.duration;
+                    });
+                    view
+                } else {
+                    cx.new(|cx| LoopView {
+                        id: cx.entity_id(),
+                        clock,
+                        duration: self.duration,
+                        draw: self.draw,
+                    })
+                };
+                (view.clone().into_any_element(), view)
+            })
+        })
+    }
+}
+
+struct LoopView {
+    id: EntityId,
+    clock: Rc<LoopClock>,
+    duration: Duration,
+    draw: DrawLoop,
+}
+
+impl Drop for LoopView {
+    fn drop(&mut self) {
+        self.clock.remove(self.id);
+    }
+}
+
+impl Render for LoopView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let phase = (self.clock.sample.get().as_nanos() % self.duration.as_nanos()) as f32
+            / self.duration.as_nanos() as f32;
         LoopElement {
-            child: (self.render)(phase),
-            clock,
+            child: (self.draw)(phase),
+            clock: self.clock.clone(),
+            view: cx.weak_entity(),
         }
     }
 }
 
 struct LoopElement {
     child: AnyElement,
-    clock: Option<Rc<LoopClock>>,
+    clock: Rc<LoopClock>,
+    view: WeakEntity<LoopView>,
 }
 
 impl Element for LoopElement {
@@ -667,10 +728,15 @@ impl Element for LoopElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(clock) = &self.clock {
-            if window.content_mask().bounds.intersects(&bounds) && !bounds.is_empty() {
-                clock.needed.set(true);
-            }
+        let id = self.view.entity_id();
+        if window.content_mask().bounds.intersects(&bounds) && !bounds.is_empty() {
+            self.clock
+                .visible
+                .borrow_mut()
+                .insert(id, self.view.clone());
+            self.clock.schedule(window, cx);
+        } else {
+            self.clock.remove(id);
         }
         self.child.prepaint(window, cx);
     }
@@ -690,24 +756,28 @@ impl Element for LoopElement {
 }
 
 pub(super) fn looping(
-    restart: Option<ElementId>,
+    key: impl Into<ElementId>,
     duration: Duration,
-    render: impl FnOnce(f32) -> AnyElement + 'static,
+    render: impl Fn(f32) -> AnyElement + 'static,
 ) -> AnyElement {
     LoopAnimation {
-        restart,
+        key: key.into(),
         duration,
-        render,
+        draw: Box::new(render),
     }
     .into_any_element()
 }
 
-pub(super) fn pulse(el: Div, cx: &App) -> AnyElement {
+pub(super) fn pulse(
+    key: impl Into<ElementId>,
+    el: impl Fn() -> Div + 'static,
+    cx: &App,
+) -> AnyElement {
     if cx.reduce_motion() {
-        el.into_any_element()
+        el().into_any_element()
     } else {
-        looping(None, Duration::from_millis(1800), move |phase| {
-            el.opacity(0.58 + 0.42 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()))
+        looping(key, Duration::from_millis(1800), move |phase| {
+            el().opacity(0.58 + 0.42 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()))
                 .into_any_element()
         })
     }
@@ -872,6 +942,7 @@ pub(super) fn interactive_surface(
 }
 
 pub(super) fn shimmer_text(
+    key: impl Into<ElementId>,
     value: SharedString,
     style: StyleRefinement,
     color: Hsla,
@@ -882,7 +953,7 @@ pub(super) fn shimmer_text(
     }
     let highlight = color.blend(Palette::current(cx).text_primary.opacity(0.52));
     let length = value.chars().count() as f32;
-    looping(None, Duration::from_millis(1700), move |progress| {
+    looping(key, Duration::from_millis(1700), move |progress| {
         let center = progress * (length + 4.) - 2.;
         let marks: Vec<_> = value
             .char_indices()
@@ -903,7 +974,7 @@ pub(super) fn shimmer_text(
         div()
             .refine_style(&style)
             .test_text(value.clone())
-            .child(StyledText::new(value).with_highlights(marks))
+            .child(StyledText::new(value.clone()).with_highlights(marks))
             .into_any_element()
     })
 }
@@ -963,128 +1034,137 @@ pub(super) fn quiet_button(
 }
 
 pub(super) fn running_dot(color: Hsla, cx: &App) -> AnyElement {
-    let dot = h_flex()
+    pulse("running-dot", move || halo_dot(color), cx)
+}
+
+pub(super) fn halo_dot(color: Hsla) -> Div {
+    h_flex()
         .size(px(13.))
         .flex_shrink_0()
         .justify_center()
         .rounded_full()
         .bg(color.opacity(0.20))
-        .child(super::status_dot(color));
-
-    pulse(dot, cx)
+        .child(super::status_dot(color))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, time::Duration};
-
-    use gpui_kit::{
-        base::h_flex, canvas, div, px, size, Context, IntoElement, ParentElement, Render, Styled,
-        TestAppContext, VisualTestContext, Window,
-    };
-
     use super::{apply_preference, looping, LoopClock};
+    use gpui_kit::{
+        base::h_flex, div, px, size, Context, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, VisualTestContext, Window, WindowVisibility,
+    };
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     #[derive(Default)]
     struct ClockWindow {
         count: usize,
-        clock: Option<Rc<LoopClock>>,
+        renders: usize,
         phases: Rc<RefCell<Vec<f32>>>,
     }
 
     impl Render for ClockWindow {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let clock = LoopClock::begin_frame(window, cx);
-            self.clock = clock.clone();
-            self.phases.borrow_mut().clear();
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
             h_flex()
-                .children((0..self.count).map(|_| {
+                .children((0..self.count).map(|index| {
                     let phases = self.phases.clone();
-                    looping(None, Duration::from_secs(1), move |phase| {
+                    looping(("test-loop", index), Duration::from_secs(1), move |phase| {
                         phases.borrow_mut().push(phase);
                         div().size(px(8.)).into_any_element()
                     })
                 }))
-                .child(canvas(
-                    |_, _, _| (),
-                    move |_, (), window, cx| {
-                        if let Some(clock) = clock {
-                            clock.finish_frame(window, cx)
-                        }
-                    },
-                ))
+                .children((self.count > 0).then(|| {
+                    super::shimmer_text(
+                        "test-shimmer",
+                        "思考中".into(),
+                        Default::default(),
+                        super::Palette::current(cx).text_secondary,
+                        cx,
+                    )
+                }))
         }
     }
 
     #[gpui_kit::test]
     fn staggered_loops_share_ticks_and_cancel_when_reduced_or_unmounted(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(200.), px(100.)), |_, _| ClockWindow {
-            count: 1,
-            ..Default::default()
+        let handle = cx.open_window(size(px(200.), px(100.)), |window, cx| {
+            LoopClock::install(window, cx);
+            ClockWindow {
+                count: 1,
+                ..Default::default()
+            }
         });
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
         let draw =
             |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
         draw(&mut visual);
-        let clock = handle
-            .read_with(&visual, |view, _| view.clock.clone().unwrap())
-            .unwrap();
+        let clock = visual.update(|window, cx| LoopClock::current(window, cx).unwrap());
         assert!(clock.pending.borrow().is_some());
-
         visual.executor().advance_clock(Duration::from_millis(20));
         handle
-            .update(&mut visual, |view, _, _| view.count = 3)
+            .update(&mut visual, |view, _, cx| {
+                view.count = 3;
+                cx.notify();
+            })
             .unwrap();
         draw(&mut visual);
+        let renders = handle
+            .read_with(&visual, |view, _| {
+                view.phases.borrow_mut().clear();
+                view.renders
+            })
+            .unwrap();
         assert_eq!(clock.refreshes.get(), 0);
         visual.executor().advance_clock(Duration::from_millis(23));
         visual.run_until_parked();
         assert_eq!(clock.refreshes.get(), 1);
-        draw(&mut visual);
         handle
             .read_with(&visual, |view, _| {
+                if gpui_kit::GPUI_FAST {
+                    assert_eq!(view.renders, renders);
+                }
                 let phases = view.phases.borrow();
                 assert_eq!(phases.len(), 3);
                 assert!(phases[0] > 0.);
                 assert!(phases.iter().all(|phase| *phase == phases[0]));
             })
             .unwrap();
-        visual.executor().advance_clock(Duration::from_millis(20));
+        visual.simulate_visibility_change(WindowVisibility::Hidden);
+        assert!(clock.pending.borrow().is_none());
+        visual.executor().advance_clock(Duration::from_secs(1));
         visual.run_until_parked();
         assert_eq!(clock.refreshes.get(), 1);
+        visual.simulate_visibility_change(WindowVisibility::Visible);
         assert!(clock.pending.borrow().is_some());
-
-        visual.update(|_, cx| apply_preference(true, cx));
-        assert!(
-            clock.pending.borrow().is_none(),
-            "切档时直接取消，早于下一次渲染"
-        );
-        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.deactivate_window();
+        visual.executor().advance_clock(Duration::from_millis(249));
         visual.run_until_parked();
         assert_eq!(clock.refreshes.get(), 1);
-
+        visual.executor().advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        assert_eq!(clock.refreshes.get(), 2);
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(42));
+        visual.run_until_parked();
+        assert_eq!(clock.refreshes.get(), 3);
+        visual.update(|_, cx| apply_preference(true, cx));
+        assert!(clock.pending.borrow().is_none());
         draw(&mut visual);
-        assert!(handle
-            .read_with(&visual, |view, _| view.clock.is_none())
-            .unwrap());
         visual.update(|_, cx| apply_preference(false, cx));
         draw(&mut visual);
-        let resumed = handle
-            .read_with(&visual, |view, _| view.clock.clone().unwrap())
-            .unwrap();
-        assert!(resumed.pending.borrow().is_some());
+        assert!(clock.pending.borrow().is_some());
         handle
-            .update(&mut visual, |view, _, _| view.count = 0)
+            .update(&mut visual, |view, _, cx| {
+                view.count = 0;
+                cx.notify();
+            })
             .unwrap();
         draw(&mut visual);
-        assert!(
-            resumed.pending.borrow().is_none(),
-            "卸载循环组件的帧直接取消任务"
-        );
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        assert_eq!(clock.refreshes.get(), 1);
-        assert_eq!(resumed.refreshes.get(), 0);
+        assert!(clock.pending.borrow().is_none());
     }
 }

@@ -686,10 +686,16 @@ async fn handle_method(
                 .try_update(PluginChange::Render(p.slot), |data| {
                     let missing =
                         || RpcError::not_found(format!("槽位 {:?} 中未找到 key={}", p.slot, p.key));
-                    let root = data.snapshot.views.get_mut(&p.slot).ok_or_else(missing)?;
-                    root.validate_render(Some((&p.key, &p.node)))
-                        .map_err(RpcError::invalid_params)?;
-                    let node = root.find_by_key_mut(&p.key).ok_or_else(missing)?;
+                    let root = data.snapshot.views.0.get_mut(&p.slot).ok_or_else(missing)?;
+                    if !root
+                        .validate_render(Some((&p.key, &p.node)))
+                        .map_err(RpcError::invalid_params)?
+                    {
+                        return Err(missing());
+                    }
+                    let node = Arc::make_mut(root)
+                        .find_by_key_mut(&p.key)
+                        .ok_or_else(missing)?;
                     *node = p.node;
                     *data.snapshot.render_generations.entry(p.slot).or_default() += 1;
                     ctx.dispatcher

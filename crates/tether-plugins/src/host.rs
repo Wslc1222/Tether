@@ -51,6 +51,44 @@ pub struct PluginLog {
     pub message: String,
 }
 
+/// 每个槽位独立写时复制，读取接口仍直接借用节点。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginViews(BTreeMap<PluginSlot, Arc<UiNode>>);
+
+impl std::ops::Deref for PluginViews {
+    type Target = BTreeMap<PluginSlot, Arc<UiNode>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::Index<&PluginSlot> for PluginViews {
+    type Output = UiNode;
+
+    fn index(&self, slot: &PluginSlot) -> &Self::Output {
+        &self.0[slot]
+    }
+}
+
+impl PluginViews {
+    pub fn get(&self, slot: &PluginSlot) -> Option<&UiNode> {
+        self.0.get(slot).map(Arc::as_ref)
+    }
+
+    pub fn get_mut(&mut self, slot: &PluginSlot) -> Option<&mut UiNode> {
+        self.0.get_mut(slot).map(Arc::make_mut)
+    }
+
+    pub fn insert(&mut self, slot: PluginSlot, root: UiNode) -> Option<Arc<UiNode>> {
+        self.0.insert(slot, Arc::new(root))
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PluginSnapshot {
     pub manifest: PluginManifest,
@@ -59,7 +97,7 @@ pub struct PluginSnapshot {
     pub removable: bool,
     pub enabled: bool,
     pub state: PluginState,
-    pub views: BTreeMap<PluginSlot, UiNode>,
+    pub views: PluginViews,
     /// 仅供宿主区分槽位快照，未进入 v3 线协议。
     pub render_generations: BTreeMap<PluginSlot, u64>,
     pub status_items: Vec<StatusItem>,
@@ -1293,7 +1331,7 @@ impl Plugin {
                         view_context: None,
                         enabled,
                         state: PluginState::Stopped,
-                        views: BTreeMap::new(),
+                        views: PluginViews::default(),
                         render_generations: BTreeMap::new(),
                         status_items: Vec::new(),
                         session_tags: BTreeMap::new(),

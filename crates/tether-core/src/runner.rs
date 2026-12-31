@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -345,6 +345,59 @@ pub enum ApprovalDecision {
     Denied,
 }
 
+// 每个轮次只有一个消费者。通知可合并，数据留在原队列里，先通知后等待也不会丢失。
+#[derive(Default)]
+pub(crate) struct RunnerWake {
+    pending: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl RunnerWake {
+    pub(crate) fn notify(&self) {
+        *self.pending.lock().unwrap() = true;
+        self.ready.notify_one();
+    }
+
+    pub(crate) fn wait(&self, deadline: Option<Instant>) {
+        let pending = self.pending.lock().unwrap();
+        let mut pending = match deadline {
+            Some(deadline) => {
+                self.ready
+                    .wait_timeout_while(
+                        pending,
+                        deadline.saturating_duration_since(Instant::now()),
+                        |ready| !*ready,
+                    )
+                    .unwrap()
+                    .0
+            }
+            None => self.ready.wait_while(pending, |ready| !*ready).unwrap(),
+        };
+        *pending = false;
+    }
+}
+
+#[doc(hidden)]
+pub struct RunnerSender<T> {
+    sender: Option<mpsc::Sender<T>>,
+    wake: Arc<RunnerWake>,
+}
+
+impl<T> RunnerSender<T> {
+    pub fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
+        self.sender.as_ref().unwrap().send(value)?;
+        self.wake.notify();
+        Ok(())
+    }
+}
+
+impl<T> Drop for RunnerSender<T> {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        self.wake.notify();
+    }
+}
+
 #[derive(Default)]
 pub struct RunnerControl {
     pub(crate) previous_usage: Option<crate::SessionUsage>,
@@ -378,8 +431,26 @@ impl RunnerControl {
         self.turn_ended_at.get_or_init(Instant::now);
     }
 
+    #[doc(hidden)]
+    pub fn event_channel<T>(&self) -> (RunnerSender<T>, mpsc::Receiver<T>) {
+        let (sender, receiver) = mpsc::channel();
+        (
+            RunnerSender {
+                sender: Some(sender),
+                wake: self.cancellation.wake.clone(),
+            },
+            receiver,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn wait_for_event(&self, deadline: Option<Instant>) {
+        self.cancellation.wake.wait(deadline);
+    }
+
     pub fn push_steer(&self, steer: RunnerSteer) {
         self.steers.lock().unwrap().push_back(steer);
+        self.cancellation.wake.notify();
     }
 
     pub fn try_pop_steer(&self) -> Option<RunnerSteer> {
@@ -397,15 +468,20 @@ impl RunnerControl {
     }
 
     pub fn resolve_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
-        self.approvals
+        let resolved = self
+            .approvals
             .lock()
             .unwrap()
             .remove(id)
-            .is_some_and(|sender| sender.send(decision).is_ok())
+            .is_some_and(|sender| sender.send(decision).is_ok());
+        self.cancellation.wake.notify();
+        resolved
     }
 
     pub fn clear_approval(&self, id: &str) {
-        self.approvals.lock().unwrap().remove(id);
+        if self.approvals.lock().unwrap().remove(id).is_some() {
+            self.cancellation.wake.notify();
+        }
     }
 
     pub fn register_question(
@@ -422,6 +498,7 @@ impl RunnerControl {
         if question.as_ref().is_some_and(|(id, _)| id == question_id) {
             let (_, sender) = question.take().unwrap();
             let _ = sender.send(response);
+            self.cancellation.wake.notify();
             true
         } else {
             false
@@ -432,6 +509,7 @@ impl RunnerControl {
         let mut question = self.question.lock().unwrap();
         if question.as_ref().is_some_and(|(id, _)| id == question_id) {
             *question = None;
+            self.cancellation.wake.notify();
         }
     }
 }

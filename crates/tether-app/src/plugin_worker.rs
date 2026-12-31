@@ -16,7 +16,7 @@ use tether_core::{RuntimeEvent, TetherRuntime};
 #[cfg(target_os = "macos")]
 use tether_plugins::PluginWebViewEvent;
 use tether_plugins::{
-    FileContext, FilePresentation, HostBridge, PluginAppState, PluginAppearance,
+    FileContext, FilePresentation, HostBridge, PluginAppState, PluginAppearance, PluginChange,
     PluginDiscoveryIssue, PluginHost, PluginHostEvent, PluginSlot, PluginSnapshot, RichBlockOutput,
     RpcError,
 };
@@ -51,10 +51,59 @@ pub(crate) enum PluginOperation {
 #[derive(Clone, Default)]
 pub(crate) struct PluginCatalog {
     pub(crate) scan: u64,
+    pub(crate) changes: Arc<CatalogChanges>,
     pub(crate) install_root: Option<PathBuf>,
     pub(crate) plugins: BTreeMap<String, Arc<PluginSnapshot>>,
     pub(crate) issues: Arc<[PluginDiscoveryIssue]>,
     pub(crate) error: Option<String>,
+}
+
+// watch 可能跨过多个批次。各类变更保留最近一次版本，慢消费者也不会漏掉可见更新。
+#[derive(Clone, Default)]
+pub(crate) struct CatalogChanges {
+    pub(crate) revision: u64,
+    pub(crate) global: u64,
+    pub(crate) slots: BTreeMap<(String, PluginSlot), u64>,
+    pub(crate) logs: BTreeMap<String, u64>,
+    pub(crate) contexts: BTreeMap<String, u64>,
+    pub(crate) status: BTreeMap<String, u64>,
+    pub(crate) tags: u64,
+    pub(crate) annotations: u64,
+    pub(crate) settings: u64,
+}
+
+impl CatalogChanges {
+    pub(crate) fn record(&mut self, event: PluginHostEvent) {
+        let PluginHostEvent { plugin_id, change } = event;
+        match change {
+            PluginChange::Render(slot) => {
+                self.slots.insert((plugin_id, slot), self.revision);
+            }
+            PluginChange::Logs => {
+                self.logs.insert(plugin_id, self.revision);
+            }
+            PluginChange::ViewContext => {
+                self.contexts.insert(plugin_id, self.revision);
+            }
+            PluginChange::StatusItems => {
+                self.status.insert(plugin_id, self.revision);
+            }
+            PluginChange::SessionTags => self.tags = self.revision,
+            PluginChange::TurnAnnotations => self.annotations = self.revision,
+            PluginChange::Settings => self.settings = self.revision,
+            PluginChange::SessionNotifications => {}
+            PluginChange::Removed => {
+                self.slots.retain(|(id, _), _| id != &plugin_id);
+                self.logs.remove(&plugin_id);
+                self.contexts.remove(&plugin_id);
+                self.status.remove(&plugin_id);
+                self.global = self.revision;
+            }
+            PluginChange::Enabled(_)
+            | PluginChange::State(_)
+            | PluginChange::Badge => self.global = self.revision,
+        }
+    }
 }
 
 type RequestResult = Result<(), String>;
@@ -202,23 +251,12 @@ impl PluginWorker {
                                 continue;
                             }
                             change = changes.recv() => {
-                                match change {
-                                    Ok(change) => {
-                                        if let Some(snapshot) = host.snapshot(&change.plugin_id) {
-                                            send.send_modify(|catalog| {
-                                                catalog.plugins.insert(change.plugin_id, Arc::new(snapshot));
-                                            });
-                                        } else if change.change == tether_plugins::PluginChange::Removed {
-                                            send.send_modify(|catalog| {
-                                                catalog.plugins.remove(&change.plugin_id);
-                                            });
-                                        }
-                                    }
-                                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                                        send.send_modify(|catalog| catalog.plugins = snapshot_map(host.list_plugins()));
-                                    }
+                                let first = match change {
+                                    Ok(event) => Some(event),
+                                    Err(broadcast::error::RecvError::Lagged(_)) => None,
                                     Err(broadcast::error::RecvError::Closed) => break,
-                                }
+                                };
+                                publish_changes(&host, &send, first, &mut changes);
                                 continue;
                             }
                         };
@@ -234,7 +272,10 @@ impl PluginWorker {
                                             let _ = reply.send(result.map_err(|e| e.to_string()));
                                         });
                                     }
-                                    Request::Surface(id, entry, mode, visible) => host.surface_changed(&id, &entry, mode, visible),
+                                    Request::Surface(id, entry, mode, visible) => {
+                                        if visible { let _ = host.ensure_started(&id).await; }
+                                        host.surface_changed(&id, &entry, mode, visible);
+                                    }
                                     Request::Visible(id, slot, visible) => {
                                         if visible { let _ = host.ensure_started(&id).await; }
                                         let _ = host.set_slot_visible(&id, slot, visible);
@@ -515,6 +556,64 @@ impl PluginOperation {
         }
         .map_err(|e| e.to_string())
     }
+}
+
+fn publish_changes(
+    host: &PluginHost,
+    updates: &watch::Sender<PluginCatalog>,
+    first: Option<PluginHostEvent>,
+    changes: &mut broadcast::Receiver<PluginHostEvent>,
+) {
+    let mut batch = Vec::new();
+    if let Some(event) = first {
+        batch.push(event);
+        // 只取唤醒时已就绪的事件，持续写入不能饿死其他请求。
+        for _ in 0..changes.len() {
+            match changes.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    batch.clear();
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if batch.is_empty() {
+        // 接收端落后时，从当前游标重新订阅，再读取全量快照。
+        *changes = changes.resubscribe();
+        let plugins = snapshot_map(host.list_plugins());
+        updates.send_modify(|catalog| {
+            let revision = catalog.changes.revision + 1;
+            catalog.changes = Arc::new(CatalogChanges {
+                revision,
+                global: revision,
+                ..Default::default()
+            });
+            catalog.plugins = plugins;
+        });
+        return;
+    }
+    let mut snapshots = BTreeMap::new();
+    for event in &batch {
+        snapshots
+            .entry(event.plugin_id.clone())
+            .or_insert_with(|| host.snapshot(&event.plugin_id).map(Arc::new));
+    }
+    updates.send_modify(|catalog| {
+        let summary = Arc::make_mut(&mut catalog.changes);
+        summary.revision += 1;
+        for (id, snapshot) in snapshots {
+            if let Some(snapshot) = snapshot {
+                catalog.plugins.insert(id, snapshot);
+            } else {
+                catalog.plugins.remove(&id);
+            }
+        }
+        for event in batch {
+            summary.record(event);
+        }
+    });
 }
 
 async fn publish_discovery(

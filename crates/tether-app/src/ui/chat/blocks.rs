@@ -5,7 +5,7 @@ use super::{
 use crate::{
     state::{ConsoleState, SessionTimeline},
     ui::{
-        markdown::FileSource,
+        markdown::{FileSource, RenderCache},
         palette::{RADIUS_CONTROL, RADIUS_MICRO},
         Palette, TetherWindow,
     },
@@ -17,7 +17,7 @@ use gpui_kit::{
     *,
 };
 use std::{
-    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -389,8 +389,16 @@ struct Preview {
     rows: Vec<(char, String)>,
     limited: bool,
 }
-#[derive(Default)]
-pub(in crate::ui) struct DiffCache(VecDeque<((String, String, String), Preview)>);
+const DIFF_CACHE_BYTES: usize = 4 << 20;
+type DiffKey = (u64, [usize; 3]);
+pub(in crate::ui) struct DiffCache(RenderCache<DiffKey, Rc<Preview>>);
+
+impl Default for DiffCache {
+    fn default() -> Self {
+        Self(RenderCache::new(16, DIFF_CACHE_BYTES))
+    }
+}
+
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let header_end = rest.find(" @@")?;
@@ -481,13 +489,12 @@ fn format_unified_patch(patch: &str) -> Preview {
 }
 
 impl DiffCache {
-    fn get(&mut self, old: &str, new: &str, patch: &str) -> &Preview {
-        if let Some(i) = self
-            .0
-            .iter()
-            .position(|((a, b, c), _)| a == old && b == new && c == patch)
-        {
-            return &self.0[i].1;
+    fn get(&mut self, old: &str, new: &str, patch: &str) -> Rc<Preview> {
+        let mut hasher = DefaultHasher::new();
+        (old, new, patch).hash(&mut hasher);
+        let key = (hasher.finish(), [old.len(), new.len(), patch.len()]);
+        if let Some(hit) = self.0.get_mut(&key) {
+            return hit.clone();
         }
         let mut preview = if !patch.is_empty() {
             format_unified_patch(patch)
@@ -524,10 +531,16 @@ impl DiffCache {
                 ));
             }
         }
-        self.0.truncate(15);
-        self.0
-            .push_front(((old.into(), new.into(), patch.into()), preview));
-        &self.0[0].1
+        let bytes = size_of::<Preview>()
+            + preview.rows.capacity() * size_of::<(char, String)>()
+            + preview
+                .rows
+                .iter()
+                .map(|(_, line)| line.capacity())
+                .sum::<usize>();
+        let preview = Rc::new(preview);
+        self.0.insert(key, preview.clone(), bytes);
+        preview
     }
 }
 
@@ -771,8 +784,7 @@ impl BlockView<'_> {
                     .child(files(std::slice::from_ref(path)))
                     .child(header);
                 if open {
-                    let mut cache = self.cache.borrow_mut();
-                    let preview = cache.get(old, new, patch);
+                    let preview = self.cache.borrow_mut().get(old, new, patch);
                     el = el
                         .children(preview.rows.iter().map(|(sign, line)| {
                             let color = match sign {
@@ -856,6 +868,24 @@ pub(in crate::ui) fn plan(entries: &[tether_core::PlanEntry], p: Palette) -> Any
 mod tests {
     use super::{large, scope, Block, ConsoleState, DiffCache, FileSource, Projection, MAX_ROWS};
     use serde_json::json;
+
+    #[test]
+    fn diff_cache_promotes_hits_and_rejects_oversized_previews() {
+        use std::rc::Rc;
+        let mut cache = DiffCache::default();
+        let make = |c: char| c.to_string().repeat(super::DIFF_CACHE_BYTES / 3);
+        let first = cache.get("", "", &make('a'));
+        let second = cache.get("", "", &make('b'));
+        assert!(Rc::ptr_eq(&first, &cache.get("", "", &make('a'))));
+        let _ = cache.get("", "", &make('c'));
+        assert!(Rc::ptr_eq(&first, &cache.get("", "", &make('a'))));
+        assert!(!Rc::ptr_eq(&second, &cache.get("", "", &make('b'))));
+        let before = cache.0.bytes;
+        let large = cache.get("", "", &"x".repeat(super::DIFF_CACHE_BYTES));
+        assert_eq!(large.rows.len(), 1);
+        assert_eq!(cache.0.bytes, before);
+        assert!(before <= super::DIFF_CACHE_BYTES);
+    }
 
     #[test]
     fn diff_is_lazy_bounded_and_preserves_line_numbers() {

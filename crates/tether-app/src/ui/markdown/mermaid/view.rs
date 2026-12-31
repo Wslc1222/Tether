@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui_kit::{base::v_flex, prelude::FluentBuilder, *};
 
 use super::{
@@ -44,7 +46,7 @@ impl Fonts {
         (text.into(), runs)
     }
 
-    fn text(&self, text: Text, palette: Palette, centered: bool) -> Div {
+    fn text(&self, text: &Text, palette: Palette, centered: bool) -> Div {
         v_flex()
             .when(centered, |element| element.items_center())
             .text_size(px(FONT_SIZE))
@@ -71,24 +73,18 @@ fn position(rect: Rect) -> Div {
         .h(px(rect.h))
 }
 
-pub(super) fn render(scene: Scene, fonts: Fonts, palette: Palette, block_key: u64) -> AnyElement {
-    let vectors: Vec<_> = scene
-        .nodes
-        .iter()
-        .filter_map(|node| {
-            matches!(
-                node.shape,
-                Shape::Diamond | Shape::Hexagon | Shape::Cylinder | Shape::Subroutine
-            )
-            .then_some((node.rect, node.shape))
-        })
-        .collect();
-    let connectors = scene.connectors;
+pub(super) fn render(
+    scene: &Arc<Scene>,
+    fonts: Fonts,
+    palette: Palette,
+    block_key: u64,
+) -> AnyElement {
+    let canvas_scene = Arc::clone(scene);
     let layer = canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let at = |p: PlotPoint| bounds.origin + point(px(p.x), px(p.y));
-            for edge in &connectors {
+            for edge in &canvas_scene.connectors {
                 let mut path = PathBuilder::stroke(px(if edge.stroke.line == Line::Thick {
                     2.5
                 } else {
@@ -126,9 +122,14 @@ pub(super) fn render(scene: Scene, fonts: Fonts, palette: Palette, block_key: u6
                     );
                 }
             }
-            for &(rect, shape) in &vectors {
-                let origin = bounds.origin + point(px(rect.x), px(rect.y));
-                vector_shape(window, origin, rect, shape, palette);
+            for node in &canvas_scene.nodes {
+                if matches!(
+                    node.shape,
+                    Shape::Diamond | Shape::Hexagon | Shape::Cylinder | Shape::Subroutine
+                ) {
+                    let origin = bounds.origin + point(px(node.rect.x), px(node.rect.y));
+                    vector_shape(window, origin, node.rect, node.shape, palette);
+                }
             }
         },
     )
@@ -152,7 +153,7 @@ pub(super) fn render(scene: Scene, fonts: Fonts, palette: Palette, block_key: u6
                 .w(px(scene.width))
                 .h(px(scene.height))
                 .debug_selector(|| "diagram-canvas".into())
-                .children(scene.frames.into_iter().map(|frame| {
+                .children(scene.frames.iter().map(|frame| {
                     position(frame.rect)
                         .border_1()
                         .border_color(palette.control_border)
@@ -160,10 +161,10 @@ pub(super) fn render(scene: Scene, fonts: Fonts, palette: Palette, block_key: u6
                         .bg(palette.soft_bg.opacity(0.55))
                         .px(px(11.))
                         .pt(px(8.))
-                        .child(fonts.text(frame.title, palette, false))
+                        .child(fonts.text(&frame.title, palette, false))
                 }))
                 .child(layer)
-                .children(scene.nodes.into_iter().map(|node| {
+                .children(scene.nodes.iter().map(|node| {
                     let element = position(node.rect).flex().items_center().justify_center();
                     if matches!(node.shape, Shape::Start | Shape::End) {
                         return element
@@ -207,19 +208,19 @@ pub(super) fn render(scene: Scene, fonts: Fonts, palette: Palette, block_key: u6
                                     })
                             },
                         )
-                        .child(fonts.text(node.text, palette, true))
+                        .child(fonts.text(&node.text, palette, true))
                 }))
-                .children(scene.captions.into_iter().map(
+                .children(scene.captions.iter().map(
                     |Caption {
                          rect,
                          text,
                          background,
                      }| {
-                        position(rect)
+                        position(*rect)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(background, |element| {
+                            .when(*background, |element| {
                                 element
                                     .bg(palette.soft_bg)
                                     .border_1()

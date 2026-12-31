@@ -931,8 +931,7 @@ fn plugin_registered_session_keeps_native_id_after_metadata_update() {
     assert_eq!(active.external_session_id.as_deref(), Some("native-thread"));
 }
 
-#[test]
-fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
+fn timeline_store() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
     let workspace = Workspace {
         id: "lru-work".into(),
@@ -980,6 +979,87 @@ fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
             })
             .unwrap();
     }
+    store
+}
+
+#[test]
+fn paged_timeline_coalesces_across_pages_and_keeps_raw_snapshot_tail() {
+    let store = timeline_store();
+    for i in 0..835 {
+        let text = format!("{i},");
+        let kind = if i < 403 {
+            SessionEventKind::ThoughtDelta { text }
+        } else {
+            SessionEventKind::AssistantDelta { text }
+        };
+        store
+            .append_event(&SessionEvent {
+                id: format!("chunk-{i}"),
+                session_id: "lru-0".into(),
+                request_id: Some("turn".into()),
+                timestamp_ms: i,
+                kind,
+            })
+            .unwrap();
+    }
+    let runtime = TetherRuntime::new(store).unwrap();
+    let timeline = Timeline::load(&runtime, "lru-0").unwrap();
+    assert_eq!(timeline.snapshot_tail.as_deref(), Some("chunk-834"));
+    assert_eq!(timeline.events.len(), 3);
+    assert_eq!(timeline.events[1].id, "chunk-0");
+    assert_eq!(timeline.events[2].id, "chunk-403");
+    assert_eq!(
+        timeline.events[1].kind,
+        SessionEventKind::ThoughtDelta {
+            text: (0..403).map(|i| format!("{i},")).collect(),
+        }
+    );
+    assert_eq!(
+        timeline.events[2].kind,
+        SessionEventKind::AssistantDelta {
+            text: (403..835).map(|i| format!("{i},")).collect(),
+        }
+    );
+}
+
+#[test]
+fn timeline_byte_pressure_evicts_oldest_idle_only_and_preserves_pinned_rows() {
+    let runtime = TetherRuntime::new(timeline_store()).unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    for i in 0..4 {
+        state.select(&runtime, &format!("lru-{i}")).unwrap();
+        if i == 0 {
+            state.active_mut().unwrap().session.status = SessionStatus::Running;
+        }
+    }
+    state.prepare_referenced_timelines(&runtime, BTreeSet::from(["lru-1".into()]));
+    let loaded = |state: &ConsoleState, id: &str| {
+        state
+            .sessions
+            .iter()
+            .any(|row| row.session.id == id && row.timeline.is_some())
+    };
+    let before: usize = state
+        .sessions
+        .iter()
+        .filter_map(|row| row.timeline.as_ref())
+        .map(Timeline::bytes)
+        .sum();
+    let timeline = state.active_mut().unwrap().timeline.as_mut().unwrap();
+    let mut large = timeline.events[0].clone();
+    large.id = "large".into();
+    large.kind = SessionEventKind::AssistantDelta {
+        text: "x".repeat(4096),
+    };
+    timeline.append(large);
+    state.trim_to_budget(before);
+    assert!(loaded(&state, "lru-0") && loaded(&state, "lru-1") && loaded(&state, "lru-3"));
+    assert!(!loaded(&state, "lru-2"));
+}
+
+#[test]
+fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
+    let store = timeline_store();
     let runtime = TetherRuntime::new(store).unwrap();
     let mut state = ConsoleState::load(&runtime).unwrap();
     state.select(&runtime, "lru-0").unwrap();

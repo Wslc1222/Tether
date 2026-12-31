@@ -25,7 +25,7 @@ mod tests;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
-    env, io, iter,
+    env, io,
     rc::Rc,
     sync::{mpsc, Arc},
     thread,
@@ -407,6 +407,8 @@ fn parse_rail_order(raw: &str) -> Vec<RailItem> {
 }
 
 pub(crate) struct TetherWindow {
+    #[cfg(test)]
+    render_count: usize,
     #[cfg(target_os = "macos")]
     embed_webviews: std::rc::Rc<std::cell::RefCell<crate::embed_webview::EmbedWebViewHost>>,
     #[cfg(target_os = "macos")]
@@ -451,6 +453,7 @@ pub(crate) struct TetherWindow {
     web_drag_handles: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     collapsed_sidebars: HashSet<View>,
     session_sort_mode: SessionSortMode,
+    sidebar_order: session::SidebarOrder,
     follow_up_mode: FollowUpMode,
     permission_mode: PermissionMode,
     system_permissions: Option<SystemPermissions>,
@@ -481,6 +484,7 @@ pub(crate) struct TetherWindow {
     turn_minimap: RefCell<TurnMinimap>,
     thumbnails: Rc<RefCell<crate::attachments::ThumbnailCache>>,
     session_viewports: HashMap<String, ChatViewport>,
+    recent_session_views: Vec<String>,
     session_reading_anchors: SessionReadingAnchors,
     reading_anchor_write: Option<Task<()>>,
     timeline_focus: FocusHandle,
@@ -779,6 +783,7 @@ impl TetherWindow {
             },
         )
         .detach();
+        motion::LoopClock::install(window, cx);
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() && view.shell_drag.take().is_some() {
                 cx.notify();
@@ -801,6 +806,8 @@ impl TetherWindow {
                 .default_value(updater.custom_url().unwrap_or_default().to_owned())
         });
         Self {
+            #[cfg(test)]
+            render_count: 0,
             updater,
             update_events: None,
             update_source,
@@ -849,6 +856,7 @@ impl TetherWindow {
             web_drag_handles: Default::default(),
             collapsed_sidebars: HashSet::new(),
             session_sort_mode: SessionSortMode::default(),
+            sidebar_order: session::SidebarOrder::default(),
             follow_up_mode: FollowUpMode::default(),
             permission_mode: PermissionMode::default(),
             system_permissions: None,
@@ -875,6 +883,7 @@ impl TetherWindow {
             turn_minimap: RefCell::default(),
             thumbnails: Rc::default(),
             session_viewports: HashMap::new(),
+            recent_session_views: Vec::new(),
             session_reading_anchors: SessionReadingAnchors::new(),
             reading_anchor_write: None,
             timeline_focus: cx.focus_handle(),
@@ -921,9 +930,11 @@ impl TetherWindow {
         self.runtime = Some(runtime);
         self._runtime_events = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(first) = receive.recv().await {
-                let events = iter::once(first).chain(iter::from_fn(|| receive.try_recv().ok()));
+                let events = desktop_batch(first, &receive, cx.background_executor()).await;
                 if view
-                    .update_in(cx, |view, window, cx| view.sync_events(events, window, cx))
+                    .update_in(cx, |view, window, cx| {
+                        view.sync_events(events.into_iter(), window, cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -970,6 +981,7 @@ impl TetherWindow {
                 self.question_drafts.remove(id);
                 self.session_turn_limits.remove(id);
                 self.session_viewports.remove(id);
+                self.recent_session_views.retain(|session| session != id);
                 reading_anchors_changed |= self.session_reading_anchors.remove(id).is_some();
                 if self.open_session_menu.as_ref() == Some(id) {
                     self.open_session_menu = None;
@@ -1224,6 +1236,7 @@ impl TetherWindow {
                 .retain(|id, _| workspace_exists(id));
             self.session_turn_limits.retain(|id, _| session_exists(id));
             self.session_viewports.retain(|id, _| session_exists(id));
+            self.recent_session_views.retain(|id| session_exists(id));
             let anchor_count = self.session_reading_anchors.len();
             self.session_reading_anchors
                 .retain(|id, _| session_exists(id));
@@ -1350,6 +1363,7 @@ impl TetherWindow {
     }
 
     fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.trim_session_views(cx);
         self.change_view(view, window, cx);
         #[cfg(target_os = "macos")]
         self.sync_plugin_webview(window, cx);
@@ -2193,7 +2207,10 @@ impl Render for RailTooltip {
 
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let loop_clock = motion::LoopClock::begin_frame(window, cx);
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
         self.clear_closing_toast_if_reduced(cx);
         self.validate_right_surface(window, cx);
         if self
@@ -2210,7 +2227,9 @@ impl Render for TetherWindow {
             worker.push_app_state(app_state);
             worker.push_appearance(Palette::current(cx));
         }
-        self.plugins.begin_frame();
+        self.plugins.begin_frame(cx);
+        #[cfg(target_os = "macos")]
+        self.prune_removed_bot_pages();
         self.web_drag_handles.borrow_mut().clear();
         if let Some(picker) = &self.model_picker {
             picker.begin_frame();
@@ -2361,12 +2380,21 @@ impl Render for TetherWindow {
         } else {
             panel_width
         };
-        cx.set_global(chat::timeline::ReadingLayout {
+        let layout = chat::timeline::ReadingLayout {
             sides_closed: self.sidebar_extent() == 0.
                 && !show_panel
                 && self.plugins.right.popover.is_none(),
             resizing: self.shell_drag.is_some() || morphing,
-        });
+        };
+        // 每次构建时写入再移除会让 GPUI 判定根视图读过的布局已变化。
+        if cx
+            .try_global::<chat::timeline::ReadingLayout>()
+            .is_none_or(|old| {
+                old.sides_closed != layout.sides_closed || old.resizing != layout.resizing
+            })
+        {
+            cx.set_global(layout);
+        }
         self.sync_plugin_visibility(show_panel);
         // 右栏退场动画可能和标签页同帧显示，此时优先把共享编辑器交给标签页。
         let mut command_tab =
@@ -2532,8 +2560,10 @@ impl Render for TetherWindow {
                     };
                 (
                     None,
-                    Some(deferred(motion::moving_surface(
+                    Some(deferred(
+                        // 面板已经使用 Raised 阴影，过渡只改变透明度和位置。
                         panel
+                            .opacity(panel_sample.progress)
                             .absolute()
                             .top_0()
                             .bottom(px(GAP + lift))
@@ -2571,8 +2601,7 @@ impl Render for TetherWindow {
                             .when(!show_panel, |panel| {
                                 panel.child(div().absolute().inset_0().occlude())
                             }),
-                        panel_sample.progress,
-                    ))),
+                    )),
                 )
             }
             panel => (
@@ -2760,7 +2789,6 @@ impl Render for TetherWindow {
                     .into_any_element()
             }
         };
-        cx.remove_global::<chat::timeline::ReadingLayout>();
         let view_key = match &self.view {
             View::Plugin(id) => SharedString::from(format!("view/plugin/{id}")),
             view => SharedString::from(format!("view/{}", view.key())),
@@ -3038,18 +3066,39 @@ impl Render for TetherWindow {
             )
             .absolute()
         })
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |_, (), window, cx| {
-                    if let Some(clock) = loop_clock {
-                        clock.finish_frame(window, cx);
-                    }
-                },
-            )
-            .absolute(),
-        )
     }
+}
+
+// 插件已在桥接线程逐条收到原始事件。这里只合并桌面刷新，保留事件边界和顺序。
+async fn desktop_batch(
+    first: RuntimeEvent,
+    receive: &Receiver<RuntimeEvent>,
+    executor: &BackgroundExecutor,
+) -> Vec<RuntimeEvent> {
+    let is_delta = |event: &RuntimeEvent| {
+        matches!(event,
+            RuntimeEvent::SessionEventAppended(event) if matches!(event.kind,
+                SessionEventKind::AssistantDelta { .. } | SessionEventKind::ThoughtDelta { .. })
+        )
+    };
+    let mut batch = vec![first];
+    if !is_delta(&batch[0]) {
+        return batch;
+    }
+    let mut deadline = executor.timer(Duration::from_millis(20));
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut deadline => break,
+            next = receive.recv() => {
+                let Ok(event) = next else { break };
+                let flush = !is_delta(&event);
+                batch.push(event);
+                if flush { break; }
+            }
+        }
+    }
+    batch
 }
 
 pub(crate) fn bridge_runtime_events(

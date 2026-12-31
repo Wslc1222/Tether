@@ -641,7 +641,11 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         active_view: Some(format!("plugin:{TASK_BOARD}")),
         ..Default::default()
     });
-    wait_for_change(&mut changes2, |c| *c == PluginChange::Badge).await;
+    // 角标已清零，切回看板只需等待首次可见视图。
+    wait_for_change(&mut changes2, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
     assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
 
     assert!(host2.stop_all().await.is_empty());
@@ -989,7 +993,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         assert!(deleted["action_id"].is_null());
     }
 
-    assert_eq!(rail_badge_counts(&frames), [0; 11]);
+    assert_eq!(rail_badge_counts(&frames), [0]);
     let mut persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     let new_task_id = &persisted["tasks"][0]["id"];
     assert_eq!(persisted["unread_count"], 0);
@@ -1150,16 +1154,8 @@ fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
         ],
         &validator,
     );
-    assert_eq!(
-        rail_badge_counts(&frames),
-        [
-            0, 0, 0, 0, 0, 0, 0, // 非状态变化和已完成任务的会话复用。
-            1, 1, 1, // 同一进行中任务的会话状态变化及删除。
-            0, 0, // 进入面板清零，可见期间的会话变化也不计未读。
-            1, 1,
-            0, // 会话删除可单独标记未读，清理已完成任务后移除该标记。
-        ]
-    );
+    // 重复状态不重发角标。会话更新和删除分别产生一次未读，进入面板和清理任务分别清零。
+    assert_eq!(rail_badge_counts(&frames), [0, 1, 0, 1, 0]);
     let visible_views: Vec<_> = roots(&frames, "main_view").collect();
     assert_eq!(visible_views.len(), 2);
     assert!(objects(visible_views[0]).any(|node| node["value"] == "会话已删除"));

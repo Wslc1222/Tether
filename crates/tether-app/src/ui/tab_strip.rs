@@ -255,11 +255,11 @@ impl TabStrip<'_> {
                     }));
             }
             if let Some((tint, pulse)) = item.dot {
-                let dot = div().size(px(6.)).flex_shrink_0().rounded_full().bg(tint);
+                let dot = move || div().size(px(6.)).flex_shrink_0().rounded_full().bg(tint);
                 tab = tab.child(if pulse {
-                    motion::pulse(dot, cx)
+                    motion::pulse("tab-dot", dot, cx)
                 } else {
-                    dot.into_any_element()
+                    dot().into_any_element()
                 });
             }
             if let Some(icon) = item.icon {

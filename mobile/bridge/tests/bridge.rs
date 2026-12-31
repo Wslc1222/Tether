@@ -55,10 +55,49 @@ async fn run_host(
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     let mut stdout = BufReader::new(stdout).lines();
     let mut secrets = HashMap::new();
+    let mut sessions: Vec<Value> = Vec::new();
+    let mut workspaces: Vec<Value> = Vec::new();
+    let mut workspace_groups: Vec<Value> = Vec::new();
+    let mut runners: Vec<Value> = Vec::new();
+    let mut accounts: Vec<Value> = Vec::new();
     loop {
         let to_plugin = tokio::select! {
             event = events.recv() => {
                 let Some(event) = event else { break };
+                match event["event"].as_str() {
+                    Some("host.init") => {
+                        let snapshot = &event["params"]["snapshot"];
+                        sessions = snapshot["sessions"].as_array().cloned().unwrap_or_default();
+                        workspaces = snapshot["workspaces"].as_array().cloned().unwrap_or_default();
+                        workspace_groups = snapshot["workspace_groups"].as_array().cloned().unwrap_or_default();
+                        runners = snapshot["runners"].as_array().cloned().unwrap_or_default();
+                        accounts = snapshot["accounts"].as_array().cloned().unwrap_or_default();
+                    }
+                    Some("core.session_updated") => {
+                        let session = event["params"]["session"].clone();
+                        if let Some(id) = session["id"].as_str() {
+                            if let Some(existing) = sessions.iter_mut().find(|item| item["id"] == id) {
+                                *existing = session;
+                            } else {
+                                sessions.push(session);
+                            }
+                        }
+                    }
+                    Some("core.session_deleted") => {
+                        if let Some(id) = event["params"]["session_id"].as_str() {
+                            sessions.retain(|item| item["id"] != id);
+                        }
+                    }
+                    Some("core.workspace_changed") => {
+                        workspaces = event["params"]["workspaces"].as_array().cloned().unwrap_or_default();
+                        workspace_groups = event["params"]["workspace_groups"].as_array().cloned().unwrap_or_default();
+                        sessions.retain(|item| {
+                            let ws = &item["workspace_id"];
+                            workspaces.iter().any(|w| &w["id"] == ws)
+                        });
+                    }
+                    _ => {}
+                }
                 event
             }
             line = stdout.next_line() => {
@@ -73,6 +112,7 @@ async fn run_host(
                 let id = &frame["id"];
                 let params = &frame["params"];
                 let result = match method {
+                    "events.subscribe" => json!({"topics": params["topics"]}),
                     "app.secrets_get" => {
                         json!({"value": secrets.get(params["key"].as_str().unwrap())})
                     }
@@ -82,6 +122,11 @@ async fn run_host(
                     }
                     "plugins.list" => json!({"plugins":[]}),
                     "bots.list" => json!({"bots": [{"id": "mobile", "display_name": "手机"}], "statuses": [{"bot_id":"mobile","display_name":"手机","state":"connected"}]}),
+                    "core.list_sessions" => json!(sessions),
+                    "core.list_workspaces" => json!(workspaces),
+                    "core.list_workspace_groups" => json!(workspace_groups),
+                    "core.list_runners" => json!(runners),
+                    "core.list_accounts" => json!(accounts),
                     "core.list_pending_approvals" => json!({"s1": {"session_id": "s1", "id": "approve"}}),
                     "core.list_pending_questions" => json!({}),
                     "core.all_session_usages" => json!({"s1": {"total": 2}, "archived": {"total": 6}}),
@@ -599,6 +644,11 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         pixel_status(frame, "离线")
     })
     .await;
+    host.find("unsubscribe after last disconnect", |frame| {
+        frame["method"] == "events.subscribe" && frame["params"]["topics"] == json!([])
+    })
+    .await;
+    // 最后一台手机断开后桥接已退订并清空 feed，离线事件将在重连时通过全量快照补齐。
     let missed = json!({"session":{"id":"s1","workspace_id":"w1","title":"离线修改","status":"running","updated_at_ms":92,
         "origin":{"type":"bot","bot_id":"mobile"},"has_bot_prompt":true}});
     host.event("core.session_updated", missed.clone()).await;
@@ -610,40 +660,60 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         .await;
     hello["since_seq"] = json!(since);
     hello["snapshot_mode"] = json!("compact");
-    let mut old_hello = hello.clone();
-    old_hello["stream_id"] = json!(uuid::Uuid::new_v4().to_string());
-    phone_send(&mut relay, "conn-2", old_hello).await;
+    hello["stream_id"] = json!(stream_id);
+    phone_send(&mut relay, "conn-2", hello.clone()).await;
     let reset = phone_receive(&mut relay, "conn-2").await;
     assert_eq!(reset["type"], "auth.ok");
-    assert_eq!(reset["stream_id"], stream_id);
-    assert_eq!(reset["latest_seq"], since + 2);
+    let new_stream_id = reset["stream_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_stream_id, stream_id);
+    assert_eq!(
+        uuid::Uuid::parse_str(&new_stream_id)
+            .unwrap()
+            .get_version_num(),
+        4
+    );
+    assert_eq!(reset["latest_seq"], 0);
+    assert_eq!(reset["snapshot"]["list_revision"], 1);
     assert_eq!(reset["snapshot"]["sessions"][0]["title"], "离线修改");
+    assert_eq!(reset["snapshot"]["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(reset["missed_events"], json!([]));
+    host.find("one online phone after reconnecting", |frame| {
+        pixel_status(frame, "在线")
+    })
+    .await;
 
-    hello["stream_id"] = json!(stream_id);
+    // 仍有连接在线时，新游标（非 0）可按 seq 连续重放 missed_events。
+    let first_live = json!({"session":{"id":"s1","workspace_id":"w1","title":"在线续流","status":"running","updated_at_ms":91,
+        "origin":{"type":"bot","bot_id":"mobile"},"has_bot_prompt":true}});
+    host.event("core.session_updated", first_live.clone()).await;
+    let first_summary = summary_after(&mut relay, "conn-2", "core.session_updated", &first_live).await;
+    let live_seq = first_summary["seq"].as_u64().unwrap();
+    assert!(live_seq > 0);
+    hello["stream_id"] = json!(new_stream_id);
+    hello["since_seq"] = json!(live_seq);
+    host.event("core.session_updated", missed.clone()).await;
+    let live_summary = summary_after(&mut relay, "conn-2", "core.session_updated", &missed).await;
+    let live_list_rev = live_summary["data"]["list_revision"].as_u64().unwrap();
+    assert_eq!(live_list_rev, 3);
     phone_send(&mut relay, "conn-2", hello.clone()).await;
     let resumed = phone_receive(&mut relay, "conn-2").await;
     assert_eq!(resumed["type"], "auth.ok");
-    assert_eq!(resumed["stream_id"], stream_id);
-    assert_eq!(resumed["latest_seq"], since + 2);
-    assert_eq!(resumed["snapshot"]["list_revision"], 3);
+    assert_eq!(resumed["stream_id"], new_stream_id);
+    assert_eq!(resumed["latest_seq"], live_seq + 2);
+    assert_eq!(resumed["snapshot"]["list_revision"], live_list_rev);
     assert_eq!(resumed["snapshot"]["sessions"][0]["title"], "离线修改");
     assert_eq!(resumed["snapshot"]["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(
         resumed["missed_events"],
         json!([
-            {"type":"event","seq":since+1,"event":"core.session_updated","data":missed},
-            {"type":"event","seq":since+2,"event":"mobile.summary_updated","data":{
-                "list_revision":3,"session_total":3,
+            {"type":"event","seq":live_seq+1,"event":"core.session_updated","data":missed},
+            {"type":"event","seq":live_seq+2,"event":"mobile.summary_updated","data":{
+                "list_revision":live_list_rev,"session_total":3,
                 "workspace_session_totals":resumed["snapshot"]["workspace_session_totals"],
                 "workspace_activity":resumed["snapshot"]["workspace_activity"],
             }}
         ])
     );
-    host.find("one online phone after resuming", |frame| {
-        pixel_status(frame, "在线")
-    })
-    .await;
 
     let deleted = json!({"session_id":"archived"});
     assert!(resumed["snapshot"]["sessions"]
@@ -656,7 +726,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(
         summary["data"],
         json!({
-            "list_revision":4,"session_total":2,"workspace_session_totals":{"w1":1,"w2":1,"w3":0},
+            "list_revision":live_list_rev+1,"session_total":2,"workspace_session_totals":{"w1":1,"w2":1,"w3":0},
             "workspace_activity":{
                 "w1":{"pending":1,"running":1,"latest_updated_at_ms":92},
                 "w2":{"pending":0,"running":0,"latest_updated_at_ms":80},
@@ -671,7 +741,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(
         summary["data"],
         json!({
-            "list_revision":5,"session_total":1,"workspace_session_totals":{"w1":1},
+            "list_revision":live_list_rev+2,"session_total":1,"workspace_session_totals":{"w1":1},
             "workspace_activity":{"w1":{"pending":1,"running":1,"latest_updated_at_ms":92}}
         })
     );

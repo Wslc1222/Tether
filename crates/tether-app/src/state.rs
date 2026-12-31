@@ -16,6 +16,7 @@ use crate::icons::register_runner_icon;
 mod tests;
 
 const RECENT_TIMELINES: usize = 8;
+const TIMELINE_BUDGET: usize = 96 << 20;
 
 #[derive(Default)]
 struct Timeline {
@@ -24,6 +25,7 @@ struct Timeline {
     snapshot_tail: Option<String>,
     replaying_snapshot: bool,
     dirty_from: Cell<Option<usize>>,
+    estimated_bytes: Cell<Option<usize>>,
 }
 
 impl Timeline {
@@ -66,28 +68,30 @@ impl Timeline {
         }
     }
 
+    fn merge_delta(last: &mut SessionEvent, event: &SessionEvent) -> bool {
+        if event.request_id.is_none() || last.request_id != event.request_id {
+            return false;
+        }
+        use SessionEventKind::{AssistantDelta, ThoughtDelta};
+        match (&mut last.kind, &event.kind) {
+            (AssistantDelta { text }, AssistantDelta { text: delta })
+            | (ThoughtDelta { text }, ThoughtDelta { text: delta }) => {
+                text.push_str(delta);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn merge(&mut self, event: SessionEvent) {
         let len = self.events.len();
-        if let Some(last) = self
+        if self
             .events
             .last_mut()
-            .filter(|last| event.request_id.is_some() && last.request_id == event.request_id)
+            .is_some_and(|last| Self::merge_delta(last, &event))
         {
-            match (&mut last.kind, &event.kind) {
-                (
-                    SessionEventKind::AssistantDelta { text },
-                    SessionEventKind::AssistantDelta { text: delta },
-                )
-                | (
-                    SessionEventKind::ThoughtDelta { text },
-                    SessionEventKind::ThoughtDelta { text: delta },
-                ) => {
-                    text.push_str(delta);
-                    self.mark_dirty(len - 1);
-                    return;
-                }
-                _ => {}
-            }
+            self.mark_dirty(len - 1);
+            return;
         }
         if event.request_id.is_some()
             && matches!(
@@ -147,6 +151,7 @@ impl Timeline {
     }
 
     fn mark_dirty(&self, index: usize) {
+        self.estimated_bytes.set(None);
         self.dirty_from.set(Some(
             self.dirty_from
                 .get()
@@ -168,15 +173,132 @@ pub(crate) struct SessionTimeline {
 
 impl Timeline {
     fn load(runtime: &TetherRuntime, session_id: &str) -> Result<Self, RuntimeError> {
-        let events = runtime.list_session_events(session_id)?;
-        let mut timeline = Self {
-            snapshot_tail: events.last().map(|event| event.id.clone()),
-            ..Self::default()
-        };
-        for event in events {
+        // 存储按 before_id 从尾部翻页。页内先合并连续分片，最后正序处理跨页
+        // 增量、计划和工具完成回写，保留未合并的快照尾 ID 供实时流去重。
+        let mut timeline = Self::default();
+        let mut pages = Vec::new();
+        let mut before = None;
+        loop {
+            let mut page = runtime.list_session_events_page(session_id, before.as_deref(), 200)?;
+            if before.is_none() {
+                timeline.snapshot_tail = page.events.last().map(|event| event.id.clone());
+            }
+            page.events
+                .dedup_by(|next, last| Self::merge_delta(last, next));
+            page.events.shrink_to_fit();
+            before = page.events.first().map(|event| event.id.clone());
+            pages.push(page.events);
+            if !page.has_older {
+                break;
+            }
+        }
+        for event in pages.into_iter().rev().flatten() {
             timeline.merge(event);
         }
+        timeline.events.shrink_to_fit();
+        for event in &mut timeline.events {
+            if let SessionEventKind::AssistantDelta { text }
+            | SessionEventKind::ThoughtDelta { text } = &mut event.kind
+            {
+                text.shrink_to_fit();
+            }
+        }
         Ok(timeline)
+    }
+
+    // 仅在淘汰时统计实际分配容量。未发生变更的时间线复用上次统计。
+    fn bytes(&self) -> usize {
+        use tether_core::ToolCallContent;
+        if let Some(bytes) = self.estimated_bytes.get() {
+            return bytes;
+        }
+        let optional = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let mut bytes = self.events.capacity() * size_of::<SessionEvent>()
+            + optional(&self.snapshot_tail)
+            + optional(&self.last_live_id);
+        for event in &self.events {
+            bytes +=
+                event.id.capacity() + event.session_id.capacity() + optional(&event.request_id);
+            bytes += match &event.kind {
+                SessionEventKind::AssistantDelta { text }
+                | SessionEventKind::ThoughtDelta { text } => text.capacity(),
+                SessionEventKind::Prompt {
+                    sender,
+                    text,
+                    images,
+                } => {
+                    sender.capacity()
+                        + text.capacity()
+                        + images.capacity() * size_of::<ImageAttachment>()
+                        + images
+                            .iter()
+                            .map(|image| {
+                                image.path.capacity()
+                                    + image.mime_type.capacity()
+                                    + optional(&image.name)
+                            })
+                            .sum::<usize>()
+                }
+                SessionEventKind::ToolCall {
+                    tool_name,
+                    summary,
+                    call_id,
+                    locations,
+                    content,
+                    ..
+                } => {
+                    tool_name.capacity()
+                        + summary.capacity()
+                        + optional(call_id)
+                        + locations.capacity() * size_of::<tether_core::ToolLocation>()
+                        + locations
+                            .iter()
+                            .map(|loc| loc.path.capacity())
+                            .sum::<usize>()
+                        + content.capacity() * size_of::<ToolCallContent>()
+                        + content
+                            .iter()
+                            .map(|part| match part {
+                                ToolCallContent::Text { text, .. } => text.capacity(),
+                                ToolCallContent::Diff {
+                                    path,
+                                    old_text,
+                                    new_text,
+                                    patch,
+                                    ..
+                                } => {
+                                    path.capacity()
+                                        + optional(old_text)
+                                        + optional(new_text)
+                                        + optional(patch)
+                                }
+                                ToolCallContent::Terminal {
+                                    command, output, ..
+                                } => optional(command) + output.capacity(),
+                            })
+                            .sum::<usize>()
+                }
+                SessionEventKind::Plan { entries } => {
+                    entries.capacity() * size_of::<tether_core::PlanEntry>()
+                        + entries
+                            .iter()
+                            .map(|entry| entry.content.capacity())
+                            .sum::<usize>()
+                }
+                SessionEventKind::Completed {
+                    summary,
+                    changed_files,
+                } => {
+                    summary.capacity()
+                        + changed_files.capacity() * size_of::<String>()
+                        + changed_files.iter().map(String::capacity).sum::<usize>()
+                }
+                SessionEventKind::Failed { message } => message.capacity(),
+                SessionEventKind::Cancelled => 0,
+            };
+        }
+        self.estimated_bytes.set(Some(bytes));
+        bytes
     }
 }
 
@@ -361,25 +483,38 @@ impl ConsoleState {
     }
 
     fn trim_timelines(&mut self) {
-        let mut recent: Vec<_> = self
-            .sessions
-            .iter_mut()
-            .filter(|row| {
-                row.timeline.is_some()
-                    && self.selected_session.as_ref() != Some(&row.session.id)
-                    && !self.referenced_sessions.contains(&row.session.id)
-                    && row.session.status != SessionStatus::Running
-                    && row.pending_question.is_none()
-                    && row.pending_approval.is_none()
-            })
-            .collect();
-        if recent.len() > RECENT_TIMELINES {
-            recent.select_nth_unstable_by_key(RECENT_TIMELINES, |row| {
-                std::cmp::Reverse(row.last_visit)
-            });
-            for row in &mut recent[RECENT_TIMELINES..] {
-                row.timeline = None;
+        self.trim_to_budget(TIMELINE_BUDGET);
+    }
+
+    fn trim_to_budget(&mut self, budget: usize) {
+        let mut bytes = 0;
+        let mut recent = Vec::new();
+        for row in &mut self.sessions {
+            let Some(timeline) = &row.timeline else {
+                continue;
+            };
+            let size = timeline.bytes();
+            bytes += size;
+            if self.selected_session.as_ref() != Some(&row.session.id)
+                && !self.referenced_sessions.contains(&row.session.id)
+                && row.session.status != SessionStatus::Running
+                && row.pending_question.is_none()
+                && row.pending_approval.is_none()
+                && row.save_error.is_none()
+            {
+                recent.push((row, size));
             }
+        }
+        if recent.len() <= RECENT_TIMELINES && bytes <= budget {
+            return;
+        }
+        recent.sort_unstable_by_key(|(row, _)| std::cmp::Reverse(row.last_visit));
+        while recent.len() > RECENT_TIMELINES || bytes > budget {
+            let Some((row, size)) = recent.pop() else {
+                break;
+            };
+            row.timeline = None;
+            bytes -= size;
         }
     }
 

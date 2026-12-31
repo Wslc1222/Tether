@@ -224,15 +224,22 @@ pub(crate) struct ThumbnailKey {
     pub(crate) size: ThumbnailSize,
 }
 
+pub(crate) fn pixel_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .filter_map(|index| image.as_bytes(index))
+        .map(<[u8]>::len)
+        .sum()
+}
+
 pub(crate) struct Thumbnail {
-    pub(crate) images: Vec<Arc<RenderImage>>,
+    image: Arc<RenderImage>,
     frame_ends: Vec<Duration>,
     started: Instant,
     bytes: usize,
 }
 
 impl Thumbnail {
-    fn new(images: Vec<Arc<RenderImage>>, delays: impl Iterator<Item = Duration>) -> Self {
+    fn new(image: Arc<RenderImage>, delays: impl Iterator<Item = Duration>) -> Self {
         let mut end = Duration::ZERO;
         let frame_ends = delays
             .map(|delay| {
@@ -240,13 +247,9 @@ impl Thumbnail {
                 end
             })
             .collect();
-        let bytes = images
-            .iter()
-            .flat_map(|image| (0..image.frame_count()).filter_map(|index| image.as_bytes(index)))
-            .map(<[u8]>::len)
-            .sum();
+        let bytes = pixel_bytes(&image);
         Self {
-            images,
+            image,
             frame_ends,
             started: Instant::now(),
             bytes,
@@ -254,13 +257,11 @@ impl Thumbnail {
     }
 
     pub(crate) fn drop_from_window(&self, window: &mut gpui_kit::Window) {
-        for image in &self.images {
-            let _ = window.drop_image(image.clone());
-        }
+        let _ = window.drop_image(self.image.clone());
     }
 
     pub(crate) fn animated(&self) -> bool {
-        self.frame_ends.len() > 1
+        self.image.frame_count() > 1
     }
 
     pub(crate) fn frame(&self, animate: bool) -> (Arc<RenderImage>, usize) {
@@ -272,11 +273,7 @@ impl Thumbnail {
         } else {
             0
         };
-        if self.images.len() == 1 {
-            (self.images[0].clone(), index)
-        } else {
-            (self.images[index].clone(), 0)
-        }
+        (self.image.clone(), index)
     }
 }
 
@@ -376,9 +373,31 @@ pub(crate) fn load_thumbnail(
     key: &ThumbnailKey,
     svg_renderer: SvgRenderer,
 ) -> Option<Arc<Thumbnail>> {
+    decode_preview(
+        PreviewSource::File(&key.path),
+        key.size.pixels(),
+        true,
+        svg_renderer,
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) enum PreviewSource<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn decode_preview(
+    input: PreviewSource<'_>,
+    (width, height): (usize, usize),
+    cover: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<Thumbnail>> {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2_foundation::{
-        NSDictionary, NSMutableData, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL,
+        NSData, NSDictionary, NSMutableData, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString,
+        NSURL,
     };
     use std::{
         ffi::c_void,
@@ -407,6 +426,10 @@ pub(crate) fn load_thumbnail(
             index: usize,
             options: *const c_void,
         ) -> *mut NSDictionary<NSString, NSObject>;
+        fn CGImageSourceCreateWithData(
+            data: &NSData,
+            options: &NSDictionary<NSString, NSNumber>,
+        ) -> *mut c_void;
         fn CGImageSourceCreateWithURL(
             url: &NSURL,
             options: &NSDictionary<NSString, NSNumber>,
@@ -470,10 +493,16 @@ pub(crate) fn load_thumbnail(
 
     autoreleasepool(|_| unsafe {
         // Foundation 的 URL、字典和可变数据与 ImageIO 的 CF 参数桥接兼容。
-        let url = NSURL::from_file_path(&key.path)?;
         let no = NSNumber::new_bool(false);
         let source_options = NSDictionary::from_slices(&[&*kCGImageSourceShouldCache], &[&*no]);
-        let source = OwnedCf::new(CGImageSourceCreateWithURL(&url, &source_options))?;
+        let source = OwnedCf::new(match input {
+            PreviewSource::File(path) => {
+                CGImageSourceCreateWithURL(&*NSURL::from_file_path(path)?, &source_options)
+            }
+            PreviewSource::Bytes(bytes) => {
+                CGImageSourceCreateWithData(&NSData::with_bytes(bytes), &source_options)
+            }
+        })?;
         let kind = CGImageSourceGetType(source.0).as_ref()?;
         let timings = if kind == &*NSString::from_str("com.compuserve.gif") {
             Some((
@@ -499,18 +528,32 @@ pub(crate) fn load_thumbnail(
             return None;
         }
 
-        let (width, height) = key.size.pixels();
         // 特长动图按输出帧预算同比缩小，保留所有帧与延时。
-        let scale = (ANIMATED_THUMBNAIL_BYTES as f64
-            / (frame_count as f64 * width as f64 * height as f64 * 4.))
-            .sqrt()
-            .min(1.);
+        let scale = if cover {
+            (ANIMATED_THUMBNAIL_BYTES as f64
+                / (frame_count as f64 * width as f64 * height as f64 * 4.))
+                .sqrt()
+                .min(1.)
+        } else {
+            1.
+        };
         let width = (width as f64 * scale).max(1.) as usize;
         let height = (height as f64 * scale).max(1.) as usize;
         let color_space = OwnedCf::new(CGColorSpaceCreateWithName(&*kCGColorSpaceSRGB))?;
-        let png_kind = NSString::from_str("public.png");
+        let animated = frame_count > 1;
+        let output = NSMutableData::new();
+        let kind = NSString::from_str(if animated {
+            "com.compuserve.gif"
+        } else {
+            "public.png"
+        });
+        let destination = OwnedCf::new(CGImageDestinationCreateWithData(
+            &output,
+            &kind,
+            frame_count,
+            ptr::null(),
+        ))?;
         let yes = NSNumber::new_bool(true);
-        let mut images = Vec::with_capacity(frame_count);
         let mut delays = Vec::with_capacity(frame_count);
 
         for index in 0..frame_count {
@@ -532,11 +575,15 @@ pub(crate) fn load_thumbnail(
                 if source_width == 0 || source_height == 0 {
                     return None;
                 }
+                // 未超过显示上限的图片直接走 GPUI 原格式解码，保留动画颜色和精确帧延迟。
+                if !cover && source_width <= width && source_height <= height {
+                    return None;
+                }
                 // 解码时保留 Cover 所需的短边像素，避免极端长宽比被先缩糊。
-                let cover =
-                    (width as f64 / source_width as f64).max(height as f64 / source_height as f64);
-                let max_side =
-                    (source_width.max(source_height) as f64 * cover.min(1.)).ceil() as usize;
+                let x = width as f64 / source_width as f64;
+                let y = height as f64 / source_height as f64;
+                let scale = if cover { x.max(y) } else { x.min(y) }.min(1.);
+                let max_side = (source_width.max(source_height) as f64 * scale).ceil() as usize;
                 let max_side = NSNumber::new_usize(max_side);
                 let options = NSDictionary::from_slices(
                     &[
@@ -549,47 +596,35 @@ pub(crate) fn load_thumbnail(
                 let decoded = OwnedCf::new(CGImageSourceCreateThumbnailAtIndex(
                     source.0, index, &options,
                 ))?;
-                let decoded_width = CGImageGetWidth(decoded.0) as f64;
-                let decoded_height = CGImageGetHeight(decoded.0) as f64;
-                let scale = (width as f64 / decoded_width).max(height as f64 / decoded_height);
-                let drawn_width = decoded_width * scale;
-                let drawn_height = decoded_height * scale;
-                let rect = NSRect::new(
-                    NSPoint::new(
-                        (width as f64 - drawn_width) / 2.,
-                        (height as f64 - drawn_height) / 2.,
-                    ),
-                    NSSize::new(drawn_width, drawn_height),
-                );
-                // CoreGraphics 的 kCGImageAlphaPremultipliedLast = 1，kCGInterpolationHigh = 3。
-                let bitmap = OwnedCf::new(CGBitmapContextCreate(
-                    ptr::null_mut(),
-                    width,
-                    height,
-                    8,
-                    0,
-                    color_space.0,
-                    1,
-                ))?;
-                CGContextSetInterpolationQuality(bitmap.0, 3);
-                CGContextDrawImage(bitmap.0, rect, decoded.0);
-                let cropped = OwnedCf::new(CGBitmapContextCreateImage(bitmap.0))?;
-                let png = NSMutableData::new();
-                let destination = OwnedCf::new(CGImageDestinationCreateWithData(
-                    &png,
-                    &png_kind,
-                    1,
-                    ptr::null(),
-                ))?;
-                CGImageDestinationAddImage(destination.0, cropped.0, ptr::null());
-                if !CGImageDestinationFinalize(destination.0) {
-                    return None;
-                }
-                images.push(
-                    Image::from_bytes(ImageFormat::Png, png.to_vec())
-                        .to_image_data(svg_renderer.clone())
-                        .ok()?,
-                );
+                let cropped = if !cover {
+                    decoded
+                } else {
+                    let decoded_width = CGImageGetWidth(decoded.0) as f64;
+                    let decoded_height = CGImageGetHeight(decoded.0) as f64;
+                    let scale = (width as f64 / decoded_width).max(height as f64 / decoded_height);
+                    let drawn_width = decoded_width * scale;
+                    let drawn_height = decoded_height * scale;
+                    let rect = NSRect::new(
+                        NSPoint::new(
+                            (width as f64 - drawn_width) / 2.,
+                            (height as f64 - drawn_height) / 2.,
+                        ),
+                        NSSize::new(drawn_width, drawn_height),
+                    );
+                    // CoreGraphics 的 kCGImageAlphaPremultipliedLast = 1，kCGInterpolationHigh = 3。
+                    let bitmap = OwnedCf::new(CGBitmapContextCreate(
+                        ptr::null_mut(),
+                        width,
+                        height,
+                        8,
+                        0,
+                        color_space.0,
+                        1,
+                    ))?;
+                    CGContextSetInterpolationQuality(bitmap.0, 3);
+                    CGContextDrawImage(bitmap.0, rect, decoded.0);
+                    OwnedCf::new(CGBitmapContextCreateImage(bitmap.0))?
+                };
                 let delay = timings
                     .and_then(|(dictionary, unclamped, clamped)| {
                         let properties = properties
@@ -605,11 +640,39 @@ pub(crate) fn load_thumbnail(
                         Duration::try_from_secs_f64(seconds).ok()
                     })
                     .unwrap_or(Duration::from_millis(100));
+                if animated {
+                    let seconds = NSNumber::new_f64(delay.as_secs_f64());
+                    let gif =
+                        NSDictionary::from_slices(&[&*kCGImagePropertyGIFDelayTime], &[&*seconds]);
+                    let properties =
+                        NSDictionary::from_slices(&[&*kCGImagePropertyGIFDictionary], &[&*gif]);
+                    CGImageDestinationAddImage(
+                        destination.0,
+                        cropped.0,
+                        ptr::from_ref(&*properties).cast(),
+                    );
+                } else {
+                    CGImageDestinationAddImage(destination.0, cropped.0, ptr::null());
+                }
                 delays.push(delay);
                 Some(())
             })?;
         }
-        Some(Arc::new(Thumbnail::new(images, delays.into_iter())))
+        if !CGImageDestinationFinalize(destination.0) {
+            return None;
+        }
+        let format = if animated {
+            ImageFormat::Gif
+        } else {
+            ImageFormat::Png
+        };
+        let image = Image::from_bytes(format, output.to_vec())
+            .to_image_data(svg_renderer)
+            .ok()?;
+        if image.frame_count() != frame_count {
+            return None;
+        }
+        Some(Arc::new(Thumbnail::new(image, delays.into_iter())))
     })
 }
 
@@ -629,5 +692,33 @@ pub(crate) fn load_thumbnail(
             Duration::from_secs_f64(f64::from(numerator) / f64::from(denominator) / 1000.)
         })
         .collect();
-    Some(Arc::new(Thumbnail::new(vec![image], delays.into_iter())))
+    Some(Arc::new(Thumbnail::new(image, delays.into_iter())))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn animated_thumbnail_shares_one_image_id_and_keeps_frame_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = ThumbnailKey {
+        path: dir.path().join("animation.gif"),
+        size: ThumbnailSize::Chat,
+    };
+    fs::write(&key.path, tests::animated_gif()).unwrap();
+    let thumbnail = load_thumbnail(&key, SvgRenderer::new(Arc::new(()))).unwrap();
+    let (image, first) = thumbnail.frame(false);
+    assert_eq!(first, 0);
+    assert_eq!(image.frame_count(), 25);
+    assert_eq!(thumbnail.frame(true).0.id, image.id);
+    assert_eq!(thumbnail.bytes, 25 * 240 * 180 * 4);
+    assert_eq!(thumbnail.frame_ends[1], Duration::from_millis(200));
+    for i in 0..25 {
+        assert_eq!(
+            &image.as_bytes(i).unwrap()[..4],
+            if i % 2 == 0 {
+                &[0, 0, 255, 255]
+            } else {
+                &[0, 255, 0, 255]
+            }
+        );
+    }
 }

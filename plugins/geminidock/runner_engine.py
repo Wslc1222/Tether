@@ -13,10 +13,14 @@ from contextlib import suppress
 from pathlib import Path
 
 HEARTBEAT = 8
+MIN_POLL_INTERVAL = 0.25
 ALLOCATE_TIMEOUT = 120
 DISPATCH_TIMEOUT = 480
 STOP_TIMEOUT = 12
 STALE_TIMEOUT = 600
+# 多轮续跑外层安全上限：单轮 timeout_min（× 60s）乘以最大续跑倍数，再加收尾缓冲。
+MAX_CONTINUE_MULTIPLIER = 3
+DEADLINE_GRACE_SEC = 120
 ERRORS = {
     2: "请检查工作区、任务书和命令参数",
     11: "请解锁屏幕后重试",
@@ -91,6 +95,11 @@ class Job:
         self.killed = False
         self.path = None
 
+    @staticmethod
+    def _signal_group(proc, sig):
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, sig)
+
     def cancel(self):
         with self.lock:
             if self.terminal or self.cancelled:
@@ -98,7 +107,7 @@ class Job:
             self.cancelled = True
             if self.proc:
                 self.stop_deadline = time.monotonic() + STOP_TIMEOUT
-                self.proc.terminate()
+                self._signal_group(self.proc, signal.SIGTERM)
 
     def command(self, args, timeout, tick=None):
         if not self.path:
@@ -126,15 +135,14 @@ class Job:
         finally:
             if proc.poll() is None:
                 with self.lock:
-                    if not self.cancelled:
+                    if not self.stop_deadline:
                         self.stop_deadline = time.monotonic() + STOP_TIMEOUT
-                        proc.terminate()
+                        self._signal_group(proc, signal.SIGTERM)
                 try:
                     proc.wait(timeout=max(0, self.stop_deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     self.killed = True
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
+                    self._signal_group(proc, signal.SIGKILL)
                     proc.wait()
             for reader in readers:
                 reader.join(timeout=0.5)
@@ -212,9 +220,32 @@ class Turn(Job):
         self.cid = (request.get("external_session_id") or "").strip()
         self.reported_cid = self.cid
         self.state_dir = Path(self.env.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
+        poll_sec = settings.get("poll_sec", 2)
+        try:
+            poll_sec = float(poll_sec)
+        except (TypeError, ValueError):
+            poll_sec = 2.0
+        self.poll_interval = max(MIN_POLL_INTERVAL, poll_sec)
+        self.next_state_poll = 0.0
+        self._last_state = {}
+        self._last_mtime_ns = None
         self.started = time.monotonic()
         self.next_ping = self.started + HEARTBEAT
-        self.deadline = self.started + settings.get("timeout_min", 15) * 180 + 120
+        timeout_min = settings.get("timeout_min", 15)
+        self.deadline = (
+            self.started + timeout_min * 60 * MAX_CONTINUE_MULTIPLIER + DEADLINE_GRACE_SEC
+        )
+
+    def _latest_mtime_ns(self):
+        if not self.task or not self.state_file:
+            return None
+        latest_ns = None
+        for path in (self.task, self.state_file, self.task / ".alive", self.task / "result.md"):
+            with suppress(OSError):
+                mtime_ns = path.lstat().st_mtime_ns
+                if latest_ns is None or mtime_ns > latest_ns:
+                    latest_ns = mtime_ns
+        return latest_ns
 
     def progress(self, label, status="in_progress"):
         minutes, seconds = divmod(int(time.monotonic() - self.started), 60)
@@ -259,7 +290,12 @@ class Turn(Job):
         if active and now >= self.deadline:
             raise TaskError("Gemini.app 已超过总时间上限")
         if self.phase != "allocating":
-            data = self.state(proc.pid)
+            if not active or (not self.cancelled and now >= self.next_state_poll):
+                data = self.state(proc.pid)
+                self._last_state = data
+                self.next_state_poll = now + self.poll_interval
+            else:
+                data = self._last_state
             status = data.get("status")
             cid = (data.get("conv_id") or "").strip()
             if not active:
@@ -280,20 +316,23 @@ class Turn(Job):
                     self.reported_cid = self.cid
                 if dispatched:
                     self.emit("turn_dispatched")
+                    self.progress("运行中")
+                    self._last_mtime_ns = self._latest_mtime_ns()
+                    self.next_ping = max(self.next_ping, now + self.poll_interval)
             elif active and now >= self.dispatch_deadline:
                 raise TaskError("Gemini.app 派发超时，请检查挂载与队列")
             if not active and proc.returncode == 0 and not data:
                 raise TaskError("未找到属于本轮的任务状态，已拒绝读取结果")
-        if active and now >= self.next_ping:
-            if self.phase == "running":
-                latest = max(self.task.stat().st_mtime, self.state_file.stat().st_mtime)
-                for name in (".alive", "result.md"):
-                    with suppress(FileNotFoundError):
-                        latest = max(latest, (self.task / name).lstat().st_mtime)
-                if time.time() - latest >= STALE_TIMEOUT:
+        if active and self.phase == "running" and now >= self.next_ping:
+            latest_ns = self._latest_mtime_ns()
+            if latest_ns is not None:
+                if time.time() - latest_ns / 1_000_000_000 >= STALE_TIMEOUT:
                     raise TaskError("任务状态和文件长时间无更新，已停止等待")
-            self.progress({"allocating": "创建专属对话中", "dispatching": "派发中",
-                           "running": "运行中"}[self.phase])
+                if self._last_mtime_ns is None:
+                    self._last_mtime_ns = latest_ns
+                elif latest_ns > self._last_mtime_ns:
+                    self._last_mtime_ns = latest_ns
+                    self.emit("activity")
             self.next_ping = now + HEARTBEAT
 
     def execute(self):
@@ -308,6 +347,7 @@ class Turn(Job):
         self.check_root()
         self.path = binary(self.settings)
         if not self.cid:
+            self.progress("创建专属对话中")
             self.cid = self.prepare(self.workspace, self.monitor)
         if self.cancelled:
             return ""
@@ -343,7 +383,11 @@ class Turn(Job):
             if not idle:
                 raise TaskError("新建的 Gemini.app 对话已被其他任务占用或使用，已停止派发，请重试")
         self.phase = "dispatching"
+        self.next_state_poll = 0.0
+        self._last_state = {}
+        self._last_mtime_ns = None
         self.dispatch_deadline = time.monotonic() + DISPATCH_TIMEOUT
+        self.progress("派发中")
         code, _ = self.command(args, max(0, self.deadline - time.monotonic()), self.monitor)
         if code:
             raise TaskError(exit_message("任务", code))

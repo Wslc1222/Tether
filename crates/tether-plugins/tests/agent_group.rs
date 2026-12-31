@@ -140,6 +140,7 @@ enum RunnerStep {
         call_id: &'static str,
         ok: Option<bool>,
     },
+    Pause(oneshot::Sender<sync_mpsc::Sender<()>>),
     AcceptSteer(oneshot::Sender<RunnerSteer>),
     Approve(oneshot::Sender<ApprovalDecision>),
     Ask(oneshot::Sender<UserQuestionResponse>),
@@ -250,6 +251,13 @@ impl AgentRunner for SyntheticRunner {
                         locations: Vec::new(),
                         content: Vec::new(),
                     }))?;
+                }
+                Ok(RunnerStep::Pause(ready)) => {
+                    let (release, resume) = sync_mpsc::channel();
+                    let _ = ready.send(release);
+                    resume
+                        .recv_timeout(WAIT)
+                        .map_err(|err| RunnerError::Runtime(err.to_string()))?;
                 }
                 Ok(RunnerStep::AcceptSteer(reply)) => {
                     let deadline = std::time::Instant::now() + WAIT;
@@ -538,18 +546,22 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         fixture
             .wait_view(HeaderTools, |view| action(view, "view_options").is_some())
             .await;
+        // 工具和事件通过独立 RPC 注册，宿主可能并发处理。等两个目录都就绪。
+        let directory = &fixture.runtime.bot_tools;
+        let mut changes = directory.subscribe();
         timeout(WAIT, async {
-            while fixture
-                .runtime
-                .bot_tools
+            while directory
                 .get_for(ToolTarget::Bots, "agent-group.list_groups")
                 .is_none()
+                || directory
+                    .get_event_for(ToolTarget::Bots, "agent-group.control_required")
+                    .is_none()
             {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                changes.changed().await.unwrap();
             }
         })
         .await
-        .expect("等待 agent-group 注册 MCP 工具超时");
+        .expect("等待 agent-group 注册 MCP 工具和事件超时");
         assert_eq!(
             fixture.host.snapshot(PLUGIN).unwrap().state,
             PluginState::Running
@@ -2332,6 +2344,10 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
     assert_eq!(queued["dispatches"][0]["queued_count"], 1);
     group.no_turn().await;
 
+    // 本用例验证插话回执先到。若旧轮先退出，新轮 Prompt 可先行确认 started。
+    let (ready, paused) = oneshot::channel();
+    active.steps.send(RunnerStep::Pause(ready)).unwrap();
+    let release = timeout(WAIT, paused).await.unwrap().unwrap();
     let steered = group
         .tool(
             ToolTarget::Bots,
@@ -2340,6 +2356,7 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
         )
         .await;
     assert_eq!(steered["dispatches"][0]["delivery"], "steered");
+    release.send(()).unwrap();
     let corrected = group.next_turn("成员 A").await;
     assert_eq!(corrected.request.session_id, session_id);
     assert_ne!(corrected.request.request_id, active.request.request_id);

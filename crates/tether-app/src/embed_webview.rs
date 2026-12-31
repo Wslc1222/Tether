@@ -41,6 +41,9 @@ use crate::{
 
 const INITIAL_HEIGHT: f32 = 280.;
 const MAX_CACHED_VIEWS: usize = 4;
+const MAX_POPUPS: usize = 4;
+// 打开接口提供标题和原始 HTML。主题变化不影响来源身份。
+type PopupSource = (SharedString, SharedString);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEIGHT_HANDLER: &str = "tetherEmbedHeight";
 const LINK_HANDLER: &str = "tetherEmbedLink";
@@ -612,7 +615,7 @@ pub(crate) struct EmbedWebViewHost {
     cached_slots: Vec<Weak<RefCell<EmbedSlotState>>>,
     max_cached_views: usize,
     idle_timeout: Duration,
-    popups: HashMap<usize, Popup>,
+    popups: HashMap<PopupSource, Popup>,
 }
 
 impl Default for EmbedWebViewHost {
@@ -680,6 +683,9 @@ impl EmbedWebViewHost {
         self.occluded = occluded;
         self.timeline_preview = None;
         self.viewport = None;
+        if self.shown.is_empty() {
+            return;
+        }
         for view in &self.shown {
             view.active.set(false);
         }
@@ -828,7 +834,10 @@ impl EmbedWebViewHost {
     }
 
     pub(crate) fn end_frame(&mut self, window: &Window, palette: Palette) {
-        self.finish_views(|| ensure_gpui_first_responder(window));
+        // 上次离屏时已安排单次回收，此后空帧无需再扫描缓存。独立窗口仍要同步主题。
+        if !self.shown.is_empty() || !self.painting.is_empty() {
+            self.finish_views(|| ensure_gpui_first_responder(window));
+        }
         for popup in self.popups.values() {
             popup.web.sync_theme(palette);
         }
@@ -843,6 +852,24 @@ impl EmbedWebViewHost {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
+        let key = (title.clone(), html.clone());
+        let existing = host
+            .borrow()
+            .popups
+            .get(&key)
+            .map(|popup| popup.window.clone());
+        if let Some(window) = existing {
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
+            window.makeKeyAndOrderFront(None);
+            return;
+        }
+        if host.borrow().popups.len() >= MAX_POPUPS {
+            // 不替用户关闭可能带有未保存交互状态的窗口。
+            objc2_app_kit::NSBeep();
+            return;
+        }
         // SAFETY: 窗口与关闭委托在主线程创建，由宿主持有直到 windowWillClose:。
         let window = unsafe {
             let window = NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -857,7 +884,6 @@ impl EmbedWebViewHost {
             window.setReleasedWhenClosed(false);
             window
         };
-        let key = Retained::as_ptr(&window) as usize;
         let Some(content) = window.contentView() else {
             return;
         };
@@ -873,7 +899,7 @@ impl EmbedWebViewHost {
         // SAFETY: 委托弱引用宿主，窗口关闭时移除宿主持有的窗口与 WebView。
         let delegate: Retained<PopupDelegate> = unsafe {
             msg_send![
-                super(PopupDelegate::alloc(mtm).set_ivars((Rc::downgrade(host), key))),
+                super(PopupDelegate::alloc(mtm).set_ivars((Rc::downgrade(host), key.clone()))),
                 init
             ]
         };
@@ -923,7 +949,7 @@ struct Popup {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = (Weak<RefCell<EmbedWebViewHost>>, usize)]
+    #[ivars = (Weak<RefCell<EmbedWebViewHost>>, PopupSource)]
     struct PopupDelegate;
 
     unsafe impl NSObjectProtocol for PopupDelegate {}
@@ -1402,7 +1428,32 @@ pub(crate) mod tests {
             );
             (popup.window.clone(), popup.web.view.clone())
         };
-        window.close();
+        EmbedWebViewHost::open_window(
+            &host,
+            "交互预览".into(),
+            "<title>交互预览</title>".into(),
+            Palette::new(true),
+        );
+        assert_eq!(host.borrow().popups.len(), 1);
+        assert_eq!(host.borrow().popups.values().next().unwrap().window, window);
+        for n in 1..=MAX_POPUPS {
+            EmbedWebViewHost::open_window(
+                &host,
+                "交互预览".into(),
+                format!("<div>{n}</div>").into(),
+                Palette::new(false),
+            );
+        }
+        assert_eq!(host.borrow().popups.len(), MAX_POPUPS);
+        let windows: Vec<_> = host
+            .borrow()
+            .popups
+            .values()
+            .map(|p| p.window.clone())
+            .collect();
+        for popup in windows {
+            popup.close();
+        }
         assert!(host.borrow().popups.is_empty());
         assert!(unsafe { view.superview() }.is_none());
     }

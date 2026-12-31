@@ -1106,13 +1106,22 @@ pub(crate) fn layout_webview(
     if !view.wantsLayer() {
         view.setWantsLayer(true);
     }
-    view.setClipsToBounds(true);
+    if !view.clipsToBounds() {
+        view.setClipsToBounds(true);
+    }
     // SAFETY: 在主线程上访问当前 WKWebView 持有的 CALayer，cornerRadius 为 CGFloat。
     unsafe {
+        const CORNER_RADIUS: f64 = 19.0;
         let layer: *mut objc2::runtime::AnyObject = msg_send![view, layer];
         if !layer.is_null() {
-            let _: () = msg_send![layer, setCornerRadius: 19.0_f64];
-            let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+            let radius: f64 = msg_send![layer, cornerRadius];
+            if radius != CORNER_RADIUS {
+                let _: () = msg_send![layer, setCornerRadius: CORNER_RADIUS];
+            }
+            let masked: Bool = msg_send![layer, masksToBounds];
+            if !masked.as_bool() {
+                let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+            }
         }
     }
     if view.frame() != frame {
@@ -1394,6 +1403,24 @@ fn build_presentation_script(
         }, 80);
     }
 
+    function pause() {
+        observer.disconnect();
+        if (timer !== null) clearTimeout(timer);
+        if (routeTimer !== null) window.clearInterval(routeTimer);
+        timer = routeTimer = null;
+    }
+
+    function resume() {
+        if (!enabled || document.hidden || routeTimer !== null) return;
+        observer.observe(document, {
+            childList: true, subtree: true, attributes: true, attributeFilter: [...attributes]
+        });
+        // pushState 可能不伴随 DOM 变更或 popstate。
+        routeTimer = window.setInterval(() => {
+            if (location.pathname !== lastRoute) sync();
+        }, 1000);
+    }
+
     const observer = new MutationObserver(schedule);
     window.__tetherPagePresentation = {"#;
     let diagnostic_property = if diagnostics {
@@ -1405,30 +1432,28 @@ fn build_presentation_script(
         setEnabled(v, entry = expectedUrl) {
             enabled = v === true && entry === expectedUrl;
             if (!enabled) {
-                observer.disconnect();
-                if (timer !== null) clearTimeout(timer);
-                if (routeTimer !== null) window.clearInterval(routeTimer);
-                timer = routeTimer = null;
+                pause();
                 restore();
                 return;
             }
-            if (routeTimer === null) {
-                observer.observe(document, {
-                    childList: true, subtree: true, attributes: true, attributeFilter: [...attributes]
-                });
-                // pushState 可能不伴随 DOM 变更或 popstate。
-                routeTimer = window.setInterval(() => {
-                    if (location.pathname !== lastRoute) sync();
-                }, 1000);
-            }
+            if (document.hidden) pause();
+            else resume();
             sync(true);
         }
     };
     const onChange = () => sync();
+    const onVisibilityChange = () => {
+        if (document.hidden) {
+            pause();
+        } else if (enabled) {
+            resume();
+            sync();
+        }
+    };
     window.addEventListener("popstate", onChange);
     window.addEventListener("hashchange", onChange);
     window.addEventListener("resize", onChange);
-    document.addEventListener("visibilitychange", onChange);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     // 首次注入和显式切换允许预加载网页同步一次，后台 DOM 变更仍暂停扫描。
     window.__tetherPagePresentation.setEnabled(enabled);
 })"#;
@@ -3024,10 +3049,11 @@ pub(crate) mod tests {
                 function setTimeout(callback, delay) {{ tasks.push({{callback, delay}}); return tasks.at(-1); }}
                 function clearTimeout(task) {{ tasks.splice(tasks.indexOf(task), 1); }}
                 function queueMicrotask(callback) {{ setTimeout(callback, 0); }}
-                let mutate, observers = 0, sheets = 0, wrote = false;
+                let mutate, observers = 0, activeObservers = 0, sheets = 0, wrote = false;
                 class MutationObserver {{
-                    constructor(callback) {{ mutate = callback; }}
-                    observe() {{ observers++; }}
+                    constructor(callback) {{ mutate = callback; observers++; }}
+                    observe() {{ activeObservers++; }}
+                    disconnect() {{ if (activeObservers > 0) activeObservers--; }}
                 }}
                 function anchor(overrides = {{}}) {{
                     return Object.assign({{
@@ -3099,9 +3125,10 @@ pub(crate) mod tests {
                 document.hidden = true;
                 mutate();
                 events.visibilitychange();
-                if (tasks.length !== 0) throw new Error("隐藏网页不应排队扫描");
+                if (tasks.length !== 0 || activeObservers !== 0) throw new Error("隐藏网页不应排队扫描或保持观察器");
                 document.hidden = false;
                 events.visibilitychange();
+                if (activeObservers !== 1) throw new Error("恢复可见后应重连观察器");
                 const cleaned = flush();
                 return {{initial, stable, local, revealed, retained, afterResize, cleaned, observers, sheets}};
             }}
@@ -3278,11 +3305,13 @@ pub(crate) mod tests {
             if (microtasks.length !== 0 || scans !== beforeIdle) throw new Error("空闲时不应重扫");
             document.hidden = true;
             location.pathname = "/login";
+            events.visibilitychange();
+            if (observing || pollRoute || microtasks.length) throw new Error("隐藏网页应断开观察器并暂停路由轮询");
             mutate();
-            pollRoute();
             if (microtasks.length !== 0 || scans !== beforeIdle) throw new Error("隐藏网页不应重扫");
             document.hidden = false;
             events.visibilitychange();
+            if (!observing || !pollRoute) throw new Error("恢复可见后应重连观察器并恢复路由轮询");
             const afterVisibility = flush();
             location.pathname = "/dots/home";
             pollRoute();
@@ -3739,9 +3768,17 @@ pub(crate) mod tests {
             };
             class MutationObserver {
                 constructor(callback) { mutations = callback; }
-                observe(options, config) {
-                    if (!config.characterData) throw new Error("需要观察正文更新");
+                observe(target, config) {
+                    if (target === root) {
+                        if (!config.characterData) throw new Error("需要观察正文更新");
+                        if (config.attributeFilter?.includes("style")) {
+                            throw new Error("全局观察器不应监听高频 style 属性");
+                        }
+                    } else if (config.subtree) {
+                        throw new Error("局部 style 观察器不应开启 subtree");
+                    }
                 }
+                disconnect() {}
             }
             class Element {
                 constructor(tag, text = null, left = 0, width = 1000, selectors = []) {

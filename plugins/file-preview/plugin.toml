@@ -3,6 +3,7 @@ id = "file-preview"
 name = "文件预览"
 version = "1.0.0"
 entry = "python3 -B main.py"
+activation = "on_demand"
 description = "查看本会话产出、预览文件、对比工作区 Git 变更 Diff，在右侧面板或当前视图标签中编辑保存。"
 icon = "file-text"
 subscribe = ["workspaces", "sessions", "focus", "view_scope"]

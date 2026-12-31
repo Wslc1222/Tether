@@ -463,7 +463,7 @@ fn handles_failed_or_interrupted_turns_and_rpc_errors() {
 fn interrupts_active_turn_while_server_is_silent() {
     let token = CancellationToken::default();
     let control = RunnerControl::new(token.clone());
-    let (incoming, output) = mpsc::channel();
+    let (incoming, output) = control.event_channel();
     let (input, outgoing) = mpsc::channel();
     let worker = thread::spawn(move || {
         run_rpc(
@@ -505,7 +505,7 @@ fn interrupts_active_turn_while_server_is_silent() {
 fn steers_a_silent_active_turn_and_returns_unaccepted_prompts() {
     let control = std::sync::Arc::new(RunnerControl::default());
     let worker_control = control.clone();
-    let (incoming, output) = mpsc::channel();
+    let (incoming, output) = control.event_channel();
     let (input, outgoing) = mpsc::channel();
     let (events, received_events) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -601,7 +601,7 @@ fn steers_a_silent_active_turn_and_returns_unaccepted_prompts() {
 fn exchanges_user_input_without_blocking_output_and_replies_before_interrupt() {
     let control = std::sync::Arc::new(RunnerControl::default());
     let worker_control = control.clone();
-    let (incoming, output) = mpsc::channel();
+    let (incoming, output) = control.event_channel();
     let (input, outgoing) = mpsc::channel();
     let (events, received_events) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -970,7 +970,7 @@ fn cli_default_waits_for_native_approvals_and_declines_before_interrupting() {
     request.permission_mode = PermissionMode::CliDefault;
     let control = std::sync::Arc::new(RunnerControl::default());
     let worker_control = control.clone();
-    let (incoming, output) = mpsc::channel();
+    let (incoming, output) = control.event_channel();
     let (input, outgoing) = mpsc::channel();
     let (events, received) = mpsc::channel();
     let worker = thread::spawn(move || {

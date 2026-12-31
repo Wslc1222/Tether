@@ -326,3 +326,123 @@ fn measured_wide_text_wraps_inside_the_node_with_its_style_intact() {
         content
     );
 }
+
+#[test]
+fn scene_cache_reuses_layout_and_invalidates_on_theme_font_and_scale() {
+    use super::{
+        cached_scene, estimate_diagram_bytes, estimate_scene_bytes, f32_bits, hsla_bits, layout,
+        SceneFontKey, ScenePaletteKey,
+    };
+    use std::{cell::Cell, sync::Arc};
+
+    let code = "flowchart LR\nA[起点] --> B[终点]";
+    let diagram = parse(code).unwrap();
+    let base_font = SceneFontKey {
+        body: gpui_kit::font("Helvetica"),
+        mono: gpui_kit::font("Menlo"),
+        font_size_bits: f32_bits(layout::FONT_SIZE),
+        scale_bits: f32_bits(2.0),
+    };
+    let make_palette = |is_dark: bool, accent_l: f32| ScenePaletteKey {
+        is_dark,
+        colors: [hsla_bits(gpui_kit::hsla(0.5, 0.5, accent_l, 1.0)); 10],
+    };
+    let light_palette = make_palette(false, 0.4);
+    let calls = Cell::new(0usize);
+    let counting_measure = |line: &[Span]| {
+        calls.set(calls.get() + 1);
+        measure(line)
+    };
+
+    let first = cached_scene(code, &diagram, base_font.clone(), light_palette, counting_measure);
+    let calls_after_first = calls.get();
+    assert!(calls_after_first > 0);
+
+    // 相同代码、字体、缩放与配色必须命中缓存，不重复调用 measure。
+    let second = cached_scene(code, &diagram, base_font.clone(), light_palette, counting_measure);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(calls.get(), calls_after_first);
+
+    // 主题明暗或关键配色变化必须失效重建。
+    let dark_palette = make_palette(true, 0.4);
+    let third = cached_scene(code, &diagram, base_font.clone(), dark_palette, counting_measure);
+    assert!(!Arc::ptr_eq(&first, &third));
+    assert!(calls.get() > calls_after_first);
+    let calls_after_dark = calls.get();
+
+    let tinted_palette = make_palette(false, 0.7);
+    let fourth = cached_scene(code, &diagram, base_font.clone(), tinted_palette, counting_measure);
+    assert!(!Arc::ptr_eq(&first, &fourth));
+    assert!(calls.get() > calls_after_dark);
+    let calls_after_tint = calls.get();
+
+    // 正文字体、等宽字体、字号或缩放变化均须失效重建。
+    let mut alt_body = base_font.clone();
+    alt_body.body = gpui_kit::font("Georgia");
+    let by_body = cached_scene(code, &diagram, alt_body, light_palette, counting_measure);
+    assert!(!Arc::ptr_eq(&first, &by_body));
+    let calls_after_body = calls.get();
+    assert!(calls_after_body > calls_after_tint);
+
+    let mut alt_mono = base_font.clone();
+    alt_mono.mono = gpui_kit::font("Courier");
+    let by_mono = cached_scene(code, &diagram, alt_mono, light_palette, counting_measure);
+    assert!(!Arc::ptr_eq(&first, &by_mono));
+    let calls_after_mono = calls.get();
+    assert!(calls_after_mono > calls_after_body);
+
+    let mut alt_size = base_font.clone();
+    alt_size.font_size_bits = f32_bits(layout::FONT_SIZE + 1.0);
+    let by_size = cached_scene(code, &diagram, alt_size, light_palette, counting_measure);
+    assert!(!Arc::ptr_eq(&first, &by_size));
+    let calls_after_size = calls.get();
+    assert!(calls_after_size > calls_after_mono);
+
+    let mut alt_scale = base_font.clone();
+    alt_scale.scale_bits = f32_bits(1.0);
+    let by_scale = cached_scene(code, &diagram, alt_scale, light_palette, counting_measure);
+    assert!(!Arc::ptr_eq(&first, &by_scale));
+    assert!(calls.get() > calls_after_size);
+
+    // 字节估算应显著高于源码字面长度并随图表复杂度增长。
+    let small_diagram_bytes = estimate_diagram_bytes(&diagram);
+    let small_scene_bytes = estimate_scene_bytes(&first);
+    assert!(small_diagram_bytes > code.len());
+    assert!(small_scene_bytes > code.len());
+
+    let large_code = "flowchart LR\nA[长节点一] -->|标签| B[长节点二]\nB --> C[长节点三]\nC --> D[长节点四]";
+    let large_diagram = parse(large_code).unwrap();
+    let large_scene = cached_scene(
+        large_code,
+        &large_diagram,
+        base_font,
+        light_palette,
+        counting_measure,
+    );
+    assert!(estimate_diagram_bytes(&large_diagram) > small_diagram_bytes);
+    assert!(estimate_scene_bytes(&large_scene) > small_scene_bytes);
+}
+
+#[test]
+fn scene_palette_key_tracks_every_rendered_color() {
+    use super::ScenePaletteKey;
+    use crate::ui::palette::Palette;
+
+    let base = Palette::with_accent(true, 0x2563EB);
+    let base_key = ScenePaletteKey::from_palette(base);
+    let mut modified = base;
+    modified.md_code = gpui_kit::hsla(0.1, 0.8, 0.6, 1.0);
+    assert_ne!(base_key, ScenePaletteKey::from_palette(modified));
+    let mut modified = base;
+    modified.hairline = gpui_kit::hsla(0.2, 0.7, 0.5, 1.0);
+    assert_ne!(base_key, ScenePaletteKey::from_palette(modified));
+    let mut modified = base;
+    modified.inset_bg = gpui_kit::hsla(0.3, 0.6, 0.4, 1.0);
+    assert_ne!(base_key, ScenePaletteKey::from_palette(modified));
+    let mut modified = base;
+    modified.accent = gpui_kit::hsla(0.4, 0.5, 0.3, 1.0);
+    assert_ne!(base_key, ScenePaletteKey::from_palette(modified));
+    let mut modified = base;
+    modified.canvas_bg = gpui_kit::hsla(0.5, 0.4, 0.2, 1.0);
+    assert_ne!(base_key, ScenePaletteKey::from_palette(modified));
+}

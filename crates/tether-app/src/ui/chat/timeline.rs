@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
@@ -23,6 +24,7 @@ pub(in crate::ui) struct ReadingLayout {
 impl Global for ReadingLayout {}
 
 pub(in crate::ui) struct ReadingColumn {
+    width: Pixels,
     pub left: Pixels,
     pub right: Pixels,
     pub limit: Pixels,
@@ -86,6 +88,7 @@ impl ReadingColumn {
         .inset_0()
         .into_any_element();
         Self {
+            width: (width - left - right).min(limit),
             left,
             right,
             limit,
@@ -143,8 +146,68 @@ struct ViewportLayout {
     laid_out_offset: Option<Pixels>,
     tail_padding: Pixels,
     last_anchor: Option<ReadingAnchor>,
+    row_style: Option<RowStyle>,
+    measured: HashMap<SharedString, RowBounds>,
     #[cfg(test)]
     corrections: usize,
+}
+
+// 首帧和未测量的行始终保留真实内容。只记当前已加载页的布局，不保留元素或正文。
+pub(in crate::ui) const WINDOW_ROWS: usize = 32;
+
+#[derive(PartialEq)]
+struct RowStyle {
+    width: Pixels,
+    outside_avatar: bool,
+    rem: Pixels,
+    scale: f32,
+    appearance: super::super::palette::AppearanceKey,
+    font: (SharedString, Pixels),
+    mono: (SharedString, Pixels),
+}
+
+struct RowBounds {
+    top: Pixels,
+    height: Pixels,
+    version: u64,
+    protected: bool,
+}
+
+pub(in crate::ui) struct TimelineRow {
+    pub id: SharedString,
+    pub child: usize,
+    pub group: usize,
+    pub protected: bool,
+    pub version: u64,
+    pub placeholder: Option<Pixels>,
+}
+
+impl TimelineRow {
+    pub fn new(id: &str, child: usize, group: usize) -> Self {
+        Self {
+            id: id.to_owned().into(),
+            child,
+            group,
+            protected: false,
+            version: 0,
+            placeholder: None,
+        }
+    }
+
+    pub fn has_embed(text: &str) -> bool {
+        // 嵌套在引用、列表中的围栏也能挂载原生卡片。
+        ["```", "~~~"].into_iter().any(|marker| {
+            text.match_indices(marker).any(|(at, _)| {
+                let rest = text[at..]
+                    .trim_start_matches(['`', '~'])
+                    .trim_start_matches([' ', '\t']);
+                let name = rest.split(char::is_whitespace).next().unwrap_or_default();
+                ["html", "htm", "agent-embed", "html-widget", "generative-ui"]
+                    .iter()
+                    .any(|kind| name.eq_ignore_ascii_case(kind))
+            })
+        })
+    }
 }
 
 pub(super) const TRACK_INSET: Pixels = px(4.);
@@ -382,6 +445,97 @@ impl ChatViewport {
         (limit, target, layout.tail_padding)
     }
 
+    pub(in crate::ui) fn window_rows(
+        &self,
+        rows: &mut [TimelineRow],
+        column: &ReadingColumn,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut layout = self.layout.borrow_mut();
+        if rows.len() < WINDOW_ROWS {
+            layout.measured.clear();
+            layout.row_style = None;
+            return;
+        }
+        let theme = cx.theme();
+        let style = RowStyle {
+            width: column.width,
+            outside_avatar: column.outside_avatar,
+            rem: window.rem_size(),
+            scale: window.scale_factor(),
+            appearance: Palette::current(cx).key(),
+            font: (theme.font_family.clone(), theme.font_size),
+            mono: (theme.mono_font_family.clone(), theme.mono_font_size),
+        };
+        if layout.row_style.as_ref() != Some(&style) {
+            layout.row_style = Some(style);
+            layout.measured.clear();
+            return;
+        }
+        let height = self.timeline_scroll.bounds().size.height;
+        // 选区可能跨越多行，焦点可能在消息内的任意控件，保留完整的选择与焦点树。
+        if height <= px(0.)
+            || focus.contains_focused(window, cx)
+            || gpui_kit::base::TextSelection::has_selection(window, cx)
+        {
+            return;
+        }
+        let target = match &layout.intent {
+            ScrollIntent::AlignItem(id) if !layout.dragging => Some(id.as_str()),
+            _ => None,
+        };
+        let top = if let Some(id) = target {
+            let Some(item) = layout.measured.get(id) else {
+                return;
+            };
+            item.top
+        } else if matches!(layout.intent, ScrollIntent::Latest) && !layout.dragging {
+            self.timeline_scroll.max_offset().y
+        } else {
+            -self.timeline_scroll.offset().y
+        };
+        let current = -self.timeline_scroll.offset().y;
+        let mut start = top - height * 2.;
+        // 巨大的末轮可能在本帧折叠。追底时至少保留它前一屏，避免底部突然露出占位。
+        if matches!(layout.intent, ScrollIntent::Latest) && !layout.dragging {
+            if let Some(tail) = layout.measured.get(&rows.last().unwrap().id) {
+                start = start.min(tail.top - height);
+            }
+        }
+        let end = top + height * 3.;
+        let first = rows[0].group;
+        let last = rows.last().unwrap().group;
+        // 主对话按轮次整组决定，插件按消息决定。保留原有每个子项的索引和外边距。
+        for group in rows.chunk_by_mut(|a, b| a.group == b.group) {
+            if group[0].group == first
+                || group[0].group == last
+                || group.iter().any(|row| {
+                    row.protected
+                        || target == Some(row.id.as_ref())
+                        || layout
+                            .browse_anchor
+                            .as_ref()
+                            .is_some_and(|a| a.key == row.id.as_ref())
+                        || layout.measured.get(&row.id).is_none_or(|old| {
+                            // 跳转校正要到下一帧才生效，当前屏也要完整绘制。
+                            let bottom = old.top + old.height;
+                            old.protected
+                                || old.version != row.version
+                                || (old.top < end && bottom > start)
+                                || (old.top < current + height && bottom > current)
+                        })
+                })
+            {
+                continue;
+            }
+            for row in group {
+                row.placeholder = Some(layout.measured[&row.id].height);
+            }
+        }
+    }
+
     pub(in crate::ui) fn measure(
         &self,
         mut content: TimelineContent,
@@ -417,9 +571,11 @@ impl ChatViewport {
             .as_ref()
             .filter(|_| browsing)
             .and_then(|anchor| {
-                let (_, index) = reading_rows.iter().find(|(id, _)| id == &anchor.key)?;
+                let row = reading_rows
+                    .iter()
+                    .find(|row| row.id.as_ref() == anchor.key)?;
                 Some((
-                    AnchorItem::track(content.children.get_mut(*index)?),
+                    AnchorItem::track(content.children.get_mut(row.child)?),
                     anchor.top,
                     anchor.contains_top,
                 ))
@@ -490,6 +646,29 @@ impl ChatViewport {
                 })
                 .collect();
             let mut layout = viewport.layout.borrow_mut();
+            // 实测位置随滚动、补高与页首插入更新。只保留本页，避免历史翻页后缓存无限增长。
+            let mut restore_visible = false;
+            if layout.row_style.is_some() {
+                layout.measured.clear();
+                for row in &reading_rows {
+                    let Some(child) = children.get(row.child) else {
+                        continue;
+                    };
+                    restore_visible |= row.placeholder.is_some()
+                        && child.size.height > px(0.)
+                        && child.top() < bounds.bottom()
+                        && child.bottom() > bounds.top();
+                    layout.measured.insert(
+                        row.id.clone(),
+                        RowBounds {
+                            top: child.top() - origin,
+                            height: child.size.height,
+                            version: row.version,
+                            protected: row.protected,
+                        },
+                    );
+                }
+            }
             // 内容缩短或窗口变高时，GPUI 会跳过无溢出轴的 MouseUp 监听。
             if layout.dragging && max <= px(0.) {
                 layout.dragging = false;
@@ -537,11 +716,11 @@ impl ChatViewport {
             if matches!(layout.intent, ScrollIntent::Browse) && !layout.dragging {
                 layout.browse_anchor = reading_rows
                     .iter()
-                    .find_map(|(key, index)| {
-                        let child = children.get(*index)?;
+                    .find_map(|row| {
+                        let child = children.get(row.child)?;
                         (child.top() <= bounds.top() && child.bottom() > bounds.top()).then(|| {
                             BrowseAnchor {
-                                key: key.clone(),
+                                key: row.id.to_string(),
                                 top: child.top() - origin,
                                 contains_top: true,
                             }
@@ -565,7 +744,7 @@ impl ChatViewport {
             let anchor = anchor.filter(|anchor| {
                 on_anchor.is_some() && layout.last_anchor.as_ref() != Some(anchor)
             });
-            if !geometry_changed && !rail_changed && anchor.is_none() {
+            if !restore_visible && !geometry_changed && !rail_changed && anchor.is_none() {
                 return;
             }
             if let Some(anchor) = &anchor {
@@ -599,7 +778,7 @@ impl ChatViewport {
                         viewport.rail_scroll.scroll_to_item(active);
                     }
                 }
-                if geometry_changed || rail_changed {
+                if restore_visible || geometry_changed || rail_changed {
                     if let Some(view) = view.upgrade() {
                         cx.notify(view.entity_id());
                     }
@@ -690,7 +869,7 @@ pub(in crate::ui) type OnReadingAnchor = Rc<dyn Fn(ReadingAnchor, &ChatViewport,
 
 pub(in crate::ui) struct TimelineMeasure {
     pub items: Vec<TimelineItem>,
-    pub reading_rows: Vec<(String, usize)>,
+    pub reading_rows: Vec<TimelineRow>,
     pub target: Option<usize>,
     pub on_anchor: Option<OnReadingAnchor>,
 }

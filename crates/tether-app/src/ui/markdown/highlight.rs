@@ -2,21 +2,18 @@ use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
+    sync::Arc,
 };
 
 use gpui_kit::{HighlightStyle, Hsla, SharedString};
 
 use super::{Palette, RenderCache};
 
-type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+pub(super) type Highlights = Arc<[(Range<usize>, HighlightStyle)]>;
 type CachedHighlights = (SharedString, SharedString, [Hsla; 5], Highlights);
 const MAX_HIGHLIGHT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn highlight_code(
-    language: &str,
-    code: &str,
-    palette: &Palette,
-) -> Vec<(Range<usize>, HighlightStyle)> {
+pub(super) fn highlight_code(language: &str, code: &str, palette: &Palette) -> Highlights {
     thread_local! {
         static CACHE: RefCell<RenderCache<u64, CachedHighlights>> =
             RefCell::new(RenderCache::new(192, MAX_HIGHLIGHT_CACHE_BYTES));
@@ -37,8 +34,8 @@ pub(super) fn highlight_code(
                 return highlights.clone();
             }
         }
-        let highlights = scan_code(language, code, palette);
-        let bytes = language.len() + code.len() + std::mem::size_of_val(highlights.as_slice());
+        let highlights: Highlights = scan_code(language, code, palette).into();
+        let bytes = language.len() + code.len() + std::mem::size_of_val(highlights.as_ref());
         if bytes <= MAX_HIGHLIGHT_CACHE_BYTES {
             cache.insert(
                 key,
@@ -50,7 +47,7 @@ pub(super) fn highlight_code(
     })
 }
 
-fn scan_code(language: &str, code: &str, palette: &Palette) -> Highlights {
+fn scan_code(language: &str, code: &str, palette: &Palette) -> Vec<(Range<usize>, HighlightStyle)> {
     let language = language.trim().to_ascii_lowercase();
     let (line_comment, block_comments, keywords, constants) = match language.as_str() {
         "rust" | "rs" => (
@@ -406,15 +403,17 @@ mod tests {
             ];
             for (language, code, expected) in cases {
                 let mut previous_end = 0;
-                let actual = highlight_code(language, code, &palette)
-                    .into_iter()
+                let first = highlight_code(language, code, &palette);
+                let copy = String::from(code);
+                assert!(Arc::ptr_eq(&first, &highlight_code(language, &copy, &palette)));
+                let actual = first.iter()
                     .map(|(range, style)| {
                         assert!(range.start < range.end && range.start >= previous_end);
                         assert!(range.end <= code.len());
                         assert!(code.is_char_boundary(range.start));
                         assert!(code.is_char_boundary(range.end));
                         previous_end = range.end;
-                        (&code[range], style.color.unwrap())
+                        (&code[range.clone()], style.color.unwrap())
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(actual, expected, "{language}");

@@ -1438,3 +1438,95 @@ for line in sys.stdin:
     host.stop_plugin("evt-demo").await.unwrap();
     assert!(rt.bot_tools.list_events_for(ToolTarget::Bots).is_empty());
 }
+
+#[tokio::test]
+async fn patches_share_untouched_slots_and_reject_invalid_trees_before_copying() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = write_plugin(
+        dir.path(),
+        "patch-test",
+        r#"
+import json, sys
+def emit(**frame):
+    print(json.dumps(frame),flush=True)
+def call(method, **params):
+    emit(id=method,method=method,params=params)
+    return json.loads(sys.stdin.readline())
+def message(extra):
+    item=dict(kind="tool_call",tool_name="read",summary="",content=[dict(type="text",text='"'*60000)])
+    size=len(json.dumps(item,separators=(',',':')).encode())
+    item["summary"]="a"*(131072-size+extra)
+    return dict(kind="chat_message",key="tool",role="assistant",process_groups=[dict(id="g",items=[item])])
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get("event")=="host.init":
+        title=dict(kind="text",key="title",value="旧")
+        custom=dict(kind="chat_message",role="assistant",blocks=[dict(kind="custom",node=dict(kind="text",key="inner",value="内"))])
+        assert call("ui.render",slot="settings_section",root=title)["ok"]
+        assert call("ui.render",slot="right_panel",root=dict(kind="column",children=[title,message(0),custom]))["ok"]
+    elif frame.get("event")=="ui.action":
+        action=frame["params"]["action_id"]
+        if action=="reject":
+            for node in [message(1),dict(kind="column",key="title",children=[dict(kind="text",key="inner",value="重复")]),dict(kind="markdown",key="inner",content="非法")]:
+                response=call("ui.render_patch",slot="right_panel",key=node["key"],node=node)
+                assert response["error"]["code"]=="invalid_params",response
+        else:
+            assert call("ui.render_patch",slot="right_panel",key="title",node=dict(kind="text",key="title",value="新"))["ok"]
+        emit(event="app.log",params=dict(level="info",message=action))
+    elif frame.get("event")=="host.shutdown":
+        break
+"#,
+    );
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        source.replace(
+            "[\"settings_section\"]",
+            "[\"settings_section\",\"right_panel\"]",
+        ),
+    )
+    .unwrap();
+    let host = discover(runtime(), dir.path(), [dir.path()]);
+    let mut events = host.subscribe();
+    host.start_enabled_plugins().await;
+    let panel = PluginSlot::RightPanel;
+    let settings = PluginSlot::SettingsSection;
+    wait_change(&mut events, "patch-test", |c| {
+        *c == PluginChange::Render(panel)
+    })
+    .await;
+    let original = host.snapshot("patch-test").unwrap();
+    for action in ["reject", "accept"] {
+        host.dispatch_action_from("patch-test", action, json!(null), "slot", None)
+            .await
+            .unwrap();
+        wait_change(&mut events, "patch-test", |c| *c == PluginChange::Logs).await;
+        let current = host.snapshot("patch-test").unwrap();
+        assert_eq!(current.logs.back().unwrap().message, action);
+        assert!(std::ptr::eq(
+            &original.views[&settings],
+            &current.views[&settings]
+        ));
+        if action == "reject" {
+            assert!(std::ptr::eq(
+                &original.views[&panel],
+                &current.views[&panel]
+            ));
+            assert_eq!(original.render_generations, current.render_generations);
+        } else {
+            assert_eq!(
+                current.render_generations[&panel],
+                original.render_generations[&panel] + 1
+            );
+            assert_eq!(
+                serde_json::to_value(&original.views[&panel]).unwrap()["children"][0]["value"],
+                "旧"
+            );
+            assert_eq!(
+                serde_json::to_value(&current.views[&panel]).unwrap()["children"][0]["value"],
+                "新"
+            );
+        }
+    }
+    host.stop_plugin("patch-test").await.unwrap();
+}

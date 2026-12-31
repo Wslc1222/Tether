@@ -1309,7 +1309,7 @@ fn data_image_urls_decode_variants_and_reuse_cached_arc() {
 
 #[test]
 fn local_image_path_resolution_handles_all_supported_and_rejected_forms() {
-    use gpui_kit::{ImageSource, Resource, SharedUri};
+    use gpui_kit::{ImageSource, SharedUri};
 
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("ws");
@@ -1432,12 +1432,13 @@ fn local_image_path_resolution_handles_all_supported_and_rejected_forms() {
         );
     }
 
-    // markdown_image_source 对常见路径直接返回 Resource::Path，对远程 URL 返回 Custom 错误源而非 Resource::Uri。
-    match super::markdown_image_source(&SharedUri::from(spaced.to_string_lossy().into_owned()), None)
-    {
-        ImageSource::Resource(Resource::Path(path)) => assert_eq!(path.as_ref(), spaced.as_path()),
-        _ => panic!("预期返回 ImageSource::Resource(Resource::Path(...))"),
-    }
+    assert!(matches!(
+        super::markdown_image_source(
+            &SharedUri::from(spaced.to_string_lossy().into_owned()),
+            None
+        ),
+        ImageSource::Custom(_)
+    ));
     assert!(matches!(
         super::markdown_image_source(&SharedUri::from("https://example.com/a.png"), None),
         ImageSource::Custom(_)
@@ -1853,7 +1854,7 @@ fn markdown_standalone_svg_and_png_use_logical_size(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn markdown_standalone_animated_gif_advances_frames(cx: &mut TestAppContext) {
-    use gpui_kit::{ImageAssetLoader, Resource};
+    use super::{PreviewInput, PreviewKey, MARKDOWN_PREVIEW_BOUNDS};
 
     let temp = tempfile::tempdir().unwrap();
     let gif_path = temp.path().join("anim.gif");
@@ -1878,10 +1879,13 @@ fn markdown_standalone_animated_gif_advances_frames(cx: &mut TestAppContext) {
     assert_eq!(bounds.size.width, px(32.));
     assert_eq!(bounds.size.height, px(32.));
 
-    let resource = Resource::Path(Arc::from(gif_path.clone()));
+    let resource = PreviewKey {
+        input: PreviewInput::Paths(vec![gif_path]),
+        bounds: MARKDOWN_PREVIEW_BOUNDS,
+    };
     let (image_id, active, delay0) = visual.update(|window, cx| {
         let rendered = window
-            .get_asset::<ImageAssetLoader>(&resource, cx)
+            .get_asset::<PreviewKey>(&resource, cx)
             .expect("GIF 应已加载")
             .expect("GIF 解码应成功");
         assert_eq!(rendered.frame_count(), 2);
@@ -1905,4 +1909,88 @@ fn markdown_standalone_animated_gif_advances_frames(cx: &mut TestAppContext) {
         visual.update(|window, _| window.has_image_frame_atlas_entry(image_id, 1)),
         "等待帧间隔并重绘后，独立 GIF 应推进到第 2 帧（active={active}, delay0={delay0:?}）"
     );
+}
+
+#[gpui_kit::test]
+fn preview_lru_releases_assets_and_atlas_and_keeps_oversize_until_unmounted(
+    cx: &mut TestAppContext,
+) {
+    use super::{PreviewCache, PreviewInput, PreviewKey, RenderCache, MARKDOWN_PREVIEW_BOUNDS};
+    use base64::Engine as _;
+    use gpui_kit::SharedUri;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("small.png");
+    fs::write(&path, make_png(16, 16, [255; 4])).unwrap();
+    let local = PreviewKey {
+        input: PreviewInput::Paths(vec![path.clone()]),
+        bounds: MARKDOWN_PREVIEW_BOUNDS,
+    };
+    let data = format!(
+        "data:image/png;base64,{}",
+        super::BASE64_STANDARD.encode(make_png(12, 12, [125; 4]))
+    );
+    let inline = PreviewKey {
+        input: PreviewInput::Data(SharedUri::from(data.clone())),
+        bounds: MARKDOWN_PREVIEW_BOUNDS,
+    };
+    let large = temp.path().join("large.png");
+    fs::write(&large, make_png(64, 64, [200; 4])).unwrap();
+    let oversize = PreviewKey {
+        input: PreviewInput::Paths(vec![large.clone()]),
+        bounds: MARKDOWN_PREVIEW_BOUNDS,
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(PreviewCache {
+            idle: RenderCache::new(128, 1500),
+            ..Default::default()
+        });
+    });
+    let handle = cx.open_window(size(px(480.), px(320.)), |window, cx| ImageMarkdownSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source: format!("![local]({})", path.display()),
+        workspace: None,
+        width: px(400.),
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let show = |visual: &mut VisualTestContext, cx: &mut TestAppContext, source: String| {
+        handle
+            .update(visual, |sample, _, cx| {
+                sample.source = source;
+                cx.notify();
+            })
+            .unwrap();
+        wait_for_images(visual, cx);
+    };
+    wait_for_images(&mut visual, cx);
+    let first = visual.update(|window, cx| {
+        let image = cx.fetch_asset::<PreviewKey>(&local).unwrap().unwrap();
+        assert!(window.has_image_atlas_entry(&image));
+        image
+    });
+    show(&mut visual, cx, format!("![inline]({data})"));
+    visual.update(|_, cx| assert!(cx.has_asset::<PreviewKey>(&local)));
+    show(&mut visual, cx, format!("![large]({})", large.display()));
+    let temporary = visual.update(|window, cx| {
+        assert!(!cx.has_asset::<PreviewKey>(&local));
+        assert!(!window.has_image_atlas_entry(&first));
+        assert!(cx.has_asset::<PreviewKey>(&inline));
+        cx.fetch_asset::<PreviewKey>(&oversize).unwrap().unwrap()
+    });
+    wait_for_images(&mut visual, cx);
+    visual.update(|_, cx| {
+        assert!(Arc::ptr_eq(
+            &temporary,
+            &cx.fetch_asset::<PreviewKey>(&oversize).unwrap().unwrap()
+        ))
+    });
+    show(&mut visual, cx, "空".to_owned());
+    visual.update(|window, cx| {
+        assert!(!cx.has_asset::<PreviewKey>(&oversize));
+        assert!(!window.has_image_atlas_entry(&temporary));
+        assert!(cx.has_asset::<PreviewKey>(&inline));
+    });
 }

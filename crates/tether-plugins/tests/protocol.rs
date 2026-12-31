@@ -638,11 +638,8 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         events.push(event);
     }
     assert!(child.wait().unwrap().success());
-    // 初始化发布底栏，浮卡变为可见时先同步胶囊激活态，再发布视图。
-    assert_eq!(
-        events,
-        ["ui.set_status_items", "ui.set_status_items", "ui.render"]
-    );
+    // 此处没有活跃会话，空底栏只发布一次，浮卡可见时仅补发视图。
+    assert_eq!(events, ["ui.set_status_items", "ui.render"]);
     for invalid in [
         json!({"type":"init"}),
         json!({"method":"core.list_sessions"}),
@@ -1932,6 +1929,26 @@ fn chat_timeline_patches_each_slot_and_validates_presentation() {
     let node: UiNode = serde_json::from_value(located.clone()).unwrap();
     assert_eq!(serde_json::to_value(node).unwrap(), located);
     validator.validate(&frame(located.clone())).unwrap();
+    for (role, length) in [("user", 0), ("assistant", 42), ("system", u32::MAX)] {
+        let mut explicit = wire.clone();
+        explicit["minimap"][0]["role"] = json!(role);
+        explicit["minimap"][0]["length"] = json!(length);
+        let node: UiNode = serde_json::from_value(explicit.clone()).unwrap();
+        assert_eq!(serde_json::to_value(node).unwrap(), explicit);
+        validator.validate(&frame(explicit)).unwrap();
+    }
+    for (field, value) in [
+        ("role", json!("bot")),
+        ("length", json!(-1)),
+        ("length", json!(1.5)),
+        ("length", json!(4294967296_u64)),
+        ("unknown", json!(true)),
+    ] {
+        let mut invalid = wire.clone();
+        invalid["minimap"][0][field] = value;
+        assert!(serde_json::from_value::<UiNode>(invalid.clone()).is_err());
+        assert!(!validator.is_valid(&frame(invalid)));
+    }
     located["items"][0]["highlighted"] = json!("true");
     assert!(serde_json::from_value::<UiNode>(located.clone()).is_err());
     assert!(!validator.is_valid(&frame(located)));

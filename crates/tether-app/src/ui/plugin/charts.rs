@@ -531,6 +531,7 @@ mod tests {
                     console: &view.state,
                     right_panel_triggers: &view.plugins.right_panel_triggers,
                     popover_triggers: &view.plugins.popover_triggers,
+                    header_tabs: None,
                     context_actions: &mut None,
                     shared_diffs: None,
                     widgets: &mut PluginWidgets::default(),
@@ -585,7 +586,10 @@ for focus in (
         cx.update(gpui_kit::init);
         let frames = String::from_utf8(output.stdout).unwrap();
         assert_eq!(frames.lines().count(), 2);
-        for (state, frame) in ["active_session", "workspace_heat"].into_iter().zip(frames.lines()) {
+        for (state, frame) in ["active_session", "workspace_heat"]
+            .into_iter()
+            .zip(frames.lines())
+        {
             let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
             let node = serde_json::from_value(frame["params"]["root"].clone()).unwrap();
             let handle = cx.open_window(size(px(318.), px(600.)), |window, cx| {

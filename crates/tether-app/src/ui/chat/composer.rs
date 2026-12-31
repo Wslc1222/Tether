@@ -188,6 +188,71 @@ pub(in crate::ui) fn frame(
         })
 }
 
+// 输入控件自己处理文字、光标、IME 和自动增高。外层只依赖发送状态与光标所在的命令。
+pub(in crate::ui) struct DraftEditor {
+    input: Entity<TextareaState>,
+    pub focus: FocusHandle,
+    pub has_text: bool,
+    slash: Option<(usize, usize, String)>,
+    clear_slash: Cell<bool>,
+}
+
+impl DraftEditor {
+    pub fn mount(input: &Entity<TextareaState>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        window.use_keyed_state(("draft-editor", input.entity_id()), cx, |_, cx| {
+            let state = input.read(cx);
+            let mut editor = Self {
+                input: input.clone(),
+                focus: state.focus_handle(cx),
+                has_text: false,
+                slash: None,
+                clear_slash: Cell::new(true),
+            };
+            editor.update_controls(state);
+            cx.observe(input, |editor: &mut Self, input, cx| {
+                if editor.update_controls(input.read(cx)) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            editor
+        })
+    }
+
+    fn update_controls(&mut self, input: &TextareaState) -> bool {
+        let has_text = input.text().chars().any(|ch| !ch.is_whitespace());
+        let slash = if input.selected_range().is_empty()
+            && input.text().chunks().any(|part| part.contains('/'))
+        {
+            let text = input.value();
+            let cursor = input.cursor();
+            tether_core::slash_completion_range(&text, cursor)
+                .map(|range| (range.start, cursor, text[range].to_owned()))
+        } else {
+            None
+        };
+        if self.has_text == has_text && self.slash == slash {
+            return false;
+        }
+        if self.slash.is_some() && slash.is_none() {
+            self.clear_slash.set(true);
+        }
+        self.has_text = has_text;
+        self.slash = slash;
+        true
+    }
+
+    pub fn refresh_slash(&self) -> bool {
+        self.clear_slash.replace(false) || self.slash.is_some()
+    }
+}
+
+impl Render for DraftEditor {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        editor(&self.input)
+    }
+}
+
 pub(in crate::ui) fn editor(state: &Entity<TextareaState>) -> Textarea {
     Textarea::new(state)
         .appearance(false)

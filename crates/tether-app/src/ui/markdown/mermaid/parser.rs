@@ -241,6 +241,13 @@ impl Graph {
         });
         index
     }
+
+    pub(super) fn ids_bytes(&self) -> usize {
+        self.ids
+            .keys()
+            .map(|k| std::mem::size_of::<(String, usize)>() + k.len())
+            .sum()
+    }
 }
 
 pub(super) enum NoteSide {
@@ -281,6 +288,13 @@ impl Sequence {
         self.ids.insert(id.into(), index);
         self.participants.push(label(alias.unwrap_or(id)));
         index
+    }
+
+    pub(super) fn ids_bytes(&self) -> usize {
+        self.ids
+            .keys()
+            .map(|k| std::mem::size_of::<(String, usize)>() + k.len())
+            .sum()
     }
 }
 

@@ -97,6 +97,8 @@ pub(super) struct BotWebState {
     #[cfg(target_os = "macos")]
     pages: HashMap<String, BotPage>,
     #[cfg(target_os = "macos")]
+    registry: Option<tokio::sync::watch::Receiver<()>>,
+    #[cfg(target_os = "macos")]
     refresh: Option<Task<()>>,
     #[cfg(target_os = "macos")]
     navigations: Option<Sender<()>>,
@@ -129,6 +131,8 @@ impl BotWebState {
                 .ok(),
             #[cfg(target_os = "macos")]
             pages: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            registry: None,
             #[cfg(target_os = "macos")]
             refresh: None,
             #[cfg(target_os = "macos")]
@@ -321,6 +325,27 @@ impl TetherWindow {
 
 #[cfg(target_os = "macos")]
 impl TetherWindow {
+    pub(super) fn prune_removed_bot_pages(&mut self) {
+        let Some(manager) = self.bridge.manager() else {
+            return;
+        };
+        if let Some(registry) = &mut self.bot_web.registry {
+            if !registry.has_changed().unwrap_or(false) {
+                return;
+            }
+            registry.borrow_and_update();
+        } else {
+            self.bot_web.registry = Some(manager.subscribe_adapters());
+        }
+        self.bot_web.pages.retain(|id, page| {
+            if manager.descriptor(id).is_some() {
+                return true;
+            }
+            page.view.close();
+            false
+        });
+    }
+
     pub(super) fn preload_bot_web(&mut self, window: &Window) {
         let Some(manager) = self.bridge.manager() else {
             return;

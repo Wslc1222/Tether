@@ -15,7 +15,7 @@ pub(super) use surfaces::{append_plugin_menu, plugin_icon};
 mod tests;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{btree_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     io,
     ops::Range,
@@ -106,6 +106,7 @@ pub(super) struct PluginsState {
     exiting_modal: Option<PluginModal>,
     issues: Arc<[PluginDiscoveryIssue]>,
     scan: u64,
+    revision: u64,
     pub(super) error: Option<SharedString>,
     pending: Option<PluginOperation>,
 
@@ -134,6 +135,14 @@ impl WebNavigation {
         }
     }
 
+    fn matches(&self, window: &TetherWindow) -> bool {
+        self.view == window.view
+            && self.panel_open == window.plugin_panel_open
+            && self.sessions == window.show_sessions_in_sidebar
+            && self.right == window.plugins.right
+            && self.tabs == window.plugins.tabs_by_view
+    }
+
     fn restore(self, window: &mut TetherWindow, cx: &mut Context<TetherWindow>) {
         window.view = self.view;
         window.plugin_panel_open = self.panel_open;
@@ -159,7 +168,7 @@ impl WebNavigation {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct RightSurfaceState {
     views: HashMap<View, ViewRightSurface>,
     pub(super) inspector: Option<InspectorState>,
@@ -169,13 +178,13 @@ pub(super) struct RightSurfaceState {
     was_dockable: Option<bool>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct InspectorState {
     plugin_id: String,
     entry_id: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct ViewRightSurface {
     active: Option<SurfaceSelection>,
     preferred_mode: tether_plugins::SurfaceMode,
@@ -190,14 +199,14 @@ struct SurfaceSelection {
     mode: tether_plugins::SurfaceMode,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct ViewTabs {
     pub(super) items: Vec<CommandTab>,
     pub(super) active: Option<String>,
     pub(super) entries: HashMap<String, String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct CommandTab {
     pub(super) return_view: Option<View>,
     pub(super) plugin_id: String,
@@ -207,7 +216,7 @@ pub(super) struct CommandTab {
     pub(super) badge_tone: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PluginPopoverState {
     pub(super) plugin_id: String,
     action_id: String,
@@ -286,23 +295,114 @@ impl Render for PluginDragPreview {
 
 const PLUGIN_BLOCK_CACHE_CAPACITY: usize = 256;
 const RETAINED_WIDGETS_PER_KIND: usize = 128;
-type PluginBlock = (String, String, Option<tether_plugins::RichBlockOutput>);
+const RETAINED_EDITORS: usize = 12;
+const PLUGIN_BLOCK_BYTES: usize = 16 << 20;
+
+struct PluginBlock {
+    language: String,
+    source: String,
+    output: OnceCell<tether_plugins::RichBlockOutput>,
+}
+
+impl PluginBlock {
+    fn bytes(&self) -> usize {
+        let mut bytes = size_of::<Self>() + self.language.capacity() + self.source.capacity();
+        if let Some(output) = self.output.get() {
+            // 只在插件返回时计费一次，流式计数避免再分配整棵树的 JSON 副本。
+            struct Counter(usize);
+            impl io::Write for Counter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.0 += buf.len();
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut count = Counter(0);
+            if serde_json::to_writer(&mut count, output).is_err() {
+                return usize::MAX;
+            }
+            bytes += count.0;
+            output.node.visit(&mut |_| bytes += size_of::<UiNode>());
+        }
+        bytes
+    }
+}
 
 struct PluginCard {
-    blocks: RenderCache<u64, PluginBlock>,
+    blocks: RenderCache<u64, Rc<PluginBlock>>,
     startup_enabled: bool,
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<Surface, PluginWidgets>,
     shared_diffs: SharedDiffs,
     panel_scroll: ScrollHandle,
     logs_open: bool,
+    logs_visible: Cell<bool>,
     settings: settings::PluginSettingsForm,
 }
 
 struct PluginDiff {
+    path: String,
+    revision: Option<u64>,
+    baseline: Option<String>,
+    dirty_while_hidden: Cell<bool>,
     editor: Entity<DiffView>,
     surface: Rc<Cell<Surface>>,
     _subscription: Subscription,
+}
+
+impl PluginDiff {
+    fn has_edits(&self, cx: &App) -> bool {
+        // value() 会把 Rope 展平。离屏的脏编辑器再次挂载前无需反复复制全文。
+        if self.dirty_while_hidden.get() {
+            return true;
+        }
+        let dirty = self
+            .baseline
+            .as_ref()
+            .is_some_and(|saved| self.editor.read(cx).value(cx).as_ref() != saved);
+        self.dirty_while_hidden.set(dirty);
+        dirty
+    }
+}
+
+impl PluginInput {
+    fn has_edits(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        state.is_composing() || state.text() != &self.declared
+    }
+}
+
+impl PluginTextarea {
+    fn has_draft(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        !self.attachments.is_empty()
+            || state.is_composing()
+            || state.text().len() != 0
+            || !self.declared.is_empty()
+            || !self.pending_echoes.is_empty()
+    }
+}
+
+impl PluginWidgets {
+    fn prune_editors(&mut self, cx: &App) {
+        if self.diffs.len() > RETAINED_EDITORS {
+            self.diffs
+                .retain(|key, diff| self.rendered_widgets.contains(key) || diff.has_edits(cx));
+        }
+        if self.textareas.len() > RETAINED_EDITORS {
+            self.textareas
+                .retain(|key, field| self.rendered_widgets.contains(key) || field.has_draft(cx));
+        }
+    }
+
+    fn has_edits(&self, cx: &App) -> bool {
+        !self.questions.is_empty()
+            || self.inputs.values().any(|input| input.has_edits(cx))
+            || self.textareas.values().any(|field| field.has_draft(cx))
+            || self.diffs.values().any(|diff| diff.has_edits(cx))
+    }
 }
 
 #[derive(Default)]
@@ -313,6 +413,7 @@ struct SharedDiffs {
 
 #[derive(Default)]
 struct PluginWidgets {
+    block: std::rc::Weak<PluginBlock>,
     outer_scroll: ScrollHandle,
     inputs: HashMap<SharedString, PluginInput>,
     rendered_inputs: HashMap<SharedString, PluginInputKind>,
@@ -341,16 +442,23 @@ struct PluginSpinner {
 
 impl RenderOnce for PluginSpinner {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let icon = Icon::new(IconName::Loader)
-            .with_size(self.size)
-            .when_some(self.color, |icon, color| icon.text_color(color));
+        let icon = move || {
+            Icon::new(IconName::Loader)
+                .with_size(self.size)
+                .when_some(self.color, |icon, color| icon.text_color(color))
+        };
         if cx.reduce_motion() {
-            icon.into_any_element()
+            icon().into_any_element()
         } else {
-            motion::looping(None, std::time::Duration::from_millis(800), move |phase| {
-                icon.transform(Transformation::rotate(percentage(phase)))
-                    .into_any_element()
-            })
+            motion::looping(
+                "spinner",
+                std::time::Duration::from_millis(800),
+                move |phase| {
+                    icon()
+                        .transform(Transformation::rotate(percentage(phase)))
+                        .into_any_element()
+                },
+            )
         }
     }
 }
@@ -871,6 +979,47 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         let rescanned = self.plugins.scan != catalog.scan;
+        let changes = &catalog.changes;
+        let last = self.plugins.revision;
+        let global = rescanned || changes.revision == 0 || changes.global > last;
+        let redraw = global
+            || matches!(&self.view, View::Plugin(id) if changes.contexts.get(id).is_some_and(|r| *r > last))
+            || changes.status.iter().any(|(id, revision)| {
+                *revision > last
+                    && (self.view == View::Plugins
+                        || ((self.composer_id().is_some()
+                            || self.plugins.tabs(&self.view).active.as_ref() == Some(id))
+                            && catalog
+                                .plugins
+                                .get(id)
+                                .is_some_and(|snapshot| snapshot.manifest.entries.composer_footer)))
+            })
+            || (changes.tags > last && self.session_list_visible())
+            || (changes.annotations > last && self.conversation_visible())
+            || (changes.settings > last && self.view == View::Settings)
+            || self.plugins.visible.iter().any(|slot| {
+                changes
+                    .slots
+                    .get(slot)
+                    .is_some_and(|revision| *revision > last)
+            })
+            || (self.view == View::Plugins
+                && changes.logs.iter().any(|(id, revision)| {
+                    *revision > last
+                        && self
+                            .plugins
+                            .cards
+                            .get(id)
+                            .is_some_and(|card| card.logs_visible.get())
+                }));
+        if !global {
+            // 后台槽位也接收最新快照；下一次打开时无需等待插件重发。
+            self.plugins.sync(catalog);
+            if redraw {
+                cx.notify();
+            }
+            return;
+        }
         #[cfg(target_os = "macos")]
         for (id, card) in &self.plugins.cards {
             if rescanned
@@ -1317,41 +1466,62 @@ slots = ["right_panel"]
         let card = self.plugins.cards.get_mut(plugin_id)?;
         let plugin = &card.snapshot.manifest.id;
         let surface = Surface::Block(key);
-        if card
-            .blocks
-            .get_mut(&key)
-            .is_none_or(|(lang, source, _)| lang != language || source != code)
-        {
-            let worker = self.plugins.worker.as_ref()?;
-            let (id, lang, code) = (plugin.clone(), language.to_owned(), code.to_owned());
-            let receive = worker.render_rich_block(id.clone(), lang.clone(), code.clone());
-            for (evicted, _) in card
-                .blocks
-                .insert(key, (lang.clone(), code.clone(), None), 0)
-            {
-                card.widgets.remove(&Surface::Block(evicted));
-            }
-            cx.spawn(async move |view, cx| {
-                if let Ok(Ok(output)) = receive.await {
-                    let _ = view.update(cx, |view, cx| {
-                        if let Some((current, source, cached)) = view
-                            .plugins
-                            .cards
-                            .get_mut(&id)
-                            .and_then(|card| card.blocks.get_mut(&key))
-                        {
-                            if *current == lang && *source == code {
-                                *cached = Some(output);
+        // 挂载点独立持有渲染结果，超预算单块或多块并排时也不会每帧重发 RPC。
+        let state = window.use_keyed_state(
+            SharedString::from(format!("plugin-block/{plugin}/{key}")),
+            cx,
+            |_, _| None::<Rc<PluginBlock>>,
+        );
+        let matches = |block: &&Rc<PluginBlock>| block.language == language && block.source == code;
+        let block = if let Some(block) = state.read(cx).as_ref().filter(matches) {
+            block.clone()
+        } else {
+            let block = if let Some(block) = card.blocks.get_mut(&key).as_deref().filter(matches) {
+                block.clone()
+            } else {
+                let worker = self.plugins.worker.as_ref()?;
+                let block = Rc::new(PluginBlock {
+                    language: language.to_owned(),
+                    source: code.to_owned(),
+                    output: OnceCell::new(),
+                });
+                let id = plugin.clone();
+                let receive = worker.render_rich_block(
+                    id.clone(),
+                    block.language.clone(),
+                    block.source.clone(),
+                );
+                card.blocks.insert(key, block.clone(), block.bytes());
+                let pending = Rc::downgrade(&block);
+                cx.spawn(async move |view, cx| {
+                    if let Ok(Ok(output)) = receive.await {
+                        let Some(block) = pending.upgrade() else {
+                            return;
+                        };
+                        let _ = block.output.set(output);
+                        let _ = view.update(cx, |view, cx| {
+                            if let Some(card) = view.plugins.cards.get_mut(&id) {
+                                if card
+                                    .blocks
+                                    .get_mut(&key)
+                                    .is_some_and(|cached| Rc::ptr_eq(cached, &block))
+                                {
+                                    card.blocks.insert(key, block.clone(), block.bytes());
+                                }
                                 cx.notify();
                             }
-                        }
-                    });
-                }
-            })
-            .detach();
-            return None;
-        }
-        let output = card.blocks.get_mut(&key)?.2.as_ref()?;
+                        });
+                    }
+                })
+                .detach();
+                block
+            };
+            state.update(cx, |current, _| *current = Some(block.clone()));
+            block
+        };
+        let output = block.output.get()?;
+        let widgets = card.widgets.entry(surface).or_default();
+        widgets.block = Rc::downgrade(&block);
         let tree = PluginRenderer {
             plugin,
             slot: surface,
@@ -1365,7 +1535,7 @@ slots = ["right_panel"]
             header_tabs: None,
             context_actions: &mut None,
             shared_diffs: None,
-            widgets: card.widgets.entry(surface).or_default(),
+            widgets,
             window,
             surface_background: Palette::current(cx).canvas_bg,
             cx,
@@ -1696,16 +1866,28 @@ impl PluginsState {
             }
     }
 
-    pub(super) fn begin_frame(&mut self) {
+    pub(super) fn begin_frame(&mut self, cx: &App) {
         self.system_triggers.borrow_mut().clear();
         self.popover_triggers.borrow_mut().clear();
         self.right_panel_triggers.borrow_mut().clear();
         for card in self.cards.values_mut() {
             let shared = &mut card.shared_diffs;
-            if shared.editors.len() > RETAINED_WIDGETS_PER_KIND {
-                shared.editors.retain(|key, _| shared.mounted.contains(key));
+            if shared.editors.len() > RETAINED_EDITORS {
+                shared
+                    .editors
+                    .retain(|key, diff| shared.mounted.contains(key) || diff.has_edits(cx));
             }
             shared.mounted.clear();
+            card.widgets.retain(|surface, widgets| {
+                if matches!(surface, Surface::Block(_)) && widgets.block.strong_count() == 0 {
+                    return widgets.has_edits(cx);
+                }
+                if widgets.rendered_widgets.is_empty() {
+                    widgets.prune_editors(cx);
+                }
+                widgets.rendered_widgets.clear();
+                true
+            });
         }
     }
 
@@ -1817,6 +1999,7 @@ impl PluginsState {
     }
 
     fn sync(&mut self, catalog: PluginCatalog) {
+        self.revision = catalog.changes.revision;
         if self.scan != catalog.scan {
             self.cards.clear();
             self.scan = catalog.scan;
@@ -1829,6 +2012,9 @@ impl PluginsState {
             match self.cards.entry(id) {
                 Entry::Occupied(mut entry) => {
                     let card = entry.get_mut();
+                    if Arc::ptr_eq(&card.snapshot, &snapshot) {
+                        continue;
+                    }
                     if snapshot.state != PluginState::Running
                         || card.snapshot.restart_count != snapshot.restart_count
                     {
@@ -1841,12 +2027,13 @@ impl PluginsState {
                 Entry::Vacant(entry) => {
                     entry.insert(PluginCard {
                         startup_enabled: snapshot.enabled,
-                        blocks: RenderCache::new(PLUGIN_BLOCK_CACHE_CAPACITY, usize::MAX),
+                        blocks: RenderCache::new(PLUGIN_BLOCK_CACHE_CAPACITY, PLUGIN_BLOCK_BYTES),
                         snapshot,
                         widgets: BTreeMap::new(),
                         shared_diffs: SharedDiffs::default(),
                         panel_scroll: ScrollHandle::new(),
                         logs_open: false,
+                        logs_visible: Cell::default(),
                         settings: settings::PluginSettingsForm::default(),
                     });
                 }
@@ -2001,19 +2188,22 @@ impl PluginRenderer<'_, '_> {
                 })+
             };
         }
+        if self.widgets.inputs.len() > RETAINED_WIDGETS_PER_KIND {
+            self.widgets
+                .inputs
+                .retain(|key, input| rendered.contains(key) || input.has_edits(self.cx));
+        }
         prune!(
-            inputs,
             tabs,
             expanded,
             scrolls,
             panel_scrolls,
-            textareas,
-            diffs,
             selects,
             model_pickers,
             switches,
             checkboxes
         );
+        self.widgets.prune_editors(self.cx);
         tree
     }
 
@@ -2176,11 +2366,28 @@ impl PluginRenderer<'_, '_> {
                                 );
                             });
                     PluginDiff {
+                        path: spec.path.clone(),
+                        revision: spec.revision,
+                        baseline: (!spec.read_only).then(|| spec.modified.clone()),
+                        dirty_while_hidden: Cell::new(false),
                         editor,
                         surface,
                         _subscription: subscription,
                     }
                 });
+                // 共享槽位可能携带旧版本，只在 DiffView 接受新文档或保存确认时更新基线。
+                let stale = matches!((spec.revision, diff.revision), (Some(next), Some(current)) if next < current);
+                if !stale {
+                    if diff.path != spec.path || diff.revision != spec.revision {
+                        diff.path.clone_from(&spec.path);
+                        diff.revision = spec.revision;
+                        diff.baseline = (!spec.read_only || diff.baseline.is_some())
+                            .then(|| spec.modified.clone());
+                    } else if !spec.read_only && diff.baseline.is_none() {
+                        diff.baseline = Some(diff.editor.read(self.cx).value(self.cx).to_string());
+                    }
+                }
+                diff.dirty_while_hidden.set(false);
                 diff.surface.set(self.slot);
                 let editor = &diff.editor;
                 editor.update(self.cx, |editor, cx| editor.sync(spec, self.window, cx));
@@ -3677,6 +3884,7 @@ impl PluginRenderer<'_, '_> {
                             ..Default::default()
                         };
                         el.child(motion::shimmer_text(
+                            path.clone(),
                             value.clone().into(),
                             text,
                             fg,
@@ -3692,6 +3900,7 @@ impl PluginRenderer<'_, '_> {
                     }
                 } else if *shimmer == Some(true) {
                     motion::shimmer_text(
+                        path.clone(),
                         value.clone().into(),
                         style,
                         color.unwrap_or(theme.foreground),
@@ -3734,11 +3943,12 @@ impl PluginRenderer<'_, '_> {
                     .bg(tint.opacity(0.09))
                     .text_color(fg)
                     .when(*dot == Some(true) || *pulse == Some(true), |row| {
-                        let dot = div().size(px(6.)).rounded_full().flex_shrink_0().bg(mark);
+                        let dot =
+                            move || div().size(px(6.)).rounded_full().flex_shrink_0().bg(mark);
                         if *pulse == Some(true) {
-                            row.child(motion::pulse(dot, self.cx))
+                            row.child(motion::pulse("badge-dot", dot, self.cx))
                         } else {
-                            row.child(dot)
+                            row.child(dot())
                         }
                     })
                     .children(icon.as_deref().and_then(surfaces::plugin_icon).map(|icon| {
@@ -3801,16 +4011,19 @@ impl PluginRenderer<'_, '_> {
                 tone, size, pulse, ..
             } => {
                 let diameter = size.unwrap_or(7.).clamp(4., 18.);
-                let dot = div()
-                    .debug_selector(|| "plugin-node:dot".into())
-                    .size(px(diameter))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(tone_color(tone.as_deref(), self.cx).unwrap_or(palette.text_secondary));
+                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(palette.text_secondary);
+                let dot = move || {
+                    div()
+                        .debug_selector(|| "plugin-node:dot".into())
+                        .size(px(diameter))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(color)
+                };
                 if *pulse == Some(true) {
-                    motion::pulse(dot, self.cx)
+                    motion::pulse(path, dot, self.cx)
                 } else {
-                    dot.id(path).into_any_element()
+                    dot().id(path).into_any_element()
                 }
             }
             UiNode::Icon {
@@ -3984,23 +4197,26 @@ impl PluginRenderer<'_, '_> {
                 } else {
                     palette.inset_bg
                 };
-                let skeleton = v_flex()
-                    .debug_selector(|| "plugin-node:skeleton".into())
-                    .w_full()
-                    .when_some(*width, |el, width| el.w(px(width.max(0.))))
-                    .gap_1()
-                    .children((0..lines).map(|index| {
-                        div()
-                            .w(relative(if lines > 1 && index == lines - 1 {
-                                0.68
-                            } else {
-                                1.
-                            }))
-                            .h(px(height.unwrap_or(12.).max(0.)))
-                            .rounded(px(radius.unwrap_or(6.).max(0.)))
-                            .bg(color)
-                    }));
-                motion::pulse(skeleton, self.cx)
+                let (width, height, radius) = (*width, *height, *radius);
+                let skeleton = move || {
+                    v_flex()
+                        .debug_selector(|| "plugin-node:skeleton".into())
+                        .w_full()
+                        .when_some(width, |el, width| el.w(px(width.max(0.))))
+                        .gap_1()
+                        .children((0..lines).map(|index| {
+                            div()
+                                .w(relative(if lines > 1 && index == lines - 1 {
+                                    0.68
+                                } else {
+                                    1.
+                                }))
+                                .h(px(height.unwrap_or(12.).max(0.)))
+                                .rounded(px(radius.unwrap_or(6.).max(0.)))
+                                .bg(color)
+                        }))
+                };
+                motion::pulse(path, skeleton, self.cx)
             }
             UiNode::Spinner {
                 label, tone, size, ..
@@ -4168,46 +4384,54 @@ impl PluginRenderer<'_, '_> {
                     .w_full()
                     .min_w_0()
                     .gap_1p5();
-                let indicator = if circle {
-                    ProgressCircle::new("progress-circle")
-                        .accessibility_label(label_text.clone())
-                        .w(diameter)
-                        .h(diameter)
-                        .value(value.map_or(36., |v| (v * 100.) as f32))
-                        .color(color)
-                        .into_any_element()
-                } else if let Some(value) = value {
-                    Progress::new("progress-bar")
-                        .accessibility_label(label_text.clone())
-                        .w_full()
-                        .xsmall()
-                        .value((value * 100.) as f32)
-                        .color(color)
-                        .into_any_element()
-                } else {
-                    div()
-                        .h(px(4.))
-                        .w_full()
-                        .rounded_full()
-                        .bg(color.opacity(0.2))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(0.35))
-                                .mx_auto()
-                                .rounded_full()
-                                .bg(color),
-                        )
-                        .into_any_element()
+                let value = *value;
+                let indicator_label = label_text.clone();
+                let indicator = move || {
+                    if circle {
+                        ProgressCircle::new("progress-circle")
+                            .accessibility_label(indicator_label.clone())
+                            .w(diameter)
+                            .h(diameter)
+                            .value(value.map_or(36., |v| (v * 100.) as f32))
+                            .color(color)
+                            .into_any_element()
+                    } else if let Some(value) = value {
+                        Progress::new("progress-bar")
+                            .accessibility_label(indicator_label.clone())
+                            .w_full()
+                            .xsmall()
+                            .value((value * 100.) as f32)
+                            .color(color)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(color.opacity(0.2))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(0.35))
+                                    .mx_auto()
+                                    .rounded_full()
+                                    .bg(color),
+                            )
+                            .into_any_element()
+                    }
                 };
                 let indicator = if value.is_none() {
                     base::Progress::new("pending-progress")
                         .indeterminate(true)
                         .accessibility_label(label_text)
-                        .child(motion::pulse(div().child(indicator), self.cx))
+                        .child(motion::pulse(
+                            "progress",
+                            move || div().child(indicator()),
+                            self.cx,
+                        ))
                         .into_any_element()
                 } else {
-                    indicator
+                    indicator()
                 };
                 if circle {
                     card = card

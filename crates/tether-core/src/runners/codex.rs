@@ -17,7 +17,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{mpsc, Arc, Condvar, LazyLock, Mutex},
+    sync::{mpsc, Arc, LazyLock, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -236,7 +236,6 @@ fn codex_home(override_path: Option<&String>) -> Option<PathBuf> {
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROBE_TTL: Duration = Duration::from_secs(600);
-const POLL: Duration = Duration::from_millis(25);
 
 const MCP_TOKEN_ENV: &str = "TETHER_MCP_BEARER_TOKEN";
 
@@ -304,10 +303,13 @@ fn response(
 ) -> Result<Option<Value>, RunnerError> {
     loop {
         check_deadline(cancellation, deadline, method)?;
-        let line = match output.recv_timeout(POLL) {
+        let line = match output.try_recv() {
             Ok(line) => line?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::TryRecvError::Empty) => {
+                cancellation.wake.wait(Some(deadline));
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
                 return Err(RunnerError::Runtime(format!("Codex {method} 响应中断")))
             }
         };
@@ -379,15 +381,7 @@ impl<'a> AppServer<'a> {
         }
         let mut process = CliProcess::spawn(command, cancellation, SHUTDOWN_GRACE)?
             .ok_or_else(|| RunnerError::Runtime("Codex 启动已取消".into()))?;
-        let stdout = process.stdout.take().expect("已配置 stdout 管道");
-        let (send, output) = mpsc::sync_channel(32);
-        thread::Builder::new().spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if send.send(line).is_err() {
-                    break;
-                }
-            }
-        })?;
+        let output = process.read_lines()?;
         handshake(
             process.stdin.as_mut().unwrap(),
             &output,
@@ -612,13 +606,13 @@ struct Stamp {
 struct ProbeState {
     confirmed: Option<(Stamp, Instant, Catalog)>,
     running: bool,
+    waiters: Vec<Arc<crate::runner::RunnerWake>>,
     failure: Option<String>,
 }
 
 #[derive(Default)]
 struct ProbeSlot {
     state: Mutex<ProbeState>,
-    ready: Condvar,
 }
 
 static PROBES: LazyLock<Mutex<BTreeMap<PathBuf, Arc<ProbeSlot>>>> = LazyLock::new(Mutex::default);
@@ -634,7 +628,13 @@ impl ProbeSlot {
         let mut state = self.state.lock().unwrap();
         while state.running {
             check_deadline(cancellation, deadline, "等待连接器探测")?;
-            state = self.ready.wait_timeout(state, POLL).unwrap().0;
+            state.waiters.push(cancellation.wake.clone());
+            drop(state);
+            cancellation.wake.wait(Some(deadline));
+            state = self.state.lock().unwrap();
+            state
+                .waiters
+                .retain(|wake| !Arc::ptr_eq(wake, &cancellation.wake));
             if let Some(error) = &state.failure {
                 return Err(RunnerError::Runtime(error.clone()));
             }
@@ -668,7 +668,9 @@ impl ProbeSlot {
             Err(error) if !cancellation.is_cancelled() => state.failure = Some(error.to_string()),
             Err(_) => {}
         }
-        self.ready.notify_all();
+        for wake in state.waiters.drain(..) {
+            wake.notify();
+        }
         result
     }
 }
@@ -1524,10 +1526,13 @@ fn drive_server(
                 }
             }
         }
-        let line = match output.recv_timeout(Duration::from_millis(25)) {
+        let line = match output.try_recv() {
             Ok(line) => line?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                control.wait_for_event(cancel_deadline);
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
         };
         if line.trim().is_empty() {
             continue;

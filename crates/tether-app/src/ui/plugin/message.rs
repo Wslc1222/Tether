@@ -58,6 +58,12 @@ impl PluginRenderer<'_, '_> {
         let scope = format!("plugin/{}/{:?}/{path}/", self.plugin, self.slot);
         let mut message = Message::new(&scope, node.role);
         message.appearance = node.appearance.unwrap_or(ChatMessageAppearance::Plain);
+        let portrait = node
+            .sender
+            .as_ref()
+            .filter(|_| !continuation || node.card_tint == Some(ChatCardTint::Avatar))
+            .and_then(|sender| sender.avatar_src.as_deref())
+            .and_then(|path| crate::ui::avatar::Portrait::file(path, workspace));
         message.card_tone = tone_color(node.card_tone.map(Tone::as_str), self.cx);
         if !matches!(
             message.appearance,
@@ -67,8 +73,7 @@ impl PluginRenderer<'_, '_> {
             message.card_tone = match node.card_tint {
                 Some(ChatCardTint::Avatar) => node.sender.as_ref().and_then(|sender| {
                     crate::ui::avatar::accent_color(
-                        sender.avatar_src.as_deref(),
-                        workspace,
+                        portrait.as_ref(),
                         sender.avatar_seed.as_deref(),
                         sender.avatar_variant,
                         self.window,
@@ -123,9 +128,8 @@ impl PluginRenderer<'_, '_> {
                 || sender.avatar_src.is_some()
                 || sender.avatar_seed.is_some()
             {
-                message.avatar = Some(crate::ui::avatar::portrait(
-                    sender.avatar_src.as_deref(),
-                    workspace,
+                message.avatar = Some(crate::ui::avatar::resolved_portrait(
+                    portrait,
                     sender.avatar_seed.as_deref(),
                     sender.avatar_variant,
                     message.avatar_radius(),

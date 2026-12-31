@@ -1839,13 +1839,14 @@ impl UiNode {
     }
 
     /// 虚拟替换目标子树，使校验看到补丁生效后的祖先和兄弟节点，无需复制整页。
-    pub(crate) fn validate_render(
-        &self,
-        patch: Option<(&str, &UiNode)>,
-    ) -> Result<(), &'static str> {
+    /// 补丁仅作用于宿主已校验的槽位。返回 false 表示未命中，不触发写时复制。
+    pub(crate) fn validate_render<'a>(
+        &'a self,
+        patch: Option<(&str, &'a UiNode)>,
+    ) -> Result<bool, &'static str> {
         let mut error = None;
         let mut keys = std::collections::HashMap::new();
-        let mut check = |node: &UiNode, custom: bool| {
+        let mut check = |node: &'a UiNode, custom: bool, incoming: bool| {
             if custom
                 && !matches!(
                     node,
@@ -1882,7 +1883,7 @@ impl UiNode {
                 return false;
             }
             if let Some(key) = node.key() {
-                if let Some(previous) = keys.insert(key.to_owned(), custom) {
+                if let Some(previous) = keys.insert(key, custom) {
                     if previous || custom {
                         error = Some("custom 节点 key 与视图内其他节点重复");
                     }
@@ -1922,7 +1923,9 @@ impl UiNode {
                                     output.len() > 32768
                                 }
                             })
-                            || ((!content.is_empty() || !locations.is_empty())
+                            // 旧工具项只含值字段，子树替换无法更改它的序列化结果。
+                            // 新树和补丁内的每个工具项仍按原始 JSON 字节上限校验。
+                            || (incoming && (!content.is_empty() || !locations.is_empty())
                                 && serde_json::to_vec(item).unwrap().len() > 131072)
                         {
                             error = Some("显式工具调用超过载荷预算");
@@ -1978,13 +1981,13 @@ impl UiNode {
             if let Some((key, replacement)) = pending {
                 if node.key() == Some(key) {
                     pending = None;
-                    replacement.walk(custom, &mut check);
+                    replacement.walk(custom, &mut |node, custom| check(node, custom, true));
                     return false;
                 }
             }
-            check(node, custom)
+            check(node, custom, patch.is_none())
         });
-        error.map_or(Ok(()), Err)
+        error.map_or(Ok(pending.is_none()), Err)
     }
 
     /// 按 key 在树中定位并局部替换节点，返回是否命中。

@@ -1305,3 +1305,79 @@ fn update_close_waits_for_drafts_and_stays_open_on_timeout(cx: &mut TestAppConte
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn desktop_batch_keeps_delta_order_and_flushes_on_control_or_terminal(cx: &mut TestAppContext) {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+    use tether_core::{RuntimeEvent, SessionEvent, SessionEventKind::*};
+    let (send, receive) = super::unbounded();
+    let executor = cx.executor();
+    let mut task = Context::from_waker(Waker::noop());
+    let event = |kind| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: "event".into(),
+            request_id: None,
+            session_id: "session".into(),
+            timestamp_ms: 0,
+            kind,
+        })
+    };
+    let first = || event(ThoughtDelta { text: "想".into() });
+    let next = || event(AssistantDelta { text: "答".into() });
+    let mut batch = pin!(super::desktop_batch(first(), &receive, &executor));
+    assert!(batch.as_mut().poll(&mut task).is_pending());
+    executor.advance_clock(Duration::from_millis(15));
+    send.try_send(next()).unwrap();
+    assert!(batch.as_mut().poll(&mut task).is_pending());
+    executor.advance_clock(Duration::from_millis(5));
+    cx.run_until_parked();
+    let Poll::Ready(events) = batch.as_mut().poll(&mut task) else {
+        panic!("到期应刷新")
+    };
+    assert!(matches!(
+        events.as_slice(),
+        [
+            RuntimeEvent::SessionEventAppended(SessionEvent {
+                kind: ThoughtDelta { .. },
+                ..
+            }),
+            RuntimeEvent::SessionEventAppended(SessionEvent {
+                kind: AssistantDelta { .. },
+                ..
+            }),
+        ]
+    ));
+    for control in [
+        RuntimeEvent::ApprovalUpdated {
+            session_id: "session".into(),
+            approval: None,
+        },
+        RuntimeEvent::QuestionUpdated {
+            session_id: "session".into(),
+            question: None,
+        },
+        event(Completed {
+            summary: String::new(),
+            changed_files: vec![],
+        }),
+        event(Failed {
+            message: "失败".into(),
+        }),
+    ] {
+        let mut batch = pin!(super::desktop_batch(first(), &receive, &executor));
+        send.try_send(next()).unwrap();
+        assert!(batch.as_mut().poll(&mut task).is_pending());
+        send.try_send(control).unwrap();
+        send.try_send(next()).unwrap();
+        let Poll::Ready(events) = batch.as_mut().poll(&mut task) else {
+            panic!("控制事件应立即刷新")
+        };
+        assert_eq!(events.len(), 3);
+        assert!(receive.try_recv().is_ok());
+    }
+}

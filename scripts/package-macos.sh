@@ -10,6 +10,9 @@ usage() {
   --archive <输出路径>    打包已签名的 Tether.app 为 zip 归档并校验完整性与强签名
                          （可与 --install 同用，复用同一份构建与签名产物）
   -h, --help             显示此帮助信息
+
+环境变量:
+  TETHER_SKIP_TARGET_PRUNE=1  --install 完成后跳过自动修剪过期 debug 构建缓存
 EOF
 }
 
@@ -164,6 +167,7 @@ mkdir -p "$contents/MacOS" "$contents/Resources/plugins"
 install -m 755 "$binary" "$contents/MacOS/tether-app"
 rsync -a --exclude='__pycache__/' --exclude='*.py[co]' --exclude='.pytest_cache/' \
     --exclude='.DS_Store' --exclude='.AppleDouble/' --exclude='._*' \
+    --exclude='/hello-status/' --exclude='/hello-webview/' \
     plugins/ "$contents/Resources/plugins/"
 
 # 在暂存目录覆盖开发时的旧桥接程序，不改动源码树。
@@ -437,6 +441,9 @@ if [[ $install_mode -eq 1 ]]; then
         "$lsregister" -f "$install_path" 2>/dev/null || true
     fi
     printf '已安装到 %s\n' "$install_path"
+    if [[ "${TETHER_SKIP_TARGET_PRUNE:-0}" != "1" && -x ./scripts/prune-target.sh ]]; then
+        ./scripts/prune-target.sh --quiet || printf '警告: 自动清理过期 Cargo 构建缓存失败，不影响已完成的安装。\n' >&2
+    fi
 elif [[ $archive_mode -eq 0 ]]; then
     rm -rf "$app"
     mv "$staged_app" "$app"
