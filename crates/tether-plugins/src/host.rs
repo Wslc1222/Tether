@@ -540,6 +540,7 @@ impl PluginHost {
             "protocol_version": PROTOCOL_VERSION,
             "plugin_id": manifest.id,
             "host_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": ["turn_stream_segment"],
             "data_dir": data_dir.to_string_lossy(),
             "cache_dir": cache_dir.to_string_lossy(),
             "app": app,
@@ -1725,6 +1726,41 @@ mod tests {
     use super::*;
     use crate::{mcp::RegisteredMcp, settings::MemorySecretStore};
     use tether_core::{bot_tools::ToolTarget, SqliteStore};
+
+    #[test]
+    fn init_advertises_segmented_turn_streams_and_accepts_legacy_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = PluginHost::discover_in_with_settings(
+            Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+            [temp.path()],
+            PluginSettingsStore::new(
+                temp.path().join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+        );
+        let manifest = serde_json::from_value(json!({
+            "protocol_version":3,"id":"probe","name":"probe","version":"1"
+        }))
+        .unwrap();
+        let (payload, _) = host
+            .init_payload(&manifest, &PluginAppState::default())
+            .unwrap();
+        assert_eq!(payload["capabilities"], json!(["turn_stream_segment"]));
+        let mut frame = serde_json::to_value(RpcFrame::event("host.init", payload)).unwrap();
+        let schema = serde_json::from_str(include_str!(
+            "../../../schemas/plugin-protocol-v3.schema.json"
+        ))
+        .unwrap();
+        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        validator.validate(&frame).unwrap();
+        frame["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("capabilities");
+        validator.validate(&frame).unwrap();
+        frame["params"]["capabilities"] = json!([42]);
+        assert!(!validator.is_valid(&frame));
+    }
 
     #[tokio::test]
     async fn disabled_and_stale_instances_cannot_register_or_clear_a_replacement() {

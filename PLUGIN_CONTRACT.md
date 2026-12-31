@@ -41,7 +41,7 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 {"event":"ui.render","params":{"slot":"main_view","root":{"kind":"text","key":"title","value":"会话笔记"}}}
 ```
 
-首个事件 `host.init` 提供 `protocol_version`、`plugin_id`、`host_version`、`data_dir`、`cache_dir`、`settings`、`app` 和 `snapshot`。当前宿主在快照中发送 `sessions`、`runners`、`accounts`、`workspaces` 和 `workspace_groups` 数组。读取旧版 v3 帧时，缺省 `workspace_groups` 表示空数组。会话摘要的 `last_attention_at_ms` 在完成、失败或产生待回答问题、待审批时推进，尚未发生上述事件时为 null。宿主用 `app.changed` 同步主题及活动视图、工作区、会话，用 `settings.updated` 交付有效设置，停止时发送 `host.shutdown`。
+首个事件 `host.init` 提供 `protocol_version`、`plugin_id`、`host_version`、`capabilities`、`data_dir`、`cache_dir`、`settings`、`app` 和 `snapshot`。`params.capabilities` 是宿主能力名数组，当前为 `["turn_stream_segment"]`。旧宿主缺省时按空数组处理，插件应忽略未知能力名。当前宿主在快照中发送 `sessions`、`runners`、`accounts`、`workspaces` 和 `workspace_groups` 数组。读取旧版 v3 帧时，缺省 `workspace_groups` 表示空数组。会话摘要的 `last_attention_at_ms` 在完成、失败或产生待回答问题、待审批时推进，尚未发生上述事件时为 null。宿主用 `app.changed` 同步主题及活动视图、工作区、会话，用 `settings.updated` 交付有效设置，停止时发送 `host.shutdown`。
 
 ## 多槽位 WebView
 
@@ -527,14 +527,14 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 - `leading_actions`、`trailing_actions` 和 `footer` 分别承载输入框左侧动作、右侧动作与底栏。可用 `ui.render_patch` 按 `key` 更新各插槽及控制卡的 `extra_actions`，保留其余节点及在用的输入状态。
 - `chat_message` 与指挥台共用消息渲染。必填 `role: "user" | "assistant" | "system"`，可选 `key` 用于按键更新。`appearance` 接受 `plain`、`compact`、`danger`、`warning`。用户普通消息使用右对齐气泡，设置 `copy_text` 后显示悬浮复制按钮。可选 `sender` 包含 `name`、`avatar_tone`、`icon`、`subtitle`、`model` 和 `badges: [{label,tone?,dot?}]`。`directions` 提供指向文本，`reply_to: {label}` 提供引用摘要。
 - `content_format` 接受 `plain` 与 `markdown`，助手正文默认 Markdown，用户正文默认可选择纯文本。`images: [{path,media_type?,alt?}]` 显示本地缩略图。`collapsed: true` 展示 `collapsed_preview` 的三行摘要，并隐藏过程、正文、图片和文件。插件通过 `actions` 声明展开或收起动作，宿主渲染 `timestamp`、`status_detail`、`status_tone` 与 `tags`。语义色接受 `muted`、`accent`、`info`、`success`、`warning`、`danger`、`bot`。
-- `process_groups: [{id,live?,at_tail?,items}]` 显式声明过程组。过程项为 `{kind:"thought",id?,text}` 或 `{kind:"tool_call",id?,tool_name,summary,ok?}`。工具执行结果未确定时省略 `ok`。`changed_files` 提供路径数组。可同时使用 `source_turn: {session_id,request_id}` 引用已知本地会话。宿主分别为省略或传 null 的过程组、改动文件字段读取相应内核事件，显式空数组独立关闭该项投影。来源工作区优先用于解析相对文件路径。显式来源不可用时，绝对路径仍可使用，相对文件入口禁用。桌面端仅对运行中会话最新请求的未折叠助手消息补充思考占位。须省略过程组或传 null，且无可见过程、正文、引用、图片或变更文件。占位优先显示 `status_detail`，缺省为「正在思考…」。过程出现后默认占位消失，显式业务状态仍予保留。没有可见内容和动作的消息只保留头部、方向与标签。折叠的来源消息在展开时加载需要的历史。过程展开状态由宿主按消息与步骤键保留，消息移除或槽位隐藏后清理。
+- `process_groups: [{id,live?,at_tail?,items}]` 显式声明过程组。过程项为 `{kind:"thought",id?,text}` 或 `{kind:"tool_call",id?,tool_name,summary,ok?}`。工具执行结果未确定时省略 `ok`。`changed_files` 提供路径数组。可同时使用 `source_turn: {session_id,request_id,segment?}` 引用已知本地会话。宿主分别为省略或传 null 的过程组、改动文件字段读取相应内核事件，显式空数组独立关闭该项投影。来源工作区优先用于解析相对文件路径。显式来源不可用时，绝对路径仍可使用，相对文件入口禁用。桌面端仅对运行中会话最新请求的未折叠助手消息补充思考占位。须省略过程组或传 null，且无可见过程、正文、引用、图片或变更文件。占位优先显示 `status_detail`，缺省为「正在思考…」。过程出现后默认占位消失，显式业务状态仍予保留。没有可见内容和动作的消息只保留头部、方向与标签。折叠的来源消息在展开时加载需要的历史。过程展开状态由宿主按消息与步骤键保留，消息移除或槽位隐藏后清理。
 - `actions` 与 `tags` 接收任意声明式节点，可通过 `ui.render_patch` 按键更新各插槽及整条消息。引用会话事件由宿主直接读取，插件进程继续通过既有核心 RPC 获取其所需数据。
 - `chat_timeline` 与指挥台共用聊天阅读区。必填 `items`，接收消息、日期分隔及其他声明式节点。可选 `header`、`footer` 接收分页或状态节点，`empty_state` 在没有条目时居中展示。可按 `key` 更新整条时间线、各插槽或其中的消息。
 - 桌面宿主支持可选的 `chat_timeline.scroll_to_item`（目标条目的 `key`）和 `scroll_to_revision`（从 1 开始单调递增的 u64）。两者同时提供且版本高于该阅读键上次成功定位的版本时，取消旧的索引分页等待并优先定位。启用 `minimap` 时还需同名索引项且 `loaded` 不为 `false`。未命中时不消耗版本，插件应在后续页面中保留请求直至目标加载。再次定位同一条目需递增版本。
 - 桌面宿主在 `chat_message.highlighted: true` 时显示强调色描边和淡色底，省略或设为 `false` 时取消。高亮由插件独立控制，定位不会自动改变高亮。移动端 `PluginChatKit.kt` 对 `scroll_to_item`、`scroll_to_revision` 和 `highlighted` 的支持后续按需跟进。
 - 时间线按可用宽度将助手头像置于阅读列左侧或标题行内。相邻同名助手消息省略重复标题，告警和独立引用保留标题。空 `directions` 不占位。
 - `anchor_key` 为阅读位置的语义键，例如群聊 ID 与当前话题 ID 的组合。宿主按插件、槽位、时间线及阅读键隔离卷动和跟随状态。`stick_to_bottom` 默认 `true`。滚离底部时保留在读条目，回到底部后恢复跟随。插件从 `false` 恢复为 `true` 时回到最新内容。
-- `minimap` 提供时间线右侧的跳转索引。至少两项时，悬停右缘或用键盘聚焦「对话轮次跳转」即可展开，即使当前页不足一屏也可使用。索引可独立滚动，悬停或聚焦条目时在左侧即时显示预览。正文溢出时右侧常驻淡色滑块，拖拽期间收起索引与预览。设置 `stick_to_bottom: false` 时，拖到当前页底部仍保留浏览位置。每项的 `id` 对应 `items` 中某个条目的 `key`，`preview` 用于提示。可选 `loaded` 默认 `true`，`accent` 和 `substantial` 分别标明高亮及较长条目。未加载项可声明 `on_jump_unloaded_action_id` 与 `on_jump_unloaded_payload`，由插件分页加载。响应应保持同一阅读键及索引 ID，并为返回的目标条目使用该键，宿主在新布局中定位。替换时间线或槽位后目标仍缺失或尚未加载时，宿主结束本次跳转并保持浏览位置。消息子节点补丁不结束分页等待。
+- `minimap` 提供时间线右侧的跳转索引。至少两项时，悬停右缘或用键盘聚焦「对话轮次跳转」即可展开，即使当前页不足一屏也可使用。悬停或聚焦条目时在左侧即时显示预览。正文溢出时右侧常驻淡色滑块，拖拽期间收起索引与预览。设置 `stick_to_bottom: false` 时，拖到当前页底部仍保留浏览位置。每项的 `id` 对应 `items` 中某个条目的 `key`，`preview` 用于提示。可选 `loaded` 默认 `true`，`accent` 和 `substantial` 分别标明高亮及较长条目。未加载项可声明 `on_jump_unloaded_action_id` 与 `on_jump_unloaded_payload`，由插件分页加载。响应应保持同一阅读键及索引 ID，并为返回的目标条目使用该键，宿主在新布局中定位。替换时间线或槽位后目标仍缺失或尚未加载时，宿主结束本次跳转并保持浏览位置。消息子节点补丁不结束分页等待。
 - `presentation` 默认为 `structured`。预留的 `terminal` 在当前 GUI 中继续显示结构化条目。提供有效的 `terminal_session_id` 时，可由用户点击系统终端接管。协议字段可供未来非 GUI / TUI 渲染器消费。原生终端展示由后续宿主在显式的 PTY 生命周期、输入、大小、退出与权限边界上挂载，插件声明仅表达展示意图。
 - `image` 格式为 `{kind:"image",key?,path?,data_url?,media_type?,data_base64?,alt?,width?,height?,max_width?,max_height?,radius?}`。尺寸为像素，`radius` 接受像素数值或 `none`、`sm`、`md`、`lg`、`full`。图片来源可为现有本地 `path`、`data:<MIME>;base64,<数据>`，或 `media_type` 加 `data_base64`。宿主优先使用现有路径并支持点击打开。加载失败时显示含 `alt` 的占位。
 - `ui.set_status_items({items})` 更新输入区状态项，最多 6 个。`ui.set_session_tags({tags})` 替换会话标签集合。`ui.set_turn_annotations({session_id,request_id,items})` 更新指定轮次的注释，最多 4 项，空数组清除。
@@ -571,8 +571,12 @@ Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 
 | `images` | items 为原 images 格式的图片数组，沿用远程图片授权规则 |
 | `changed_files` | files 为文件路径数组 |
 | `status` | detail、tone?、thinking?（布尔值） |
-| `turn_stream` | session_id、request_id、include?。按事件顺序筛选 process、content、plan、changed_files、status，省略或 null 为全部，空数组关闭，重复项不重复投影。过程内工具详情不单列。plan 投影该轮最新非空计划，清空时隐藏。文件仅绑定该块的来源，失效时不借用当前工作区 |
+| `turn_stream` | session_id、request_id、segment?、include?。按事件顺序筛选 process、content、plan、changed_files、status，省略或 null 为全部，空数组关闭，重复项不重复投影。过程内工具详情不单列。plan 只显示投影范围内的最新计划，末条为空时隐藏。文件仅绑定该块的来源，失效时不借用当前工作区 |
 | `custom` | node 为轻量 UiNode，仅用节点自己的 key 寻址，须在视图内唯一 |
+
+仅当 `host.init` 的 `capabilities` 包含 `turn_stream_segment` 时，插件才可在 `turn_stream` 或平铺消息的 `source_turn` 传入 `segment`。省略或传 null 投影整轮。非负整数按同一 `(session_id, request_id)` 的事件顺序选段，首个事件属于段 0，此后每条 `Prompt` 开启下一段。即使首个事件不是 `Prompt`，随后出现的第一条 `Prompt` 仍开启段 1。连续插话保留空段，越界段无内容。
+
+分段时仅运行中会话最新请求的末段显示生成状态。工具完成快照仍更新调用开始所在段，计划在各段独立更新或清空。仅当整轮都没有非空正文时，`Completed` 所在段才以非空 `summary` 补正文。改动文件也归完成事件所在段。
 
 custom 任意深度仅允许 box、row、column、grid、card、section、collapsible、text、badge、button、icon、avatar、image、dot、divider、progress、stat、key_value、select、switch、checkbox、spacer、spinner、kbd、link、alert、skeleton。禁止嵌套消息、时间线、输入区、编辑器和独立滚动容器。ui.render 与 ui.render_patch 对替换后的上下文执行相同校验。预算按 UTF-8 字节计，超限或违反上述约束返回 invalid_params，保留原视图及版本，不广播补丁。truncated 为布尔值，original_bytes 为截断前字节数。
 

@@ -225,6 +225,11 @@ class Turn:
     posted_to_group: bool = False
     delegated_via_post: bool = False
     posted_return_ids: list[int] = field(default_factory=list)
+    segment_index: int = 0
+    segment_reliable: bool = False
+    segment_has_visible_output: bool = False
+    segment_message_ids: list[int] = field(default_factory=list)
+    has_steered_segments: bool = False
 
     @property
     def running_tools(self):
@@ -525,9 +530,12 @@ class Orchestrator:
         topic_id = group["topic_id"]
         members = self.store.list_members(group_id, topic_id=topic_id)
         by_id = {member["id"]: member for member in members}
-        reference = self.store.get_message(reply_to_msg_id) if reply_to_msg_id is not None else None
-        if reply_to_msg_id is not None and (reference is None or reference["topic_id"] != topic_id):
-            raise ValueError("引用的消息不在当前话题中")
+        reference = None
+        if reply_to_msg_id is not None:
+            reference = self.store.visible_message(reply_to_msg_id)
+            if reference is None or reference["topic_id"] != topic_id:
+                raise ValueError("引用的消息不在当前话题中")
+            reply_to_msg_id = reference["id"]
 
         member = self.store.get_execution(sender_id, instance_slot, topic_id=topic_id) if sender_type == "member" and sender_id in by_id else None
         mentions, targets, mode, normalized_content = self._message_targets(
@@ -707,11 +715,12 @@ class Orchestrator:
             return {}, [target], "targeted", normalized
         return {}, [], "targeted", normalized
 
-    def draft_targets_busy(
+    def busy_steer_capabilities(
         self, group: dict, content: str, members: dict, reference: dict | None,
-    ) -> bool:
+    ) -> set[bool]:
         _, targets, _, _ = self._message_targets(group, content, members, "user", None, reference)
         reserved = set()
+        capabilities = set()
         for target in targets:
             member_id = target["member_id"]
             member = members[member_id]
@@ -721,8 +730,8 @@ class Orchestrator:
                     reserved.add(key)
                     break
             else:
-                return True
-        return False
+                capabilities.add(bool(self.app.runners.get(member["runner_id"], {}).get("supports_steer")))
+        return capabilities
 
     def _targets(
         self, content: str, members: list[dict], sender_type: str, source: dict | None, *, trimmed_prefix: int = 0,
@@ -1153,6 +1162,7 @@ class Orchestrator:
             topic_id=turn.topic_id, directed_name=turn.directed_name, directed_start=turn.directed_start,
         )
         turn.message_id = message["id"]
+        turn.segment_message_ids.append(turn.message_id)
 
     def _identity_prompt(self, group: dict, member: dict) -> str:
         return build_identity_prompt(
@@ -1531,6 +1541,8 @@ class Orchestrator:
                 turn.submitted_options = {key: follow_up_params[key] for key in TURN_OPTION_FIELDS
                                           if key in follow_up_params}
                 turn.submitting_follow_up = True
+                if turn.delivery_mode == "steer":
+                    self.app.group_changed(turn.group_id)
 
                 def accepted(ok: bool, result: Any, error: Any) -> None:
                     turn.submitting_follow_up = False
@@ -1556,6 +1568,8 @@ class Orchestrator:
                         if turn.dispatch is not None and turn.dispatch.awaiting_host:
                             turn.dispatch.resolve(outcome)
                         self._pump(turn.group_id, turn.topic_id)
+                        if outcome == "queued":
+                            self.app.group_changed(turn.group_id)
                     elif not turn.started:
                         hint = _error_hint(error, "提交成员追问失败")
                         if self._owns_turn(turn):
@@ -1619,6 +1633,7 @@ class Orchestrator:
             dispatch(session)
 
     def _claim_group_request(self, turn: Turn) -> None:
+        turn.segment_reliable = True
         self._group_requests[turn.session_id] = (turn.group_id, turn.request_id)
         self.app.sync_session_notifications()
         self.app.track_session_unread(turn.group_id, turn.session_id, turn.request_id, read_if_visible=False)
@@ -1723,6 +1738,8 @@ class Orchestrator:
         if member is not None:
             self._ensure_reply(turn, member)
         self._record_delivery(turn, member)
+        if turn.delivery_mode == "steer":
+            self.app.group_changed(turn.group_id)
 
     def _record_delivery(self, turn: Turn, member: dict | None, into: Turn | None = None) -> None:
         if turn.trigger_id is None:
@@ -1806,19 +1823,30 @@ class Orchestrator:
                 thinking_level = message["thinking_level"]
                 if turn.started and thinking_level is None:
                     thinking_level = self.app.sessions.get(turn.session_id, {}).get("thinking_level")
-                self.store.update_message(
+                message = self.store.update_message(
                     turn.message_id, status=status, mentions=list(mentions), tool_hint=hint, thinking_level=thinking_level,
                 )
-            if (status == "completed" and member is not None and member["is_lead"]
-                    and message is not None and (message["content"].strip() or message["images"])):
-                self.app.on_lead_message(turn.group_id, turn.topic_id, message, member)
+            # 派单只看末段。通知、汇回和空回复判断则按整轮正文结算。
+            results = []
+            if status == "completed" and message is not None:
+                if turn.has_steered_segments:
+                    for msg_id in turn.segment_message_ids[:-1]:
+                        previous = self.store.get_message(msg_id)
+                        if not previous["hidden"] and previous["content"].strip():
+                            results.append(previous)
+                if message["content"].strip() or message["images"]:
+                    results.append(message)
+                if results and member and member["is_lead"]:
+                    self.app.on_lead_message(turn.group_id, turn.topic_id, results[-1], member)
             if status == "failed":
                 self._watchdog(turn, hint or "成员会话运行失败")
             elif (status == "completed" and message is not None and member and not member["is_lead"]
                   and not targets and (run := self.store.get_run(turn.run_id)) and run["status"] in OPEN_RUNS):
-                if message["content"].strip():
+                if results:
                     if turn.automatic and not turn.delegated_via_post:
-                        self.store.update_run(run["id"], return_results=[*run["return_results"], message["id"]])
+                        self.store.update_run(run["id"], return_results=[
+                            *run["return_results"], *(result["id"] for result in results),
+                        ])
                 elif not turn.posted_to_group:
                     self._watchdog(turn, "成员完成轮次，但回复为空")
         if (turn.dispatch is not None and turn.dispatch.awaiting_host and not turn.started
@@ -2645,6 +2673,24 @@ class Orchestrator:
             if clear:
                 self.app.clear_session_unread(owner[0], session_id, topic_id=member["topic_id"], only_visible=False)
 
+    def _split_segment(self, turn: Turn, submitted: Turn | None) -> None:
+        old_id = turn.message_id
+        empty = not turn.segment_has_visible_output
+        turn.message_id = self.store.split_steer_segment(
+            old_id, turn.segment_index, is_empty=empty,
+            reply_to_msg_id=submitted.trigger_id if submitted else None,
+            directed_name=submitted.directed_name if submitted else None,
+            directed_start=submitted.directed_start if submitted else None,
+        )
+        turn.segment_index += 1
+        turn.segment_message_ids.append(turn.message_id)
+        turn.has_steered_segments = True
+        turn.segment_has_visible_output = False
+        self._record_activity(turn)
+        if empty:
+            self.app.redirect_hidden_message(turn.group_id, turn.topic_id, old_id, turn.message_id)
+        self.app.group_changed(turn.group_id)
+
     def _session_event(self, event: dict) -> None:
         session_id = event["session_id"]
         kind = event["kind"]
@@ -2660,6 +2706,10 @@ class Orchestrator:
             expired = self._expired_prompts.get(sender)
             if expired is not None and expired.session_id == session_id:
                 self._cancel_expired_prompt(expired, request_id, from_prompt=True)
+                active = self.turns.get(expired.key)
+                if (active and active.session_id == session_id and active.request_id == request_id
+                        and active.segment_reliable and active.message_id is not None):
+                    self._split_segment(active, expired)
                 return
         binding = self.store.session_bindings.get(session_id)
         if binding is None:
@@ -2674,6 +2724,10 @@ class Orchestrator:
             original_request = self._observed_requests.get(session_id)
             self._observed_requests[session_id] = request_id
             submitted = turn if turn is not None and turn.sender == sender else self.follow_ups.get(sender)
+            # send_prompt 回执可能先到。原发送者的首条 Prompt 只是确认第 0 段。
+            if (turn and turn.segment_reliable and turn.session_id == session_id and turn.request_id == request_id
+                    and turn.message_id is not None and (submitted is not turn or original_request == request_id)):
+                self._split_segment(turn, submitted if submitted is not turn else None)
             if submitted is None or submitted.session_id != session_id:
                 owner = self._group_requests.get(session_id)
                 if owner is not None and owner[1] == request_id:
@@ -2685,7 +2739,7 @@ class Orchestrator:
                 self.app.sync_session_notifications()
                 return
             if turn is not None and turn is not submitted and turn.started and turn.request_id == request_id:
-                # 实时插话的新 prompt 属于原请求，之后的输出仍写入原回复。
+                # 原生插话沿用原 Turn，只结算追问的投递。
                 self.follow_ups.pop(submitted.sender)
                 if not submitted.cancelled:
                     member = self.store.get_execution(member_id, slot, topic_id=topic_id)
@@ -2723,6 +2777,9 @@ class Orchestrator:
                 or not turn.started or turn.request_id != request_id):
             return
 
+        if (event_type == "tool_call" or (event_type == "plan" and kind["entries"])
+                or (event_type in ("assistant_delta", "thought_delta") and kind["text"].strip())):
+            turn.segment_has_visible_output = True
         if event_type == "tool_call":
             tool_name = " ".join(kind["tool_name"].split())[:60]
             call_id = kind.get("call_id")

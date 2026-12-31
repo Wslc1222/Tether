@@ -289,6 +289,8 @@ pub struct ChatMessageImage {
 pub struct ChatSessionTurnRef {
     pub session_id: String,
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -549,6 +551,8 @@ pub enum ChatMessageBlock {
         session_id: String,
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        segment: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         include: Option<Vec<TurnStreamPart>>,
     },
     Custom {
@@ -571,6 +575,50 @@ impl ChatMessageBlock {
             Self::Status { key, .. } => ("status", key.as_deref()),
             Self::TurnStream { key, .. } => ("turn_stream", key.as_deref()),
             Self::Custom { node } => ("custom", node.key()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn turn_segments_match_wire_schema_and_omit_null_on_serialization() {
+    use serde_json::json;
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame =
+        |root| json!({"id":"1","method":"ui.render","params":{"slot":"main_view","root":root}});
+    let message = json!({
+        "kind":"chat_message","role":"assistant",
+        "source_turn":{"session_id":"s","request_id":"r"},
+        "blocks":[{"kind":"turn_stream","session_id":"s","request_id":"r"}]
+    });
+    validator.validate(&frame(message.clone())).unwrap();
+    let original: UiNode = serde_json::from_value(message.clone()).unwrap();
+    assert_eq!(serde_json::to_value(original).unwrap(), message);
+    for path in ["/source_turn", "/blocks/0"] {
+        for segment in [
+            json!(0),
+            json!(2),
+            json!(null),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+        ] {
+            let mut wire = message.clone();
+            wire.pointer_mut(path).unwrap()["segment"] = segment.clone();
+            let parsed = serde_json::from_value::<UiNode>(wire.clone());
+            if segment.is_null() || segment.is_u64() {
+                validator.validate(&frame(wire.clone())).unwrap();
+                let expected = if segment.is_null() { &message } else { &wire };
+                assert_eq!(&serde_json::to_value(parsed.unwrap()).unwrap(), expected);
+            } else {
+                assert!(parsed.is_err());
+                assert!(!validator.is_valid(&frame(wire)));
+            }
         }
     }
 }

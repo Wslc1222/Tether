@@ -44,6 +44,29 @@ class StoreTests(unittest.TestCase):
         self.group = self.store.create_group("协作组", "workspace", "项目简介")
         self.group_id = self.group["id"]
 
+    def test_split_rollback_preserves_buffer_and_original_dispatch(self):
+        store = self.store
+        trigger = store.append_message(self.group_id, "user", "你", "@执行者-1 任务")
+        old = store.append_message(
+            self.group_id, "member", "执行者-1", sender_id="worker", session_id="sid", request_id="rid",
+            instance_slot=1, status="streaming", reply_to_msg_id=trigger["id"],
+            directed_name="执行者-1", directed_start=0, tool_hint="搜索",
+        )
+        store.append_message_delta(old["id"], "  ")
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.split_steer_segment(old["id"], 0, is_empty=True, reply_to_msg_id=-1)
+        self.assertEqual(store.get_message(old["id"]), {**old, "content": "  "})
+        new_id = store.split_steer_segment(old["id"], 0, is_empty=True, reply_to_msg_id=None)
+        self.assertEqual(store.get_message(old["id"])["content"], "  ")
+        self.assertIsNone(store.get_message(old["id"])["tool_hint"])
+        self.assertEqual(store.visible_message(old["id"])["id"], new_id)
+        self.assertEqual(store.count_messages(self.group_id), 2)
+        self.assertEqual(store.search_messages(self.group_id, "", sender_type="member"), ([], 0))
+        self.assertEqual([m["id"] for m in store.context_messages(self.group_id, "lead", 0)], [trigger["id"]])
+        self.assertEqual(store.historical_dispatches(old["topic_id"], "worker", 1, (trigger["id"],)), [
+            {"reply_to_msg_id": trigger["id"], "directed_name": "执行者-1", "directed_start": 0},
+        ])
+
     def test_avatar_migration_is_repeatable_and_ids_survive_rename_and_corruption(self):
         mid = self.store.add_member(self.group_id, "成员", "runner")["id"]
         tid = self.store.create_member_template("模版", "runner")["id"]
@@ -867,6 +890,9 @@ class RelayHost:
         self.notices.append(message)
 
     def group_changed(self, group_id):
+        pass
+
+    def redirect_hidden_message(self, group_id, topic_id, old_id, new_id):
         pass
 
     def message_changed(self, group_id, message_id):
@@ -2628,12 +2654,14 @@ class OrchestrationTests(unittest.TestCase):
                 self.finish(lead, "@甲 核对构建\n@乙 核对文档")
                 self.accept(first)
                 self.accept(second)
+                active = self.relay.turns[(self.group["topic_id"], first["id"])]
+                self.event(active.session_id, active.request_id, "assistant_delta", text="甲的初步判断")
+                first_id = active.message_id
                 foreign = self.relay.post_message(
                     self.group_id, "@甲 插话补图", images=[{**PNG, "filename": "插话.png"}], delivery_mode="steer",
                 )
                 params, accepted = self.host.take("core.submit_follow_up")
                 self.assertEqual([image["name"] for image in params["images"]], ["插话.png"])
-                active = self.relay.turns[(self.group["topic_id"], first["id"])]
                 self.event(active.session_id, active.request_id, "prompt", sender=params["sender"])
                 accepted(True, {"outcome": "steered", "request_id": active.request_id}, None)
                 self.assertIn(foreign["id"], active.image_sources)
@@ -2645,7 +2673,12 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(own["relay_run_id"], run_id)
                 for worker in finish_order:
                     self.finish(worker, f"{worker['display_name']}的核对结果")
+                    if worker == first and worker == finish_order[0]:
+                        self.assertEqual(self.store.get_run(run_id)["return_results"],
+                                         [own["id"], first_id, active.message_id])
                 handoff = self.accept(lead)
+                self.assertLess(handoff["prompt"].index("甲的初步判断"), handoff["prompt"].index("插话补图"))
+                self.assertLess(handoff["prompt"].index("插话补图"), handoff["prompt"].index("甲的核对结果"))
                 self.assertIn("甲的核对结果", handoff["prompt"])
                 self.assertIn("乙的核对结果", handoff["prompt"])
                 self.assertNotIn("插话.png", handoff["prompt"])
@@ -2907,10 +2940,145 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(self.relay.turns[(self.group["topic_id"], worker["id"])], turn)
         self.assertEqual(post["dispatches"], [{"target": "开发", "delivery": "steered", "queued_count": 0}])
         self.assertEqual(self.store.get_run(post["relay_run_id"])["status"], "completed")
-        reply = self.finish(worker, "，补充条件已纳入")
-        self.assertEqual(reply["content"], "正在检查，补充条件已纳入")
-        self.assertEqual(len(self.store.list_messages(self.group_id)), 3)
+        reply = self.finish(worker, "补充条件已纳入")
+        _, first, steer, last = self.store.list_messages(self.group_id)
+        self.assertEqual(reply, last)
+        self.assertEqual((first["content"], first["status"], first["steer_continued"]), ("正在检查", "completed", 1))
+        self.assertEqual((last["content"], last["reply_to_msg_id"]), ("补充条件已纳入", steer["id"]))
+        self.assertEqual((first["turn_segment"], last["turn_segment"]), (0, 1))
+        self.assertEqual(last["steered_from_msg_id"], first["id"])
+        self.assertEqual(last["request_id"], first["request_id"])
         self.assertEqual(self.watchdog_messages(), [])
+
+    def test_console_then_group_steers_count_empty_and_process_only_segments(self):
+        worker = self.member("开发")
+        self.relay.post_message(self.group_id, "@开发 开始")
+        initial = self.accept(worker)
+        turn, = self.relay.turns.values()
+        sid, rid = turn.session_id, turn.request_id
+        self.event(sid, rid, "prompt", sender=initial["sender"])
+        self.event(sid, rid, "thought_delta", text="  ")
+        self.event(sid, rid, "assistant_delta", text="\n")
+        self.event(sid, rid, "plan", entries=[])
+        self.event(sid, rid, "prompt", sender="local")
+        self.assertTrue(turn.has_steered_segments)
+        for index in range(2):
+            self.relay.post_message(self.group_id, f"@开发 调整{index}", delivery_mode="steer")
+            params, accepted = self.host.take("core.submit_follow_up")
+            accepted(True, {"outcome": "steered", "request_id": rid}, None)
+            if index:
+                self.event(sid, rid, "thought_delta", text="思考")
+            self.event(sid, rid, "prompt", sender=params["sender"])
+        self.assertEqual(turn.segment_index, 3)
+        self.assertFalse(turn.segment_has_visible_output)
+        self.event(sid, rid, "tool_call", tool_name="搜索")
+        self.event(sid, rid, "prompt", sender="local")
+        self.event(sid, rid, "plan", entries=[{"content": "检查"}])
+        self.event(sid, rid, "prompt", sender="local")
+        self.finish(worker, "最终结果")
+        rows = [self.store.get_message(i) for i in turn.segment_message_ids]
+        self.assertEqual([row["turn_segment"] for row in rows], list(range(6)))
+        self.assertEqual([row["hidden"] for row in rows], [1, 1, 0, 0, 0, 0])
+        self.assertEqual([row["turn_segment"] for row in self.store.list_messages(
+            self.group_id, sender_name="开发")], [2, 3, 4, 5])
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_only_last_segment_supplies_directed_dispatch_offsets_and_trigger(self):
+        lead = self.member("规划", lead=True)
+        worker = self.store.add_member(self.group_id, "开发", "runner", max_concurrency=2)
+        for slot in (1, 2):
+            instance = self.store.get_or_create_instance(worker["id"], slot)
+            sid = f"开发-{slot}"
+            self.store.update_instance(instance["id"], session_id=sid)
+            self.host.sessions[sid] = {"id": sid, "status": "idle"}
+        self.relay.post_message(self.group_id, "请安排")
+        self.accept(lead)
+        turn, = self.relay.turns.values()
+        self.event(turn.session_id, turn.request_id, "assistant_delta", text="@开发-1 废弃任务")
+        self.event(turn.session_id, turn.request_id, "prompt", sender="local")
+        last = self.finish(lead, "调整后的安排\n@开发-2 新任务")
+        self.assertEqual(last["mentions"], ["开发-2"])
+        prompt = self.accept(worker, 2)["prompt"]
+        self.assertIn("新任务", prompt)
+        self.assertNotIn("废弃任务", prompt)
+        child, = self.relay.turns.values()
+        reply = self.store.get_message(child.message_id)
+        self.assertEqual(reply["reply_to_msg_id"], last["id"])
+        self.assertEqual(reply["directed_start"], last["content"].index("@开发-2"))
+
+    def test_steer_voids_old_dispatch_and_lead_notifies_once_even_with_empty_tail(self):
+        lead = self.member("规划", lead=True)
+        self.member("开发")
+        for tail in ("", "暂缓执行"):
+            self.relay.post_message(self.group_id, "请安排")
+            self.accept(lead)
+            turn, = self.relay.turns.values()
+            with patch.object(self.host, "on_lead_message") as notify:
+                self.event(turn.session_id, turn.request_id, "assistant_delta", text="@开发 开始")
+                self.event(turn.session_id, turn.request_id, "prompt", sender="local")
+                notify.assert_not_called()
+                self.assertEqual(self.host.requests, [])
+                last = self.finish(lead, tail)
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[2]["content"], tail or "@开发 开始")
+                self.assertEqual(last["mentions"], [])
+                self.assertEqual(self.host.requests, [])
+
+    def test_partial_segments_do_not_return_before_success_or_after_failure(self):
+        for status in ("cancelled", "failed"):
+            worker = self.member(status)
+            post = self.relay.post_message(self.group_id, f"@{status} 执行")
+            self.accept(worker)
+            turn, = self.relay.turns.values()
+            old_id = turn.message_id
+            self.event(turn.session_id, turn.request_id, "assistant_delta", text="未确认的成果")
+            self.event(turn.session_id, turn.request_id, "prompt", sender="local")
+            for phase in ("streaming", status):
+                if phase == status:
+                    self.event(turn.session_id, turn.request_id, status, message="中断")
+                run = self.store.get_run(post["relay_run_id"])
+                self.assertEqual(run["return_results"], [])
+                self.assertNotIn(old_id, [row["id"] for row in self.store.unread_run_messages(run, "lead")])
+                self.assertEqual(self.store.get_message(old_id)["status"], "completed")
+                self.assertEqual(self.store.get_message(turn.message_id)["status"], phase)
+
+    def test_parallel_slot_return_includes_steer_text_in_order_without_foreign_images(self):
+        self.host.runners = {"runner": {"supports_images": True}}
+        lead = self.member("规划", lead=True)
+        worker = self.store.add_member(self.group_id, "开发", "runner", max_concurrency=2)
+        for sid in ("1", "2"):
+            slot = self.store.get_or_create_instance(worker["id"], int(sid))
+            self.store.update_instance(slot["id"], session_id=sid)
+            self.host.sessions[sid] = {"id": sid, "status": "idle"}
+        run_id = self.relay.post_message(self.group_id, "请安排")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@开发-1 任务甲\n@开发-2 任务乙")
+        self.accept(worker, 1)
+        self.accept(worker, 2)
+        turn = next(t for t in self.relay.turns.values() if t.instance_slot == 1)
+        old_id = turn.message_id
+        self.event("1", turn.request_id, "assistant_delta", text="初步结论")
+        steer_ids = []
+        for text in ("补充限制", "再次调整"):
+            post = self.relay.post_message(self.group_id, f"@开发-1 {text}", images=[PNG], delivery_mode="steer")
+            steer_ids.append(post["id"])
+            params, accepted = self.host.take("core.submit_follow_up")
+            accepted(True, {"outcome": "steered", "request_id": turn.request_id}, None)
+            self.event("1", turn.request_id, "prompt", sender=params["sender"])
+        self.finish(worker, "", 1)
+        self.assertEqual(self.watchdog_messages(), [])
+        self.assertEqual(self.store.get_run(run_id)["return_results"], [old_id])
+        self.assertEqual(self.host.requests, [])
+        self.finish(worker, "乙已完成", 2)
+        handoff = self.accept(lead)
+        self.assertNotIn("images", handoff)
+        prompt = handoff["prompt"]
+        self.assertLess(prompt.index("初步结论"), prompt.index("补充限制"))
+        self.assertLess(prompt.index("补充限制"), prompt.index("再次调整"))
+        self.assertIn("乙已完成", prompt)
+        run = self.store.get_run(run_id)
+        self.assertTrue(set(steer_ids).issubset(run["lead_delivered"]))
+        self.assertEqual(self.store.unread_run_messages(run, lead["id"]), [])
 
     def test_steer_compares_against_a_queued_turns_effective_overrides(self):
         worker = self.member("开发")
@@ -3138,6 +3306,8 @@ class OrchestrationTests(unittest.TestCase):
         accepted(True, {"outcome": "steered", "request_id": original.request_id}, None)
         self.assertEqual(self.host.requests, [])
         self.assertIs(self.relay.turns[(self.group["topic_id"], worker["id"])], original)
+        self.assertEqual(original.segment_index, 1)
+        self.assertTrue(self.store.get_message(original.segment_message_ids[0])["hidden"])
         self.assertEqual(self.finish(worker, "原轮继续输出")["content"], "原轮继续输出")
         self.assertEqual(len(replies), 1)
 
@@ -6709,7 +6879,104 @@ class ProtocolTests(unittest.TestCase):
                     self.assertFalse(any(f.get("method") in ("ui.set_session_notifications", "core.update_session")
                                          for f in self.frames()))
                     self.assertEqual(store.list_messages(gid)[-1]["status"], "completed")
-                    self.assertTrue(any(m["content"] == "插话结果" for m in store.list_messages(gid)))
+                    reply, = [m for m in store.list_messages(gid) if m["sender_type"] == "member"]
+                    self.assertEqual(reply["content"], "插话结果")
+                    self.assertIsNone(reply["turn_segment"])
+
+    def test_hidden_segment_redirects_anchor_reply_and_ignores_stale_patch(self):
+        gid, sid, rid = self.start_bound_group_turn(is_lead=False)
+        plugin = self.plugin
+        store = plugin.store
+        turn, = plugin.orchestrator.turns.values()
+        first_id = turn.message_id
+        plugin.locate_message(store.get_message(first_id))
+        self.render()
+        self.action("reply", msg_id=first_id)
+        self.session_event(sid, rid, "assistant_delta", text=" ")
+        self.session_event(sid, rid, "prompt", sender="local")
+        self.session_event(sid, rid, "prompt", sender="local")
+        self.assertEqual(plugin.reply_to_msg_id, turn.message_id)
+        self.assertEqual(plugin.window_anchor, turn.message_id)
+        self.assertEqual(store.count_messages(gid), 2)
+        self.assertEqual([m["id"] for m in store.list_streaming_messages(gid)], [turn.message_id])
+        page, _ = plugin.centered_messages(store.get_message(first_id))
+        self.assertEqual(page[-1]["id"], turn.message_id)
+        self.assertEqual(plugin.centered_messages(None), ([], False))
+        plugin.window_anchor = first_id
+        main = self.render()["main_view"]
+        self.assertEqual(plugin.window_anchor, turn.message_id)
+        self.assertNotIn(first_id, plugin.displayed)
+        find_ui(main, key=f"msg-{turn.message_id}")
+        plugin.patch_ids.add(first_id)
+        self.session_event(sid, rid, "assistant_delta", text="确认")
+        plugin.flush_render()
+        self.assertEqual([f["params"]["key"] for f in self.frames() if f.get("method") == "ui.render_patch"],
+                         [f"msg-{turn.message_id}"])
+
+    def test_segment_capability_and_wave_use_latest_visible_reply(self):
+        gid, sid, rid = self.start_bound_group_turn(is_lead=False)
+        relay = self.plugin.orchestrator
+        turn, = relay.turns.values()
+        self.session_event(sid, rid, "assistant_delta", text="初稿")
+        steer = relay.post_message(gid, "@开发 修改", delivery_mode="steer")
+        follow, = [f for f in self.frames() if f.get("method") == "core.submit_follow_up"]
+        self.reply(follow, {"outcome": "steered", "request_id": rid})
+        pending = find_ui(self.render()["main_view"], key=f"msg-{steer['id']}")
+        self.assertIn({"kind": "status", "detail": "正在注入当前回复…"}, pending["blocks"])
+        self.session_event(sid, rid, "prompt", sender=follow["params"]["sender"])
+        self.session_event(sid, rid, "assistant_delta", text="修订稿")
+        main = self.render()["main_view"]
+        self.assertNotIn("正在注入当前回复", str(main))
+        wave = find_ui(main, key=f"relay-wave-{turn.run_id}")
+        self.assertNotIn("已完成", str(wave))
+        find_ui(wave, kind="badge", label="1 进行中")
+        first_id, last_id = turn.segment_message_ids
+        for msg_id in (first_id, last_id):
+            card = find_ui(main, key=f"msg-{msg_id}")
+            self.assertNotIn("segment", card["source_turn"])
+            self.assertNotIn("segment", find_ui(card, kind="turn_stream"))
+        self.assertIn("已接续插话", find_ui(main, key=f"msg-{first_id}")["sender"]["subtitle"])
+        self.assertFalse(any(b["kind"] == "quote" for b in find_ui(main, key=f"msg-{last_id}")["blocks"]))
+        self.session_event(sid, rid, "completed")
+        self.plugin.store.close()
+        self.initial_frame["params"]["capabilities"] = ["turn_stream_segment"]
+        self.plugin.handle_frame(self.initial_frame)
+        self.addCleanup(self.plugin.store.close)
+        main = self.render()["main_view"]
+        for index, msg_id in enumerate((first_id, last_id)):
+            card = find_ui(main, key=f"msg-{msg_id}")
+            self.assertEqual(card["source_turn"]["segment"], index)
+            self.assertEqual(find_ui(card, kind="turn_stream")["segment"], index)
+        find_ui(find_ui(main, key=f"relay-wave-{turn.run_id}"), kind="text", value="· 1 已完成")
+        old_page = self.plugin.store.list_messages(gid, before_id=last_id)
+        self.assertNotIn("已完成", str(ui._build_message_list(
+            old_page, members_by_id={}, references={}, member_states={}, expanded_messages=set(), today=datetime.now().date(),
+        )))
+
+    def test_multi_target_steer_waits_for_confirmation_or_queue_and_uses_runner_tooltips(self):
+        store, relay = self.plugin.store, self.plugin.orchestrator
+        group = store.create_group("并行", "ws")
+        gid = group["id"]
+        for name, native in (("甲", True), ("乙", False)):
+            self.plugin.runners[name] = {**self.plugin.runners["runner"], "id": name, "supports_steer": native}
+            member = store.add_member(gid, name, name)
+            store.update_member(member["id"], session_id=name)
+            self.plugin.sessions[name] = {"id": name, "status": "running", "thinking_level": "high"}
+        self.plugin.select_group(gid)
+        for text, tooltip in (("@甲", "插话（支持实时纠正）"), ("@乙", "插话（打断并续聊）"),
+                              ("@甲 @乙", "插话（按执行器实时纠正或打断续聊）")):
+            self.plugin.composer_draft = text
+            self.plugin.group_changed(gid)
+            self.assertEqual(find_ui(self.render()["main_view"], key="composer-send")["tooltip"], tooltip)
+        post = relay.post_message(gid, "@甲 @乙 更新", delivery_mode="steer")
+        requests = {f["params"]["session_id"]: f for f in self.frames() if f.get("method") == "core.submit_follow_up"}
+        self.reply(requests["甲"], {"outcome": "steered", "request_id": "active"})
+        self.reply(requests["乙"], {"outcome": "queued", "queued_id": "next"})
+        self.assertIn("正在注入当前回复", str(self.render()["main_view"]))
+        self.session_event("甲", "active", "prompt", sender=requests["甲"]["params"]["sender"])
+        main = self.render()["main_view"]
+        self.assertNotIn("正在注入当前回复", str(find_ui(main, key=f"msg-{post['id']}")))
+        self.assertIn("排队中", str(main))
 
     def test_console_steer_on_same_request_preserves_group_unread_tracking(self):
         group_id, sid, request_id = self.start_bound_group_turn()

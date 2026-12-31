@@ -801,6 +801,7 @@
               "protocol_version": {"const": 3},
               "plugin_id": {"type": "string"},
               "host_version": {"type": "string"},
+              "capabilities": {"type": "array", "items": {"type": "string"}, "examples": [["turn_stream_segment"]]},
               "data_dir": {"type": "string"},
               "cache_dir": {"type": "string"},
               "app": {"$ref": "#/$defs/AppState"},
@@ -3689,7 +3690,8 @@
       "type": "object",
       "properties": {
         "session_id": {"type": "string"},
-        "request_id": {"type": "string"}
+        "request_id": {"type": "string"},
+        "segment": {"type": ["integer", "null"], "minimum": 0}
       },
       "required": ["session_id", "request_id"],
       "additionalProperties": false
@@ -3758,7 +3760,7 @@
       {"type": "object", "properties": {"kind": {"const": "images"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "items": {"type": "array", "items": {"$ref": "#/$defs/ChatMessageImage"}}}, "required": ["kind", "items"], "additionalProperties": false},
       {"type": "object", "properties": {"kind": {"const": "changed_files"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "files": {"type": "array", "items": {"type": "string"}}}, "required": ["kind", "files"], "additionalProperties": false},
       {"type": "object", "properties": {"kind": {"const": "status"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "detail": {"type": "string"}, "tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]}, "thinking": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "detail"], "additionalProperties": false},
-      {"type": "object", "properties": {"kind": {"const": "turn_stream"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "session_id": {"type": "string"}, "request_id": {"type": "string"}, "include": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/TurnStreamPart"}}, {"type": "null"}]}}, "required": ["kind", "session_id", "request_id"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "turn_stream"}, "key": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "session_id": {"type": "string"}, "request_id": {"type": "string"}, "segment": {"type": ["integer", "null"], "minimum": 0}, "include": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/TurnStreamPart"}}, {"type": "null"}]}}, "required": ["kind", "session_id", "request_id"], "additionalProperties": false},
       {"type": "object", "properties": {"kind": {"const": "custom"}, "node": {"$ref": "#/$defs/ChatCustomNode"}}, "required": ["kind", "node"], "additionalProperties": false}
     ]},
     "ChatCustomNode": {"allOf": [{"$ref": "#/$defs/UiNode"}, {"properties": {"kind": {"enum": ["box", "row", "column", "grid", "card", "section", "collapsible", "text", "badge", "button", "icon", "avatar", "image", "dot", "divider", "progress", "stat", "key_value", "select", "switch", "checkbox", "spacer", "spinner", "kbd", "link", "alert", "skeleton"]}, "children": {"type": "array", "items": {"$ref": "#/$defs/ChatCustomNode"}}}}]},

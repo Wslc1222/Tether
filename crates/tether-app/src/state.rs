@@ -95,11 +95,13 @@ impl Timeline {
                 SessionEventKind::Plan { .. } | SessionEventKind::ToolCall { .. }
             )
         {
-            let prior = self.events.iter_mut().enumerate().rev().find(|(_, row)| {
+            for (index, row) in self.events.iter_mut().enumerate().rev() {
                 if row.request_id != event.request_id {
-                    return false;
+                    continue;
                 }
-                match (&row.kind, &event.kind) {
+                let matches = match (&row.kind, &event.kind) {
+                    // 计划按插话分段，工具完成快照仍需回写到起始段。
+                    (SessionEventKind::Prompt { .. }, SessionEventKind::Plan { .. }) => break,
                     (SessionEventKind::Plan { .. }, SessionEventKind::Plan { .. }) => true,
                     (
                         SessionEventKind::ToolCall {
@@ -126,9 +128,10 @@ impl Timeline {
                         }
                     }
                     _ => false,
+                };
+                if !matches {
+                    continue;
                 }
-            });
-            if let Some((index, row)) = prior {
                 if matches!(row.kind, SessionEventKind::ToolCall { ok: Some(_), .. })
                     && matches!(event.kind, SessionEventKind::ToolCall { ok: None, .. })
                 {

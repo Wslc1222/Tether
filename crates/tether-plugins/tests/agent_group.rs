@@ -10,9 +10,9 @@ use tether_core::{
     bot_tools::{ToolError, ToolReply, ToolTarget},
     AccessMode, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken, PermissionMode,
     RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
-    RunnerQuestionRequest, RunnerRequest, ServiceTierOption, SessionEventKind, SessionOrigin,
-    SessionScope, SessionStatus, SqliteStore, TetherRuntime, UserQuestion, UserQuestionAnswer,
-    UserQuestionResponse,
+    RunnerQuestionRequest, RunnerRequest, RunnerSteer, ServiceTierOption, SessionEventKind,
+    SessionOrigin, SessionScope, SessionStatus, SqliteStore, TetherRuntime, UserQuestion,
+    UserQuestionAnswer, UserQuestionResponse,
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
@@ -134,6 +134,13 @@ impl HostBridge for AppBridge {
 
 enum RunnerStep {
     Delta(&'static str),
+    ToolCall {
+        tool_name: &'static str,
+        summary: &'static str,
+        call_id: &'static str,
+        ok: Option<bool>,
+    },
+    AcceptSteer(oneshot::Sender<RunnerSteer>),
     Approve(oneshot::Sender<ApprovalDecision>),
     Ask(oneshot::Sender<UserQuestionResponse>),
     Complete,
@@ -148,6 +155,32 @@ struct Turn {
 impl Turn {
     fn delta(&self, text: &'static str) {
         self.steps.send(RunnerStep::Delta(text)).unwrap();
+    }
+
+    fn tool_call(
+        &self,
+        tool_name: &'static str,
+        summary: &'static str,
+        call_id: &'static str,
+        ok: Option<bool>,
+    ) {
+        self.steps
+            .send(RunnerStep::ToolCall {
+                tool_name,
+                summary,
+                call_id,
+                ok,
+            })
+            .unwrap();
+    }
+
+    async fn accept_steer(&self) -> RunnerSteer {
+        let (tx, rx) = oneshot::channel();
+        self.steps.send(RunnerStep::AcceptSteer(tx)).unwrap();
+        timeout(WAIT, rx)
+            .await
+            .expect("等待 Runner 接受原生 steer 超时")
+            .expect("Runner 未回传接受的 steer")
     }
 
     fn complete(self) {
@@ -173,6 +206,10 @@ impl AgentRunner for SyntheticRunner {
         self.info.supports_images
     }
 
+    fn supports_steer(&self) -> bool {
+        self.info.supports_steer
+    }
+
     fn run(
         &self,
         request: RunnerRequest,
@@ -196,6 +233,39 @@ impl AgentRunner for SyntheticRunner {
                     emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
                         text: text.into(),
                     }))?;
+                }
+                Ok(RunnerStep::ToolCall {
+                    tool_name,
+                    summary,
+                    call_id,
+                    ok,
+                }) => {
+                    emit(RunnerEvent::Progress(SessionEventKind::ToolCall {
+                        tool_name: tool_name.into(),
+                        summary: summary.into(),
+                        ok,
+                        call_id: Some(call_id.into()),
+                        kind: None,
+                        status: None,
+                        locations: Vec::new(),
+                        content: Vec::new(),
+                    }))?;
+                }
+                Ok(RunnerStep::AcceptSteer(reply)) => {
+                    let deadline = std::time::Instant::now() + WAIT;
+                    let steer = loop {
+                        if let Some(steer) = control.try_pop_steer() {
+                            break steer;
+                        }
+                        if control.cancellation().is_cancelled()
+                            || std::time::Instant::now() >= deadline
+                        {
+                            return Err(RunnerError::Runtime("等待原生 steer 超时".into()));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    emit(RunnerEvent::SteerAccepted(steer.clone()))?;
+                    let _ = reply.send(steer);
                 }
                 Ok(RunnerStep::Approve(reply)) => {
                     let decisions = control.register_approval("write-review");
@@ -264,10 +334,18 @@ struct AgentGroup {
 
 impl AgentGroup {
     async fn start() -> Self {
-        Self::start_in(tempfile::tempdir().unwrap()).await
+        Self::start_in_with_steer(tempfile::tempdir().unwrap(), false).await
+    }
+
+    async fn start_with_steer(native_steer: bool) -> Self {
+        Self::start_in_with_steer(tempfile::tempdir().unwrap(), native_steer).await
     }
 
     async fn start_in(temp: tempfile::TempDir) -> Self {
+        Self::start_in_with_steer(temp, false).await
+    }
+
+    async fn start_in_with_steer(temp: tempfile::TempDir, native_steer: bool) -> Self {
         let workspace = temp.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
@@ -314,7 +392,7 @@ impl AgentGroup {
                     },
                     default_service_tier: (id == RUNNER).then(|| "default".into()),
                     supports_images: id == RUNNER,
-                    supports_steer: false,
+                    supports_steer: native_steer && id == RUNNER,
                     brand: None,
                     ..RunnerInfo::default()
                 },
@@ -728,6 +806,23 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         .await;
     }
 
+    async fn type_draft(&self, text: &str) {
+        let view = self
+            .wait_main(|view| keyed(view, "composer_input").is_some())
+            .await;
+        let composer = keyed(&view, "composer_input").unwrap();
+        self.host
+            .dispatch_action_from(
+                PLUGIN,
+                composer["action_id"].as_str().unwrap(),
+                json!({"value": text, "trigger": "change"}),
+                "slot",
+                Some(MainView),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn create_group(&self) -> String {
         self.bridge.dialog_replies.lock().unwrap().push_back((
             "新建群聊",
@@ -1132,6 +1227,52 @@ fn action<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
 
 fn keyed<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
     find_node(root, &|node| node["key"] == key)
+}
+
+fn collect_message_cards<'a>(root: &'a Value, out: &mut Vec<&'a Value>) {
+    if root["kind"] == "chat_message"
+        && root["key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("msg-"))
+    {
+        out.push(root);
+        return;
+    }
+    for slot in [
+        "children",
+        "leading_actions",
+        "trailing_actions",
+        "extra_actions",
+        "controls",
+        "actions",
+        "tags",
+        "header",
+        "items",
+        "footer",
+    ] {
+        if let Some(children) = root[slot].as_array() {
+            for child in children {
+                collect_message_cards(child, out);
+            }
+        }
+    }
+    for slot in ["footer", "empty_state"] {
+        if let Some(child) = root.get(slot).filter(|node| node.is_object()) {
+            collect_message_cards(child, out);
+        }
+    }
+}
+
+fn message_cards(root: &Value) -> Vec<&Value> {
+    let mut cards = Vec::new();
+    collect_message_cards(root, &mut cards);
+    cards
+}
+
+fn card_has_badge(card: &Value, label: &str) -> bool {
+    card["sender"]["badges"]
+        .as_array()
+        .is_some_and(|badges| badges.iter().any(|badge| badge["label"] == label))
 }
 
 fn topic_running(header: &Value) -> bool {
@@ -4292,4 +4433,248 @@ async fn bot_manages_group_topics_and_members_and_filters_live_activity() {
         .await;
     assert_eq!(archived["groups"][0]["id"], *gid);
     group.finish_with_dialogs(0).await;
+}
+
+#[tokio::test]
+async fn native_steer_splits_segments_and_keeps_wave_count_stable() {
+    let mut group = AgentGroup::start_with_steer(true).await;
+    let group_id = group.create_group().await;
+    group.send("@成员 A 起草发布说明").await;
+    let active = group.next_turn("成员 A").await;
+    let session_id = active.request.session_id.clone();
+    let request_id = active.request.request_id.clone();
+    assert!(group
+        .runtime
+        .detect_runners()
+        .into_iter()
+        .any(|r| r.id == RUNNER && r.supports_steer));
+
+    active.tool_call("读取", "CHANGELOG.md", "call-1", Some(true));
+    active.delta("前段草稿 @成员 B");
+    group
+        .wait_main(|view| has_text(view, "前段草稿 @成员 B"))
+        .await;
+
+    group.type_draft("@成员 A ").await;
+    let ready = group
+        .wait_main(|view| {
+            keyed(view, "composer-send").is_some_and(|btn| {
+                btn["label"] == "插话"
+                    && btn["tooltip"] == "插话（支持实时纠正）"
+                    && btn["payload"]["delivery_mode"] == "steer"
+            })
+        })
+        .await;
+    let steer_button = keyed(&ready, "composer-send").unwrap();
+    group
+        .click_node(
+            steer_button,
+            MainView,
+            Some(json!({"composer_input": "@成员 A 改用简洁要点"})),
+        )
+        .await;
+    let accepted = active.accept_steer().await;
+    assert!(accepted.prompt.contains("改用简洁要点"));
+
+    let split = group
+        .wait_main(|view| {
+            let cards = message_cards(view);
+            cards.len() == 4
+                && cards[1]["source_turn"]["segment"] == 0
+                && cards[3]["source_turn"]["segment"] == 1
+                && cards[2]["blocks"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().all(|b| b["kind"] != "status"))
+        })
+        .await;
+    let cards = message_cards(&split);
+    assert_eq!(cards.len(), 4);
+    assert_eq!(cards[0]["role"], "user");
+    assert_eq!(block(cards[0], "text")["text"], "@成员 A 起草发布说明");
+
+    assert_eq!(cards[1]["role"], "assistant");
+    assert_eq!(cards[1]["source_turn"]["session_id"], session_id);
+    assert_eq!(cards[1]["source_turn"]["request_id"], request_id);
+    assert_eq!(cards[1]["source_turn"]["segment"], 0);
+    assert_eq!(block(cards[1], "turn_stream")["segment"], 0);
+    assert!(cards[1]["sender"]["subtitle"]
+        .as_str()
+        .is_some_and(|s| s.contains("已接续插话")));
+    assert!(!card_has_badge(cards[1], "生成中"));
+    assert!(block(cards[1], "status").is_null());
+    assert_eq!(block(cards[1], "markdown")["text"], "前段草稿 @成员 B");
+
+    assert_eq!(cards[2]["role"], "user");
+    assert_eq!(block(cards[2], "text")["text"], "@成员 A 改用简洁要点");
+    assert!(block(cards[2], "status").is_null());
+
+    assert_eq!(cards[3]["role"], "assistant");
+    assert_eq!(cards[3]["source_turn"]["session_id"], session_id);
+    assert_eq!(cards[3]["source_turn"]["request_id"], request_id);
+    assert_eq!(cards[3]["source_turn"]["segment"], 1);
+    assert_eq!(block(cards[3], "turn_stream")["segment"], 1);
+    assert!(card_has_badge(cards[3], "生成中"));
+    assert!(cards[3]["sender"]["subtitle"]
+        .as_str()
+        .is_none_or(|s| !s.contains("已接续插话")));
+
+    let wave = find_node(&split, &|node| {
+        node["key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("relay-wave-"))
+    })
+    .expect("应渲染波次进度条");
+    assert!(find_node(wave, &|node| {
+        node["kind"] == "badge" && node["label"] == "1 进行中"
+    })
+    .is_some());
+    assert!(!wave.to_string().contains("已完成"));
+    assert!(!wave.to_string().contains("2 进行中"));
+
+    active.delta("续写要点完成");
+    let streaming = group
+        .wait_main(|view| {
+            let cards = message_cards(view);
+            cards.len() == 4
+                && block(cards[3], "markdown")["text"] == "续写要点完成"
+                && card_has_badge(cards[3], "生成中")
+        })
+        .await;
+    let streaming_cards = message_cards(&streaming);
+    assert_eq!(streaming_cards[3]["source_turn"]["request_id"], request_id);
+    assert_eq!(streaming_cards[3]["source_turn"]["segment"], 1);
+
+    active.complete();
+    let done = group
+        .wait_main_stopped(|view| {
+            let cards = message_cards(view);
+            cards.len() == 4 && !card_has_badge(cards[3], "生成中")
+        })
+        .await;
+    let done_wave = find_node(&done, &|node| {
+        node["key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("relay-wave-"))
+    })
+    .expect("完成后应保留波次进度条");
+    assert!(has_text(done_wave, "· 1 已完成"));
+    assert!(!done_wave.to_string().contains("进行中"));
+    assert!(!done_wave.to_string().contains("2 已完成"));
+    group.no_turn().await;
+
+    let history = group
+        .tool(
+            ToolTarget::Bots,
+            "read_group_messages",
+            json!({"group_id": group_id}),
+        )
+        .await;
+    let messages = history["messages"].as_array().unwrap();
+    let member_segments: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg["sender_type"] == "member" && msg["request_id"] == request_id)
+        .collect();
+    assert_eq!(member_segments.len(), 2);
+    assert_eq!(member_segments[0]["turn_segment"], 0);
+    assert_eq!(member_segments[0]["content"], "前段草稿 @成员 B");
+    assert_eq!(member_segments[0]["steer_continued"], 1);
+    assert_eq!(member_segments[1]["turn_segment"], 1);
+    assert_eq!(member_segments[1]["content"], "续写要点完成");
+    assert_eq!(member_segments[1]["steer_continued"], 0);
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn native_steer_hides_empty_segment_and_dispatches_only_final_segment() {
+    let mut group = AgentGroup::start_with_steer(true).await;
+    let group_id = group.create_group().await;
+    group.send("@成员 A 准备发布").await;
+    let active = group.next_turn("成员 A").await;
+    let request_id = active.request.request_id.clone();
+
+    // 仅输出空白不应算作可见内容，插话切段时应隐藏空壳气泡。
+    active.delta("   ");
+    group.type_draft("@成员 A ").await;
+    let ready = group
+        .wait_main(|view| {
+            keyed(view, "composer-send").is_some_and(|btn| {
+                btn["label"] == "插话"
+                    && btn["tooltip"] == "插话（支持实时纠正）"
+                    && btn["payload"]["delivery_mode"] == "steer"
+            })
+        })
+        .await;
+    let steer_button = keyed(&ready, "composer-send").unwrap();
+    group
+        .click_node(
+            steer_button,
+            MainView,
+            Some(json!({"composer_input": "@成员 A 改派给 B"})),
+        )
+        .await;
+    let accepted = active.accept_steer().await;
+    assert!(accepted.prompt.contains("改派给 B"));
+
+    active.delta("@成员 B 请接手发布核验");
+    let view = group
+        .wait_main(|view| {
+            let cards = message_cards(view);
+            cards.len() == 3
+                && block(cards[2], "markdown")["text"] == "@成员 B 请接手发布核验"
+                && cards[1]["blocks"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().all(|b| b["kind"] != "status"))
+        })
+        .await;
+    let cards = message_cards(&view);
+    assert_eq!(cards.len(), 3);
+    assert_eq!(cards[0]["role"], "user");
+    assert_eq!(block(cards[0], "text")["text"], "@成员 A 准备发布");
+    assert_eq!(cards[1]["role"], "user");
+    assert_eq!(block(cards[1], "text")["text"], "@成员 A 改派给 B");
+    assert_eq!(cards[2]["role"], "assistant");
+    assert_eq!(cards[2]["source_turn"]["request_id"], request_id);
+    assert_eq!(cards[2]["source_turn"]["segment"], 1);
+    assert_eq!(block(cards[2], "turn_stream")["segment"], 1);
+    assert!(card_has_badge(cards[2], "生成中"));
+    assert!(cards[2]["sender"]["subtitle"]
+        .as_str()
+        .is_none_or(|s| !s.contains("已接续插话")));
+
+    active.complete();
+    let delegated = group.next_turn("成员 B").await;
+    assert!(delegated.request.prompt.contains("请接手发布核验"));
+    delegated.delta("已核验完成");
+    delegated.complete();
+    group
+        .wait_main_stopped(|view| has_text(view, "已核验完成"))
+        .await;
+    group.no_turn().await;
+
+    let history = group
+        .tool(
+            ToolTarget::Bots,
+            "read_group_messages",
+            json!({"group_id": group_id}),
+        )
+        .await;
+    let messages = history["messages"].as_array().unwrap();
+    let member_a_messages: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg["sender_type"] == "member" && msg["request_id"] == request_id)
+        .collect();
+    assert_eq!(member_a_messages.len(), 1);
+    assert_eq!(member_a_messages[0]["turn_segment"], 1);
+    assert_eq!(member_a_messages[0]["content"], "@成员 B 请接手发布核验");
+    assert!(messages.iter().all(|msg| {
+        !(msg["sender_type"] == "member"
+            && msg["content"].as_str().is_some_and(|text| text.trim().is_empty()))
+    }));
+    let user_positions: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, msg)| (msg["sender_type"] == "user").then_some(i))
+        .collect();
+    assert_eq!(user_positions, [0, 1]);
+    group.finish().await;
 }

@@ -260,6 +260,8 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     session_id = message.get("session_id")
     if sender_type != "user" and session_id and (request_id := message.get("request_id")):
         card["source_turn"] = {"session_id": session_id, "request_id": request_id}
+        if message.get("turn_segment") is not None:
+            card["source_turn"]["segment"] = message["turn_segment"]
         blocks.append({"kind": "turn_stream", "key": "stream", **card["source_turn"],
                        "include": ["process", "plan", "changed_files"]})
     if content:
@@ -267,6 +269,8 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     if images:
         blocks.append({"kind": "images", "items": images})
     if sender_type == "user":
+        if message.get("injecting"):
+            blocks.append({"kind": "status", "detail": "正在注入当前回复…"})
         card.update(role="user", actions=[reply_button], timestamp=timestamp)
         if content:
             card["copy_text"] = content
@@ -291,7 +295,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     metadata = [
         message.get("thinking_level") if sender_type == "member" else None,
         "排队中" if queued else None,
-        "已完成" if foldable else None,
+        "已接续插话" if message.get("steer_continued") else "已完成" if foldable else None,
     ]
     card.update(role="assistant", surface="elevated", card_tone=tone, card_tint="avatar", sender={
         "name": sender, "avatar_tone": tone, "icon": icon, "model": model, "badges": badges,
@@ -444,9 +448,17 @@ def _build_message_list(
     run_members = {}
     for message in all_messages:
         if message["sender_type"] == "member" and (run_id := message["relay_run_id"]):
-            run_members.setdefault(run_id, []).append(message)
+            key = message["id"]
+            if request_id := message.get("request_id"):
+                key = (message["sender_id"], message.get("instance_slot"), request_id)
+            latest = run_members.setdefault(run_id, {})
+            if key not in latest or latest[key]["id"] < message["id"]:
+                latest[key] = message
     wave_progress = {}
-    for run_id, replies in run_members.items():
+    for run_id, latest in run_members.items():
+        replies = [reply for reply in latest.values() if not reply.get("steer_continued")]
+        if not replies:
+            continue
         if len(replies) == 1 and members_by_id.get(replies[0]["sender_id"], {}).get("is_lead"):
             continue
         counts = Counter(
@@ -1277,11 +1289,17 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode, *, quick=
     send_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
     send_buttons = []
     if recipient_busy:
+        if recipient_busy == {True}:
+            steer_tooltip = "插话（支持实时纠正）"
+        elif recipient_busy == {False}:
+            steer_tooltip = "插话（打断并续聊）"
+        else:
+            steer_tooltip = "插话（按执行器实时纠正或打断续聊）"
         alternate = "queue" if follow_up_mode == "steer" else "steer"
         for mode in (alternate, follow_up_mode):
             primary = mode == follow_up_mode
             label, tooltip, icon = (
-                ("插话", "插话（实时纠正或打断续聊）", "arrow-up") if mode == "steer"
+                ("插话", steer_tooltip, "arrow-up") if mode == "steer"
                 else ("排队", "排队（本轮完成后发送）", "clock")
             )
             send_buttons.append(_button(

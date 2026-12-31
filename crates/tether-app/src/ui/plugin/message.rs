@@ -206,6 +206,7 @@ impl PluginRenderer<'_, '_> {
                         Block::TurnStream {
                             session_id,
                             request_id,
+                            segment,
                             include,
                             ..
                         } => {
@@ -213,8 +214,10 @@ impl PluginRenderer<'_, '_> {
                                 continue;
                             }
                             projections
-                                .entry((session_id, request_id))
-                                .or_insert_with(|| Projection::new(console, session_id, request_id))
+                                .entry((session_id, request_id, *segment))
+                                .or_insert_with(|| {
+                                    Projection::new(console, session_id, request_id, *segment)
+                                })
                                 .render(include.as_deref(), &scoped, compact, self.window, self.cx)
                         }
                         Block::Text { text, .. }
@@ -276,7 +279,14 @@ impl PluginRenderer<'_, '_> {
                     .source_turn
                     .as_ref()
                     .filter(|_| node.process_groups.is_none() || node.changed_files.is_none())
-                    .map(|source| Projection::new(console, &source.session_id, &source.request_id));
+                    .map(|source| {
+                        Projection::new(
+                            console,
+                            &source.session_id,
+                            &source.request_id,
+                            source.segment,
+                        )
+                    });
                 message.changed_files = node
                     .changed_files
                     .as_deref()

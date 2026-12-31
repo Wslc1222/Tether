@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 
 import avatars
@@ -100,7 +100,7 @@ class AgentGroupPlugin:
         self.panel_group_settings = {}
         self.panel_revision = 0
         self.quick_draft = ""
-        self.quick_busy = False
+        self.quick_busy = set()
         self.quick_revision = 0
         self.history = HistoryView()
         self.history_revision = 0
@@ -113,7 +113,7 @@ class AgentGroupPlugin:
         self.composer_revision = 0
         self.composer_initial_value = ""
         self.composer_draft = ""
-        self.composer_busy = False
+        self.composer_busy = set()
         self.composer_actions_dirty = False
         self.main_pages: OrderedDict[tuple[str, str], MainPage] = OrderedDict()
         self.reading_revision = 0
@@ -160,6 +160,7 @@ class AgentGroupPlugin:
     def initialize(self, params):
         if params["protocol_version"] != 3:
             raise SystemExit("需要 Tether 插件协议 v3")
+        self.supports_turn_stream_segment = "turn_stream_segment" in params.get("capabilities", ())
         self.store = Store(params["data_dir"])
         self.store.recover()
         self.clean_avatars()
@@ -458,7 +459,7 @@ class AgentGroupPlugin:
                 self.panel_group_settings = {}
                 self.panel_revision += 1
             self.quick_draft = ""
-            self.quick_busy = False
+            self.quick_busy = set()
             self.quick_revision += 1
             self.roster_page = 0
             self.decision_picks.clear()
@@ -467,7 +468,8 @@ class AgentGroupPlugin:
             self.control_index = 0
             self.patch_ids.clear()
             self.displayed.clear()
-            self.composer_busy = self.composer_actions_dirty = False
+            self.composer_busy = set()
+            self.composer_actions_dirty = False
             self.composer_revision += 1
             if page:
                 self.before_id = page.before_id
@@ -502,7 +504,24 @@ class AgentGroupPlugin:
             start -= 1
         return page[start:], byte_capped, remaining_bytes
 
+    def redirect_hidden_message(self, group_id, topic_id, old_id, new_id):
+        self.patch_ids.discard(old_id)
+        key = (group_id, topic_id)
+        page = self if key == (self.group_id, self.topic_id) else self.main_pages.get(key)
+        if page and page.reply_to_msg_id == old_id:
+            page.reply_to_msg_id = new_id
+        if page and page.window_anchor == old_id:
+            page.window_anchor = new_id
+            if page is self and self.highlighted_msg_id == old_id:
+                self.highlighted_msg_id = new_id
+                self.scroll_to_item = f"msg-{new_id}"
+                self.scroll_to_revision += 1
+
     def centered_messages(self, anchor, *, after_id=0, before_id=None):
+        if anchor and anchor["hidden"]:
+            anchor = self.store.visible_message(anchor["id"])
+        if anchor is None:
+            return [], False
         # 从目标向两端取连续邻居，先为目标保留完整正文，再让两侧共享余量。
         group_id, topic_id = anchor["group_id"], anchor["topic_id"]
         radius = (PAGE_SIZE - 1) // 2 if before_id is None else self.current_limit
@@ -523,6 +542,10 @@ class AgentGroupPlugin:
         return [*left, anchor, *reversed(right)], len(left) < len(older)
 
     def locate_message(self, message):
+        if message and message["hidden"]:
+            message = self.store.visible_message(message["id"])
+        if not message:
+            return
         msg_id = message["id"]
         if msg_id in self.displayed:
             if self.window_anchor is not None:
@@ -550,11 +573,13 @@ class AgentGroupPlugin:
                     return member, slot, True
         return members_by_id.get(group["lead_member_id"]), None, False
 
-    def display_message(self, message):
+    def display_message(self, message, injecting=()):
         session = self.sessions.get(message["session_id"], {})
         return {
             **message,
             "model": session.get("model"),
+            "turn_segment": message["turn_segment"] if self.supports_turn_stream_segment else None,
+            "injecting": message["id"] in injecting,
         }
 
     def render_views(self, sidebar, selection):
@@ -608,16 +633,19 @@ class AgentGroupPlugin:
         if main_visible and group:
             members_by_id = {member["id"]: member for member in members}
             remaining = PAGE_CONTENT_BYTES
-            if self.window_anchor is not None:
+            anchor = self.store.visible_message(self.window_anchor) if self.window_anchor is not None else None
+            if anchor is not None:
+                self.window_anchor = anchor["id"]
                 # 仅在原窗口内读取。邻居流式增长时也不能将定位目标挤出窗口。
                 messages, capped = self.centered_messages(
-                    self.store.get_message(self.window_anchor),
-                    after_id=self.oldest_displayed - 1, before_id=self.before_id,
+                    anchor, after_id=(self.oldest_displayed or 1) - 1, before_id=self.before_id,
                 )
                 self.current_byte_capped |= capped
                 self.before_id = messages[-1]["id"] + 1
                 self.current_limit = len(messages)
             else:
+                if self.window_anchor is not None:
+                    self._reset_main_page()
                 page = self.store.list_messages(
                     self.group_id, topic_id=topic_id, before_id=self.before_id, limit=self.current_limit, latest=True,
                 )
@@ -657,19 +685,25 @@ class AgentGroupPlugin:
                 for index, message in enumerate(section)
             }
             references = {
-                reply_id: visible.get(reply_id) or self.store.get_message(reply_id)
+                reply_id: visible.get(reply_id) or self.store.visible_message(reply_id)
                 for reply_id in {message["reply_to_msg_id"] for message in visible.values()} - {None}
             }
 
             reply_to = self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None
             recipient, recipient_slot, reply_target = self._composer_target(group, members_by_id, reply_to)
-            self.composer_busy = self.orchestrator.draft_targets_busy(
+            self.composer_busy = self.orchestrator.busy_steer_capabilities(
                 group, self.composer_draft, members_by_id, reply_to,
             )
             controls = self.orchestrator.controls_for_topic(self.group_id, topic_id)
             self.control_index %= len(controls) or 1
+            injecting = Counter(
+                turn.trigger_id for turn in self.orchestrator._all_turns()
+                if turn.topic_id == topic_id and turn.delivery_mode == "steer"
+                and (turn.submitting_follow_up or turn.steered_request_id is not None)
+                and not (turn.started or turn.queued or turn.cancelled or turn.timed_out)
+            )
             main = ui.build_main_view(
-                group, members, [self.display_message(message) for message in messages],
+                group, members, [self.display_message(message, injecting) for message in messages],
                 member_states=member_states,
                 controls=controls, active_control_index=self.control_index,
                 composer_revision=self.composer_revision, composer_initial_value=self.composer_initial_value,
@@ -774,7 +808,7 @@ class AgentGroupPlugin:
                     )
             else:
                 if group and slot == "command_tab":
-                    self.quick_busy = self.orchestrator.draft_targets_busy(
+                    self.quick_busy = self.orchestrator.busy_steer_capabilities(
                         group, self.quick_draft, {m["id"]: m for m in members}, None,
                     )
                 body = ui.build_view_options(
@@ -839,7 +873,7 @@ class AgentGroupPlugin:
         if topic:
             messages, earlier, later = self.history_page(history)
             references = {
-                reply_id: self.store.get_message(reply_id)
+                reply_id: self.store.visible_message(reply_id)
                 for reply_id in {message["reply_to_msg_id"] for message in messages} - {None}
             }
             preview = ui.build_history_topic(
@@ -898,13 +932,13 @@ class AgentGroupPlugin:
             patches, self.patch_ids = self.patch_ids, set()
             for message_id in sorted(patches):
                 message = self.store.get_message(message_id)
-                if message is None:
+                if message is None or message["hidden"]:
                     continue
                 member = self.store.get_member(message["sender_id"]) if message["sender_type"] == "member" else None
                 execution = self.store.get_execution(member["id"], message["instance_slot"], topic_id=message["topic_id"]) if member else None
                 state = self.orchestrator.member_state(execution) if execution else None
                 reply_id = message["reply_to_msg_id"]
-                quoted = self.store.get_message(reply_id) if reply_id else None
+                quoted = self.store.visible_message(reply_id) if reply_id else None
                 card = ui.build_message_card(
                     self.display_message(message), member, quoted, state,
                     expanded=message_id in self.expanded_messages,
@@ -1447,7 +1481,7 @@ class AgentGroupPlugin:
             history.before_id = payload["cursor"] if action == "history_earlier" else None
             history.after_id = payload["cursor"] if action == "history_later" else None
         elif action == "toggle_message":
-            message = self.store.get_message(payload["msg_id"])
+            message = self.store.visible_message(payload["msg_id"])
             if message and message["group_id"] == group_id:
                 history.expanded_messages.symmetric_difference_update((message["id"],))
         else:
@@ -1630,7 +1664,7 @@ class AgentGroupPlugin:
             elif payload.get("topic_id", topic_id) != topic_id:
                 return
             if action == "jump_to_message" and slot in ("right_panel", "command_tab"):
-                message = self.store.get_message(payload["msg_id"])
+                message = self.store.visible_message(payload["msg_id"])
                 if message and (message["group_id"], message["topic_id"]) == (group_id, topic_id):
                     self.locate_message(message)
                     if slot == "command_tab":
@@ -1855,7 +1889,7 @@ class AgentGroupPlugin:
                     text = payload.get("value", "")
                     if payload.get("trigger") != "submit":
                         self.quick_draft = text
-                        busy = self.orchestrator.draft_targets_busy(
+                        busy = self.orchestrator.busy_steer_capabilities(
                             self.store.get_group(group_id, topic_id), text,
                             {m["id"]: m for m in self.store.list_members(group_id, topic_id=topic_id)},
                             None,
@@ -1885,7 +1919,7 @@ class AgentGroupPlugin:
                             self.dirty_slots.add("main_view")
                         members = {member["id"]: member for member in self.store.list_members(group_id, topic_id=topic_id)}
                         reference = self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None
-                        busy = self.orchestrator.draft_targets_busy(
+                        busy = self.orchestrator.busy_steer_capabilities(
                             group, self.composer_draft, members, reference,
                         )
                         if busy != self.composer_busy:
@@ -1912,7 +1946,7 @@ class AgentGroupPlugin:
                 if message_id in self.displayed:
                     self.expanded_messages.symmetric_difference_update((message_id,))
             elif action == "reply":
-                quoted = self.store.get_message(payload["msg_id"])
+                quoted = self.store.visible_message(payload["msg_id"])
                 if quoted and quoted["topic_id"] == topic_id:
                     self.reply_to_msg_id = quoted["id"]
             elif action == "cancel_reply":

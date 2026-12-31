@@ -365,6 +365,10 @@ class Store:
             ("groups", "active_topic_id", "TEXT REFERENCES group_topics(id)"),
             ("group_topics", "title_custom", "INTEGER NOT NULL DEFAULT 0"),
             ("group_topics", "tab_order", "INTEGER"),
+            ("group_messages", "turn_segment", "INTEGER"),
+            ("group_messages", "steer_continued", "INTEGER NOT NULL DEFAULT 0"),
+            ("group_messages", "hidden", "INTEGER NOT NULL DEFAULT 0"),
+            ("group_messages", "steered_from_msg_id", "INTEGER REFERENCES group_messages(id)"),
             ("group_messages", "directed_name", "TEXT"),
             ("group_messages", "directed_start", "INTEGER"),
             ("group_messages", "topic_id", "TEXT REFERENCES group_topics(id)"),
@@ -593,7 +597,7 @@ class Store:
                       (SELECT count(*) FROM group_members WHERE group_id = g.id) AS member_count
                FROM groups AS g JOIN group_topics AS t ON t.id = g.active_topic_id
                LEFT JOIN group_messages AS m ON m.id = (
-                   SELECT id FROM group_messages WHERE group_id = g.id
+                   SELECT id FROM group_messages WHERE hidden = 0 AND group_id = g.id
                    AND topic_id IN (SELECT id FROM group_topics WHERE group_id = g.id AND status = 'active')
                    AND NOT (sender_type = 'system' AND sender_name = '上下文重置')
                    AND (status != 'streaming' OR content != '' OR images_json != '[]')
@@ -766,7 +770,7 @@ class Store:
                            ELSE substr(m.content, 1, 160) END AS last_message_preview,
                       m.created_at_ms AS last_message_at_ms
                FROM group_topics t LEFT JOIN group_messages m ON m.id = (
-                   SELECT max(id) FROM group_messages WHERE topic_id = t.id AND status != 'streaming'
+                   SELECT max(id) FROM group_messages WHERE topic_id = t.id AND hidden = 0 AND status != 'streaming'
                    AND NOT (sender_type = 'system' AND sender_name = '上下文重置')
                ) WHERE t.group_id = ? ORDER BY t.rowid""", (group_id,),
         )
@@ -1326,12 +1330,12 @@ class Store:
 
     def latest_message_id(self, topic_id: str) -> int:
         return self.connection.execute(
-            "SELECT coalesce(max(id), 0) FROM group_messages WHERE topic_id = ?", (topic_id,),
+            "SELECT coalesce(max(id), 0) FROM group_messages WHERE hidden = 0 AND topic_id = ?", (topic_id,),
         ).fetchone()[0]
 
     def streaming_message_ids(self, topic_id: str) -> list[int]:
         return [row[0] for row in self.connection.execute(
-            "SELECT id FROM group_messages WHERE topic_id = ? AND status = 'streaming'", (topic_id,),
+            "SELECT id FROM group_messages WHERE hidden = 0 AND topic_id = ? AND status = 'streaming'", (topic_id,),
         )]
 
     def clear_member_sessions(self, group_id, topic_id, targets):
@@ -1509,6 +1513,43 @@ class Store:
             cleanup.pop_all()
         return self.get_message(result.lastrowid)
 
+    def split_steer_segment(
+        self, msg_id: int, old_segment: int, *, is_empty: bool, reply_to_msg_id: int | None,
+        directed_name: str | None = None, directed_start: int | None = None,
+    ) -> int:
+        ts = now_ms()
+        # 增量随封口一起提交，事务失败时仍留在缓冲区。
+        with self.connection as db:
+            db.execute(
+                """UPDATE group_messages SET content = content || ?, status = 'completed', tool_hint = NULL,
+                   turn_segment = ?, steer_continued = 1, hidden = ?, updated_at_ms = ? WHERE id = ?""",
+                ("".join(self._message_deltas.get(msg_id, ())), old_segment, is_empty, ts, msg_id),
+            )
+            result = db.execute(
+                """INSERT INTO group_messages (group_id, topic_id, relay_run_id, sender_type, sender_id, sender_name,
+                       content, reply_to_msg_id, request_id, session_id, status, thinking_level, instance_slot,
+                       directed_name, directed_start, turn_segment, steered_from_msg_id, created_at_ms, updated_at_ms)
+                   SELECT group_id, topic_id, relay_run_id, sender_type, sender_id, sender_name,
+                       '', ?, request_id, session_id, 'streaming', thinking_level, instance_slot,
+                       ?, ?, ?, id, ?, ? FROM group_messages WHERE id = ?""",
+                (reply_to_msg_id, directed_name, directed_start, old_segment + 1, ts, ts, msg_id),
+            )
+            db.execute("UPDATE group_topics SET updated_at_ms = ? WHERE id = (SELECT topic_id FROM group_messages WHERE id = ?)",
+                       (ts, msg_id))
+        self._message_deltas.pop(msg_id, None)
+        return result.lastrowid
+
+    def visible_message(self, msg_id: int) -> dict[str, Any] | None:
+        message = self.get_message(msg_id)
+        if not message or not message["hidden"]:
+            return message
+        next_id = self.connection.execute(
+            """SELECT id FROM group_messages WHERE topic_id = ? AND session_id = ? AND request_id = ?
+               AND hidden = 0 AND id > ? ORDER BY id LIMIT 1""",
+            (message["topic_id"], message["session_id"], message["request_id"], msg_id),
+        ).fetchone()
+        return self.get_message(next_id[0]) if next_id else None
+
     def get_message(self, msg_id: int) -> dict[str, Any] | None:
         message = self._one("SELECT * FROM group_messages WHERE id = ?", (msg_id,))
         return self._message_with_deltas(message) if message is not None else None
@@ -1559,7 +1600,7 @@ class Store:
         limit: int | None = None, latest: bool = False, sender_name: str | None = None,
         include_streaming: bool = True, *, completed_dialogue: bool = False, topic_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM group_messages WHERE group_id = ? AND id > ?"
+        sql = "SELECT * FROM group_messages WHERE hidden = 0 AND group_id = ? AND id > ?"
         params: list[Any] = [group_id, after_id]
         if topic_id is not None:
             sql += " AND topic_id = ?"
@@ -1582,7 +1623,7 @@ class Store:
         return messages[::-1] if latest else messages
 
     def list_streaming_messages(self, group_id: str, *, topic_id: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM group_messages WHERE group_id = ? AND status = 'streaming'"
+        sql = "SELECT * FROM group_messages WHERE hidden = 0 AND group_id = ? AND status = 'streaming'"
         params = (group_id,)
         if topic_id is not None:
             sql += " AND topic_id = ?"
@@ -1590,7 +1631,7 @@ class Store:
         return [self._message_with_deltas(row) for row in self._many(sql + " ORDER BY id", params)]
 
     def member_speeches(self, topic_id, member_id, slot, *, limit=50):
-        where = "topic_id = ? AND sender_type = 'member' AND sender_id = ?"
+        where = "hidden = 0 AND topic_id = ? AND sender_type = 'member' AND sender_id = ?"
         params = (topic_id, member_id)
         if slot is not None:
             where += " AND instance_slot = ?"
@@ -1611,8 +1652,8 @@ class Store:
                       m.created_at_ms, m.mentions_json, m.status, m.session_id,
                       r.sender_id AS reply_member, r.instance_slot AS reply_slot
                FROM group_messages m
-               LEFT JOIN group_messages r ON r.id = m.reply_to_msg_id AND r.sender_type = 'member'
-               WHERE m.topic_id = ? AND m.sender_type != 'system' ORDER BY m.id""",
+               LEFT JOIN group_messages r ON r.hidden = 0 AND r.id = m.reply_to_msg_id AND r.sender_type = 'member'
+               WHERE m.hidden = 0 AND m.topic_id = ? AND m.sender_type != 'system' ORDER BY m.id""",
             (topic_id,),
         )
 
@@ -1624,7 +1665,7 @@ class Store:
                JOIN (
                    SELECT sender_id, instance_slot, MAX(id) AS max_id
                    FROM group_messages
-                   WHERE group_id = ? AND id > ? AND sender_type = 'member' AND sender_id IS NOT NULL
+                   WHERE hidden = 0 AND group_id = ? AND id > ? AND sender_type = 'member' AND sender_id IS NOT NULL
                    AND (? IS NULL OR topic_id = ?)
                    GROUP BY sender_id, instance_slot
                ) latest ON m.id = latest.max_id
@@ -1641,11 +1682,11 @@ class Store:
         after_id: int = 0, before_id: int | None = None, limit: int | None = None, latest: bool = True,
     ) -> tuple[list[dict[str, Any]], int]:
         where = (
-            "group_id = ? AND id > ? AND ("
+            "hidden = 0 AND group_id = ? AND id > ? AND ("
             "(sender_type = 'member' AND sender_id = ? AND instance_slot IS ?)"
             " OR id IN ("
             "SELECT reply_to_msg_id FROM group_messages "
-            "WHERE group_id = ? AND id > ? AND sender_type = 'member' AND sender_id = ? "
+            "WHERE hidden = 0 AND group_id = ? AND id > ? AND sender_type = 'member' AND sender_id = ? "
             "AND instance_slot IS ? AND reply_to_msg_id IS NOT NULL"
             "))"
         )
@@ -1678,7 +1719,7 @@ class Store:
         self, group_id: str, *, after_id: int = 0, before_id: int | None = None,
         include_system: bool = True, topic_id: str | None = None,
     ) -> int:
-        sql = "SELECT count(*) FROM group_messages WHERE group_id = ? AND id > ?"
+        sql = "SELECT count(*) FROM group_messages WHERE hidden = 0 AND group_id = ? AND id > ?"
         params: list[Any] = [group_id, after_id]
         if topic_id is not None:
             sql += " AND topic_id = ?"
@@ -1693,11 +1734,11 @@ class Store:
     def topic_summary(self, topic: dict) -> dict[str, Any]:
         stats = self.connection.execute(
             """SELECT count(*), min(created_at_ms) FROM group_messages
-               WHERE topic_id = ? AND sender_type != 'system'""",
+               WHERE hidden = 0 AND topic_id = ? AND sender_type != 'system'""",
             (topic["id"],),
         ).fetchone()
         first = self._one(
-            """SELECT * FROM group_messages WHERE topic_id = ? AND sender_type != 'system'
+            """SELECT * FROM group_messages WHERE hidden = 0 AND topic_id = ? AND sender_type != 'system'
                AND (length(trim(content, char(9) || char(10) || char(13) || ' ')) > 0 OR images_json != '[]')
                ORDER BY id LIMIT 1""",
             (topic["id"],),
@@ -1707,7 +1748,7 @@ class Store:
     def history_member_names(self, group_id: str) -> list[str]:
         return [row[0] for row in self.connection.execute(
             """SELECT DISTINCT sender_name FROM group_messages
-               WHERE group_id = ? AND sender_type = 'member' AND sender_name != ''
+               WHERE hidden = 0 AND group_id = ? AND sender_type = 'member' AND sender_name != ''
                ORDER BY sender_name COLLATE NOCASE""",
             (group_id,),
         )]
@@ -1716,7 +1757,7 @@ class Store:
         terms = query.casefold().split()
         sender_name = sender_name.strip() if sender_name else None
         sql = """SELECT * FROM group_messages
-                 WHERE group_id = ? AND sender_type != 'system' AND status != 'streaming'"""
+                 WHERE hidden = 0 AND group_id = ? AND sender_type != 'system' AND status != 'streaming'"""
         params: list[Any] = [group_id]
         if sender_name:
             sql += " AND sender_name = ? COLLATE NOCASE"
@@ -1765,7 +1806,7 @@ class Store:
         # 普通历史从重置边界和游标中较新的一处开始，待补发消息独立于游标。
         late = f" OR id IN ({','.join('?' for _ in pending)})" if pending else ""
         return self._many(
-            f"""SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ? AND (id > ?{late})
+            f"""SELECT * FROM group_messages WHERE hidden = 0 AND group_id = ? AND relay_run_id = ? AND (id > ?{late})
                 AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ? AND instance_slot IS ?)
                 ORDER BY id""",
             (group_id, relay_run_id, max(after_id, newest), *pending, member_id, instance_slot),
@@ -1773,21 +1814,33 @@ class Store:
 
     def unread_run_messages(self, run: dict, lead_id: str) -> list[dict[str, Any]]:
         delivered = set(run["lead_delivered"])
-        return [
-            message for message in self._many(
-                """SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ?
-                   AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ?)
-                   ORDER BY id""",
-                (run["group_id"], run["id"], lead_id),
-            )
-            if message["id"] not in delivered
-        ]
+        # 只有末段成功才纳入封口段。隐藏的中间段仍可关联上一条已接受的插话。
+        rows = self._many(
+            """SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ?
+               AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ?)
+               ORDER BY id""",
+            (run["group_id"], run["id"], lead_id),
+        )
+        completed = {(m["session_id"], m["request_id"]) for m in rows if not m["steer_continued"]}
+        messages = {}
+        for message in rows:
+            if message["steer_continued"] and (message["session_id"], message["request_id"]) not in completed:
+                continue
+            if not message["hidden"] and message["id"] not in delivered:
+                messages[message["id"]] = message
+            ref_id = message["reply_to_msg_id"]
+            if message["steered_from_msg_id"] and ref_id and ref_id not in delivered and ref_id not in messages:
+                ref = self.get_message(ref_id)
+                if ref and not ref["hidden"] and ref["content"].strip() and ref["sender_id"] != lead_id:
+                    # 跨接力仅带入文字，按当前接力记录 Lead 已读。
+                    messages[ref_id] = {**ref, "images": [], "quoted": True, "relay_run_id": run["id"]}
+        return [messages[key] for key in sorted(messages)]
 
     def context_messages(
         self, group_id: str, member_id: str, after_id: int, *, topic_id: str | None = None,
     ) -> list[dict[str, Any]]:
         return self._many(
-            """SELECT * FROM group_messages WHERE group_id = ? AND id > ? AND status = 'completed'
+            """SELECT * FROM group_messages WHERE hidden = 0 AND group_id = ? AND id > ? AND status = 'completed'
                AND NOT (sender_type = 'system' AND sender_name = '上下文重置')
                AND NOT (sender_type = 'member' AND sender_id IS ?)
                AND topic_id = coalesce(?, (SELECT active_topic_id FROM groups WHERE id = ?)) ORDER BY id""",
@@ -1798,7 +1851,7 @@ class Store:
         self, group_id: str, member_id: str, max_id: int, instance_slot: int | None = None, *, topic_id=None,
     ) -> int:
         row = self.connection.execute(
-            """SELECT min(id) FROM group_messages WHERE group_id = ? AND id <= ?
+            """SELECT min(id) FROM group_messages WHERE hidden = 0 AND group_id = ? AND id <= ?
                AND status = 'streaming' AND NOT (sender_type = 'member' AND sender_id IS ? AND instance_slot IS ?)
                AND topic_id = coalesce(?, (SELECT active_topic_id FROM groups WHERE id = ?))""",
             (group_id, max_id, member_id, instance_slot, topic_id, group_id),

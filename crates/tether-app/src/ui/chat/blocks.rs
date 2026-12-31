@@ -216,47 +216,71 @@ pub(in crate::ui) struct Projection<'a> {
     pub(in crate::ui) live: bool,
 }
 impl<'a> Projection<'a> {
-    pub(in crate::ui) fn new(console: &'a ConsoleState, id: &str, request: &str) -> Self {
+    pub(in crate::ui) fn new(
+        console: &'a ConsoleState,
+        id: &str,
+        request: &str,
+        segment: Option<usize>,
+    ) -> Self {
         let (row, workspace, file_source) = source(console, id);
         let mut parts = Vec::new();
         let mut events = row.map_or(&[][..], SessionTimeline::events);
-        let live = row.is_some_and(|r| r.session.status == SessionStatus::Running)
+        let running = row.is_some_and(|r| r.session.status == SessionStatus::Running)
             && events.last().and_then(|e| e.request_id.as_deref()) == Some(request);
-        let mut has_content = false;
+        let mut seen_request = false;
+        let mut latest_segment = 0;
+        let mut any_turn_content = false;
+        let mut plan = None;
         while let Some((event, rest)) = events.split_first() {
-            if event.request_id.as_deref() == Some(request) {
-                match &event.kind {
-                    SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
-                        let run = process::process_run(events).unwrap();
-                        events = &events[run.events.len()..];
-                        parts.push(Part::Process(run.events, events.is_empty()));
-                        continue;
-                    }
-                    SessionEventKind::Plan { entries } if !entries.is_empty() => {
-                        parts.push(Part::Plan(entries))
-                    }
-                    SessionEventKind::AssistantDelta { text } if !text.trim().is_empty() => {
+            if event.request_id.as_deref() != Some(request) {
+                events = rest;
+                continue;
+            }
+            if seen_request && matches!(event.kind, SessionEventKind::Prompt { .. }) {
+                latest_segment += 1;
+            }
+            seen_request = true;
+            let selected = segment.is_none_or(|target| target == latest_segment);
+            match &event.kind {
+                SessionEventKind::AssistantDelta { text } if !text.trim().is_empty() => {
+                    // 完成摘要属于整轮，即便正文在更早的段中也不能重复展示。
+                    any_turn_content = true;
+                    if selected {
                         parts.push(Part::Content(text));
-                        has_content = true;
                     }
-                    SessionEventKind::Completed {
-                        summary,
-                        changed_files,
-                    } => {
-                        if !has_content && !summary.trim().is_empty() {
-                            parts.push(Part::Content(summary));
-                        }
-                        parts.push(Part::Files(changed_files));
-                    }
-                    SessionEventKind::Failed { message } => {
-                        parts.push(Part::Status(message, Tone::Danger))
-                    }
-                    SessionEventKind::Cancelled => parts.push(Part::Status("已停止", Tone::Muted)),
-                    _ => {}
                 }
+                _ if !selected => {}
+                SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
+                    let run = process::process_run(events).unwrap();
+                    events = &events[run.events.len()..];
+                    parts.push(Part::Process(run.events, running && events.is_empty()));
+                    continue;
+                }
+                SessionEventKind::Plan { entries } => {
+                    plan = (!entries.is_empty()).then_some((parts.len(), Part::Plan(entries)));
+                }
+                SessionEventKind::Completed {
+                    summary,
+                    changed_files,
+                } => {
+                    if !any_turn_content && !summary.trim().is_empty() {
+                        parts.push(Part::Content(summary));
+                    }
+                    parts.push(Part::Files(changed_files));
+                }
+                SessionEventKind::Failed { message } => {
+                    parts.push(Part::Status(message, Tone::Danger))
+                }
+                SessionEventKind::Cancelled => parts.push(Part::Status("已停止", Tone::Muted)),
+                _ => {}
             }
             events = rest;
         }
+        // 全量投影可能跨越多个计划，保留最后一份在事件流中的位置。
+        if let Some((index, plan)) = plan {
+            parts.insert(index, plan);
+        }
+        let live = running && segment.is_none_or(|target| target == latest_segment);
         if live {
             parts.push(Part::Status("生成中…", Tone::Muted));
         }
@@ -974,6 +998,181 @@ diff --git a/demo.rs b/demo.rs
     }
 
     #[test]
+    fn steer_segments_preserve_plans_and_tool_origins_live_and_on_replay() {
+        use super::Part;
+        use tether_core::{
+            AccessMode, RuntimeEvent, SessionEvent, SessionEventKind as Kind, SessionOrigin,
+            SessionStatus, SqliteStore, TetherRuntime,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("events.sqlite");
+        let rt = TetherRuntime::with_default_runners(SqliteStore::open(&db).unwrap()).unwrap();
+        let ws = rt.add_workspace(dir.path(), AccessMode::ReadOnly).unwrap();
+        let session = rt
+            .create_session(&ws.id, "codex", SessionOrigin::Local, "测试", None, None)
+            .unwrap();
+        let id = &session.id;
+        let store = SqliteStore::open(&db).unwrap();
+        let mut live = ConsoleState::load(&rt).unwrap();
+        live.select(&rt, id).unwrap();
+        live.active_mut().unwrap().session.status = SessionStatus::Running;
+        let mut sequence = 0;
+        let mut append = |console: &mut ConsoleState, request: &str, kind: Kind| {
+            sequence += 1;
+            let event = SessionEvent {
+                id: sequence.to_string(),
+                session_id: id.clone(),
+                request_id: Some(request.into()),
+                timestamp_ms: sequence,
+                kind,
+            };
+            store.append_event(&event).unwrap();
+            console
+                .apply_event(&rt, RuntimeEvent::SessionEventAppended(event), true)
+                .unwrap();
+        };
+        let prompt = || Kind::Prompt {
+            sender: "user".into(),
+            text: "继续".into(),
+            images: vec![],
+        };
+        let plan = |content: &str| {
+            serde_json::from_value(json!({
+                "type":"plan","entries":[{"content":content,"status":"pending"}]
+            }))
+            .unwrap()
+        };
+        let tool = |call_id: Option<&str>, ok: Option<bool>| {
+            serde_json::from_value(json!({
+                "type":"tool_call","tool_name":"sh","summary":"检查","call_id":call_id,"ok":ok
+            }))
+            .unwrap()
+        };
+        let completed = || Kind::Completed {
+            summary: "摘要".into(),
+            changed_files: vec!["a.rs".into()],
+        };
+
+        append(&mut live, "r", prompt());
+        append(&mut live, "r", plan("初稿"));
+        append(&mut live, "other", prompt());
+        assert!(!Projection::new(&live, id, "r", Some(0)).live);
+        append(&mut live, "r", plan("第一段"));
+        append(
+            &mut live,
+            "r",
+            Kind::AssistantDelta {
+                text: "正文".into(),
+            },
+        );
+        append(&mut live, "r", tool(Some("a"), None));
+        append(&mut live, "r", tool(None, None));
+        let first = Projection::new(&live, id, "r", Some(0));
+        assert!(first.live);
+        assert!(matches!(
+            first.parts.as_slice(),
+            [
+                Part::Plan(_),
+                Part::Content("正文"),
+                Part::Process(_, true),
+                Part::Status(..)
+            ]
+        ));
+
+        for target in 1..=3 {
+            append(&mut live, "r", prompt());
+            assert!(!Projection::new(&live, id, "r", Some(target - 1)).live);
+            assert!(Projection::new(&live, id, "r", Some(target)).live);
+            assert!(!Projection::new(&live, id, "r", Some(target + 1)).live);
+        }
+        append(&mut live, "r", tool(Some("a"), Some(true)));
+        append(&mut live, "r", tool(None, Some(false)));
+        append(&mut live, "r", plan("新计划"));
+        let whole = Projection::new(&live, id, "r", None);
+        assert!(whole.live);
+        assert!(matches!(whole.parts.as_slice(),
+            [Part::Content("正文"), Part::Process(_, false), Part::Plan([entry]), Part::Status(..)]
+            if entry.content == "新计划"));
+        append(&mut live, "r", Kind::Plan { entries: vec![] });
+        append(&mut live, "r", tool(Some("b"), Some(true)));
+        append(&mut live, "r", completed());
+
+        // 缺少首条 Prompt 的轮次也从段 0 开始，空白增量不抑制摘要。
+        append(
+            &mut live,
+            "late",
+            Kind::ThoughtDelta {
+                text: "思考".into(),
+            },
+        );
+        append(&mut live, "late", prompt());
+        append(&mut live, "late", Kind::AssistantDelta { text: " ".into() });
+        append(&mut live, "late", completed());
+        live.active_mut().unwrap().session.status = SessionStatus::Completed;
+
+        let mut replay = ConsoleState::load(&rt).unwrap();
+        replay.select(&rt, id).unwrap();
+        assert_eq!(
+            live.active().unwrap().events(),
+            replay.active().unwrap().events()
+        );
+        for console in [&live, &replay] {
+            let first = Projection::new(console, id, "r", Some(0));
+            let [Part::Plan([entry]), Part::Content("正文"), Part::Process(tools, false)] =
+                first.parts.as_slice()
+            else {
+                panic!("首段应保留独立计划、正文和跨段完成的工具");
+            };
+            assert_eq!(entry.content, "第一段");
+            assert_eq!(tools.len(), 2);
+            assert!(matches!(
+                tools[0].kind,
+                Kind::ToolCall { ok: Some(true), .. }
+            ));
+            assert!(matches!(
+                tools[1].kind,
+                Kind::ToolCall {
+                    ok: Some(false),
+                    ..
+                }
+            ));
+            for segment in [1, 2, 4] {
+                assert!(Projection::new(console, id, "r", Some(segment))
+                    .parts
+                    .is_empty());
+            }
+            let last = Projection::new(console, id, "r", Some(3));
+            assert_eq!(last.changed_files(), ["a.rs"]);
+            assert!(matches!(
+                last.parts.as_slice(),
+                [Part::Process([_], false), Part::Files(_)]
+            ));
+            assert!(matches!(
+                Projection::new(console, id, "r", None).parts.as_slice(),
+                [
+                    Part::Content("正文"),
+                    Part::Process(_, false),
+                    Part::Process(_, false),
+                    Part::Files(_)
+                ]
+            ));
+            assert!(matches!(
+                Projection::new(console, id, "late", Some(0))
+                    .parts
+                    .as_slice(),
+                [Part::Process(_, false)]
+            ));
+            assert!(matches!(
+                Projection::new(console, id, "late", Some(1))
+                    .parts
+                    .as_slice(),
+                [Part::Content("摘要"), Part::Files(_)]
+            ));
+        }
+    }
+
+    #[test]
     fn projected_files_bind_to_each_session_without_focus_fallback() {
         use tether_core::{AccessMode, SessionOrigin, SqliteStore, TetherRuntime};
         let rt =
@@ -987,14 +1186,14 @@ diff --git a/demo.rs b/demo.rs
         let mut console = ConsoleState::load(&rt).unwrap();
         console.select(&rt, &sessions[0].id).unwrap();
         for (session, dir) in sessions.iter().zip(&dirs) {
-            let turn = Projection::new(&console, &session.id, "request");
+            let turn = Projection::new(&console, &session.id, "request", None);
             assert_eq!(
                 turn.workspace,
                 Some(dir.path().canonicalize().unwrap().as_path())
             );
             assert!(matches!(turn.file_source,FileSource::Session(id) if id.as_ref()==session.id));
         }
-        let missing = Projection::new(&console, "deleted", "request");
+        let missing = Projection::new(&console, "deleted", "request", None);
         assert!(
             missing.workspace.is_none() && matches!(missing.file_source, FileSource::Unavailable)
         );
