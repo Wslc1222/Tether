@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Tether Logo">
+  <defs>
+    <linearGradient id="tether-bg" x1="56" y1="56" x2="968" y2="968" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#29364A" />
+      <stop offset="100%" stop-color="#121724" />
+    </linearGradient>
+  </defs>
+
+  <rect x="56" y="56" width="912" height="912" rx="208" ry="208" fill="url(#tether-bg)" stroke="rgba(199, 219, 247, 0.18)" stroke-width="4" />
+
+  <g fill="none" stroke="#8FF2DE" stroke-width="66" stroke-linecap="round">
+    <circle cx="512" cy="319" r="73" />
+    <line x1="512" y1="392" x2="512" y2="704" />
+    <path d="M 320 555 C 320 754 704 754 704 555" />
+  </g>
+
+  <g fill="#8FF2DE">
+    <circle cx="320" cy="555" r="48" />
+    <circle cx="704" cy="555" r="48" />
+  </g>
+</svg>
