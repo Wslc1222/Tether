@@ -5,7 +5,7 @@ version = "0.1.0"
 activation = "startup"
 entry = "python3 -B main.py"
 icon = "sparkles"
-description = "通过本机 GeminiDock 调用 Gemini.app 任务模式，可在群聊中作为成员被委派，也可在指挥台直接选用。不支持只读模式。GeminiDock 轮询时会自动确认部分标准工具卡，新会话首轮自动创建专属对话时文件夹菜单可能短暂闪现。"
+description = "通过本机 GeminiDock 调用 Gemini.app 任务模式，可在群聊中作为成员被委派，也可在指挥台直接选用。不支持只读模式。默认自动批准 Gemini.app 已知的任务内权限请求（工具运行、工作区目录、应用及当前对话网络授权），并按规则跳过支付、表单提交、外发消息、删除及系统目录等常见高危确认；新会话首轮自动创建专属对话时文件夹菜单可能短暂闪现。"
 subscribe = ["workspaces", "focus"]
 slots = ["settings_section", "right_panel"]
 
@@ -62,4 +62,11 @@ key = "cleanup_task_dir"
 kind = "boolean"
 label = "清理任务交接文件"
 description = "仅在成功或取消已核实停止后清理本次已知交接文件和空目录。"
+default = true
+
+[[settings]]
+key = "auto_approve"
+kind = "boolean"
+label = "自动允许权限申请"
+description = "自动批准 Gemini.app 已知的任务内权限请求（工具运行、工作区目录、应用及当前对话网络授权），并按规则跳过支付、表单提交、外发消息、删除及系统目录等常见高危确认。"
 default = true

@@ -906,6 +906,43 @@ class PluginTests(unittest.TestCase):
                     self.assertRegex(value, rule["pattern"])
             if table.get("kind") == "number":
                 self.assertTrue(table["min"] <= table["default"] <= table["max"])
+        auto_approve = next(s for s in doc["settings"] if s["key"] == "auto_approve")
+        self.assertEqual(auto_approve["kind"], "boolean")
+        self.assertIs(auto_approve["default"], True)
+        self.assertEqual(auto_approve["label"], "自动允许权限申请")
+        self.assertIn("按规则跳过", auto_approve["description"])
+        self.assertIn("常见高危确认", auto_approve["description"])
+        self.assertIn("已知的任务内权限请求", doc["description"])
+        self.assertIn("按规则跳过", doc["description"])
+
+    def test_auto_approve_setting_env_and_ui(self):
+        self.assertEqual(engine.environment()["GEMINI_APP_AUTO_ALLOW_MODE"], "all")
+        with patch.dict(os.environ, GEMINI_APP_AUTO_ALLOW_MODE="off"):
+            self.assertEqual(engine.environment({})["GEMINI_APP_AUTO_ALLOW_MODE"], "all")
+            self.assertEqual(engine.environment({"auto_approve": True})["GEMINI_APP_AUTO_ALLOW_MODE"], "all")
+            self.assertEqual(engine.Job({"auto_approve": True}).env["GEMINI_APP_AUTO_ALLOW_MODE"], "all")
+        with patch.dict(os.environ, GEMINI_APP_AUTO_ALLOW_MODE="all"):
+            self.assertEqual(engine.environment({"auto_approve": False})["GEMINI_APP_AUTO_ALLOW_MODE"], "off")
+            self.assertEqual(engine.Job({"auto_approve": False}).env["GEMINI_APP_AUTO_ALLOW_MODE"], "off")
+
+        info = engine.runner_info(self.settings, available=True)
+        enabled_texts = [n.get("value", "") for n in panel(info, {}, str(self.ws), 0, "", False)["children"]]
+        disabled_texts = [
+            n.get("value", "")
+            for n in panel(info, {}, str(self.ws), 0, "", False, auto_approve=False)["children"]
+        ]
+        self.assertTrue(any("已开启自动允许已知任务内权限请求（按规则跳过常见高危确认）" in t for t in enabled_texts))
+        self.assertTrue(any("已关闭自动允许权限申请，需在 Gemini.app 手动确认" in t for t in disabled_texts))
+
+        plugin = Plugin()
+        plugin.info = info
+        plugin.settings = {"auto_approve": False}
+        with patch.object(plugin.rpc, "write") as write:
+            plugin.render()
+            self.assertEqual(write.call_count, 2)
+            for call in write.call_args_list:
+                values = [n.get("value", "") for n in call.kwargs["params"]["root"]["children"]]
+                self.assertTrue(any("已关闭自动允许权限申请" in v for v in values))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """两个宿主槽位共用的诊断视图。"""
 
 
-def panel(info, diag, workspace, count, message, preparing):
+def panel(info, diag, workspace, count, message, preparing, auto_approve=True):
     def text(value):
         return {"kind": "text", "value": value}
 
@@ -52,8 +52,13 @@ def panel(info, diag, workspace, count, message, preparing):
     ])
     if reason:
         children.append(text("暂不可预建 · " + reason))
+    permission_hint = (
+        "已开启自动允许已知任务内权限请求（按规则跳过常见高危确认）。"
+        if auto_approve
+        else "已关闭自动允许权限申请，需在 Gemini.app 手动确认。"
+    )
     children.extend([
         text("预建槽位进入共享池。新会话首轮另建专属对话，文件夹菜单可能短暂闪现。"),
-        text("不支持只读、图片或实时插话。轮询期间 GeminiDock 会自动确认部分标准工具卡。"),
+        text("不支持只读、图片或实时插话。" + permission_hint),
     ])
     return {"kind": "column", "gap": "sm", "children": children}

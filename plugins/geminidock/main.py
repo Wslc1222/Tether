@@ -78,7 +78,8 @@ class Plugin:
 
     def render(self):
         root = panel(self.info, self.diag, self.workspace, len(self.turns),
-                     self.message, self.preparing)
+                     self.message, self.preparing,
+                     auto_approve=bool(self.settings.get("auto_approve", True)))
         for slot in ("settings_section", "right_panel"):
             self.rpc.write(event="ui.render", params=dict(slot=slot, root=root))
 

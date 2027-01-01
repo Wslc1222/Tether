@@ -109,13 +109,15 @@ def runner_info(settings, path=None, available=False):
                 model_display_names={"auto": "跟随当前模型"})
 
 
-def environment():
+def environment(settings=None):
     env = os.environ.copy()
     for name in ("RUN_ALLOW_FOLDER_MENU", "RUN_ALLOW_OPEN_PANEL", "DEFAULT_MODEL",
                  "BRIEF_FIRST_LINE", "STEER_FILE", "ACTIVITY_FILE"):
         env.pop("GEMINI_APP_" + name, None)
+    auto_approve = True if settings is None else bool(settings.get("auto_approve", True))
     env.update(GEMINI_APP_QUALITY_GATE="0", GEMINI_APP_RUN_DISABLE_AUTO_RESTART="1",
-               GEMINI_APP_RUN_RESERVE_SEC="31536000")
+               GEMINI_APP_RUN_RESERVE_SEC="31536000",
+               GEMINI_APP_AUTO_ALLOW_MODE="all" if auto_approve else "off")
     raw_budget = env.get("GEMINI_APP_STOP_BUDGET_SEC")
     if raw_budget is None:
         env["GEMINI_APP_STOP_BUDGET_SEC"] = str(CLI_STOP_BUDGET)
@@ -143,7 +145,7 @@ class Job:
     """同一作业串行运行命令。取消线程负责发信号，工作线程负责回收。"""
     def __init__(self, settings):
         self.settings = settings
-        self.env = environment()
+        self.env = environment(settings)
         self.lock = threading.Lock()
         self.cancelled = False
         self.stop_deadline = None
