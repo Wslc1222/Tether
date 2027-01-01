@@ -428,9 +428,6 @@ class Turn(Job):
         self.root = self.workspace / ".gemini-task"
         self.check_root()
         self.path = binary(self.settings)
-        if not self.cid:
-            self.progress("创建专属对话中")
-            self.cid = self.prepare(self.workspace, self.monitor)
         if self.cancelled:
             return ""
         model = req.get("model") or "auto"
@@ -443,27 +440,15 @@ class Turn(Job):
                                          suffix=".md", delete=False) as brief:
             self.brief = Path(brief.name).resolve()
             brief.write(req["prompt"])
-        args = ["--dir", str(self.workspace), "--brief", str(self.brief), "--conv-id", self.cid,
-                "--timeout", str(self.settings.get("timeout_min", 15)),
-                "--poll", str(self.settings.get("poll_sec", 2))]
+        args = ["--dir", str(self.workspace), "--brief", str(self.brief)]
+        if self.cid:
+            args.extend(["--conv-id", self.cid])
+        else:
+            args.append("--new-conv")
+        args.extend(["--timeout", str(self.settings.get("timeout_min", 15)),
+                     "--poll", str(self.settings.get("poll_sec", 2))])
         if model != "auto":
             args.extend(["--model", model])
-        if not self.reported_cid:
-            # 尽量靠近首次启动复核。上游 prepare-pool 尚不支持原子预留。
-            try:
-                pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
-                entry = pool["conversations"][self.cid]
-                if not isinstance(entry, dict):
-                    raise TypeError("slot entry must be a dict")
-                busy_pid = entry.get("busy_pid", 0)
-                idle = (entry.get("status") == "idle"
-                        and "turns" in entry and type(entry["turns"]) is int and entry["turns"] == 0
-                        and "task_id" in entry and entry["task_id"] == ""
-                        and type(busy_pid) is int and busy_pid == 0)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                raise TaskError("无法核实新槽位状态，已停止派发，请重试") from exc
-            if not idle:
-                raise TaskError("新建的 Gemini.app 对话已被其他任务占用或使用，已停止派发，请重试")
         self.phase = "dispatching"
         self.next_state_poll = 0.0
         self._last_state = {}

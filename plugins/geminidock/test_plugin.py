@@ -81,7 +81,7 @@ elif args[0] == "prepare-pool":
         print("屏幕已锁定 password=private", file=sys.stderr)
         sys.exit(11)
     if mode == "menu":
-        print("menu_empty --dir private")
+        print("menu_empty --dir private", file=sys.stderr)
         sys.exit(13)
     if mode == "silent_failure":
         print("previous_command", file=sys.stderr)
@@ -117,7 +117,15 @@ else:
     (task / ".alive").touch()
     result = task / "result.md"
     result.write_text("不可发送的草稿\nDONE")
-    cid = value("--conv-id")
+    cid = value("--conv-id") if "--conv-id" in args else f"c-{pid}"
+    if mode == "locked":
+        print("屏幕已锁定 password=private", file=sys.stderr)
+        sys.exit(11)
+    if mode == "menu":
+        print("menu_empty --dir private", file=sys.stderr)
+        sys.exit(13)
+    if mode == "unknown":
+        sys.exit(13)
     state = dict(task_id=task.name, pid=pid, dir=str(ws), brief_src=str(brief),
                  result_path=str(result), status="running", conv_id=cid)
     file = root / "tasks" / f"{pid}-{pid}.json"
@@ -268,10 +276,15 @@ class PluginTests(unittest.TestCase):
         self.assertNotIn(reset.cid, ids)
         calls = self.calls()
         prepares = [a for a, _ in calls if a[0] == "prepare-pool"]
-        self.assertEqual(prepares, [["prepare-pool", "--dir", str(self.ws), "--count", "1"]] * 4)
+        self.assertEqual(prepares, [])
         runs = [a for a, _ in calls if a[0] == "--dir"]
-        self.assertCountEqual([a[a.index("--conv-id")+1] for a in runs],
-                              [*ids, turns[0].cid, reset.cid])
+        self.assertEqual(len(runs), 5)
+        new_runs = [a for a in runs if "--new-conv" in a]
+        conv_runs = [a for a in runs if "--conv-id" in a]
+        self.assertEqual(len(new_runs), 4)
+        self.assertTrue(all("--conv-id" not in a for a in new_runs))
+        self.assertEqual(len(conv_runs), 1)
+        self.assertEqual(conv_runs[0][conv_runs[0].index("--conv-id") + 1], turns[0].cid)
         self.assertTrue(all(a[-2:] == ["--model", "Neon"] for a in runs[:3]))
         self.assertNotIn("--model", runs[-1])
         for _, env in calls:
@@ -298,7 +311,8 @@ class PluginTests(unittest.TestCase):
             if mode == "unhealthy":
                 self.assertIn("重置会话", t.events[-1]["message"])
                 self.assertFalse(any(e["type"] == "external_session_id" for e in t.events))
-        self.assertEqual(len(self.calls()), 4)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertTrue(all("--new-conv" in a for a, _ in self.calls()))
 
     def test_error_origin_and_redaction(self):
         for mode, detail, advice in (
@@ -355,15 +369,18 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(engine.sanitize_error_detail(
             "Cookie: private\n  more\n\x1b[31m屏幕\t已锁定\x1b[0m"), "屏幕 已锁定")
 
-    def test_claimed_slot_never_dispatched_or_reported(self):
-        modes = ("busy", "used", "taken", "empty_slot", "unknown_status",
-                 "missing_turns", "bool_turns", "missing_task_id", "busy_pid_nonzero")
-        for mode in modes:
-            with self.subTest(mode=mode):
-                turn = self.run_turn(mode, "failed")
-                self.assertIn("其他任务", turn.events[-1]["message"])
-                self.assertFalse(any(e["type"] == "external_session_id" for e in turn.events))
-        self.assertEqual([a[0] for a, _ in self.calls()], ["prepare-pool"] * len(modes))
+    def test_manual_prepare_pool_and_error(self):
+        job = engine.Job(self.settings)
+        job.path = self.settings["binary_path"]
+        cid = job.prepare(self.ws)
+        self.assertTrue(cid.startswith("c-"))
+        with patch.dict(os.environ, STUB_MODE="unknown"):
+            unknown_job = engine.Job(self.settings)
+            unknown_job.path = self.settings["binary_path"]
+            with self.assertRaises(engine.TaskError) as ctx:
+                unknown_job.prepare(self.ws)
+        self.assertIn("未取得新对话 ID", str(ctx.exception))
+        self.assertEqual([a[0] for a, _ in self.calls()], ["prepare-pool", "prepare-pool"])
 
     def test_binding_only_after_owned_running_state(self):
         turn = self.turn()
@@ -431,8 +448,8 @@ class PluginTests(unittest.TestCase):
                 self.assertIn("已保留任务目录", turn.events[-2]["summary"])
                 self.assertFalse(turn.brief.exists())
 
-    def test_cancel_allocation_running_verified_unverified_and_kill(self):
-        for mode in ("allocating", "verified", "queued13", "exit13", "missing130", "unverified",
+    def test_cancel_running_verified_unverified_and_kill(self):
+        for mode in ("verified", "queued13", "exit13", "missing130", "unverified",
                      "kill", "legacy13", "sending", "maybe_sent", "stop_failed"):
             with self.subTest(mode=mode):
                 self.warnings.clear()
@@ -446,11 +463,9 @@ class PluginTests(unittest.TestCase):
                 thread.join(3)
                 self.assertEqual(turn.events[-1]["type"], "cancelled")
                 self.assertEqual(sum(e["type"] == "cancelled" for e in turn.events), 1)
-                if mode in ("allocating", "queued13"):
+                if mode == "queued13":
                     self.assertFalse(any(e["type"] == "external_session_id" for e in turn.events))
-                if mode == "allocating":
-                    self.assertIsNone(turn.brief)
-                elif mode in ("queued13", "verified"):
+                if mode in ("queued13", "verified"):
                     self.assertTrue(turn.verified)
                     self.assertFalse(turn.task.exists())
                     self.assertFalse(self.warnings)
@@ -463,6 +478,8 @@ class PluginTests(unittest.TestCase):
                     self.assertEqual((warning["type"], warning["status"]), ("tool_call", "failed"))
                     self.assertIn("Gemini.app 未能核实已停止，已保留任务目录供核对。", warning["summary"])
                     self.assertEqual(warning["summary"].count("Gemini.app"), 1)
+        self.assertTrue(all("--new-conv" in a for a, _ in self.calls()))
+        self.assertFalse(any(a[0] == "prepare-pool" for a, _ in self.calls()))
 
     def test_heartbeat_and_timeouts(self):
         turn = self.run_turn("heartbeat")
@@ -472,8 +489,11 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(any("运行中 · 0m08s" in e["summary"] for e in progress))
         self.assertEqual(progress[-1]["status"], "completed")
         self.assertTrue(any(e["type"] == "activity" for e in turn.events))
-        with patch.object(engine, "ALLOCATE_TIMEOUT", .3):
-            self.run_turn("allocating", "failed")
+        with patch.object(engine, "ALLOCATE_TIMEOUT", .3), patch.dict(os.environ, STUB_MODE="allocating"):
+            job = engine.Job(self.settings)
+            job.path = self.settings["binary_path"]
+            with self.assertRaises(engine.TaskError):
+                job.prepare(self.ws)
         with patch.object(engine, "DISPATCH_TIMEOUT", .4):
             dispatch = self.run_turn("dispatch", "failed", external_session_id="existing")
             self.assertIn("派发超时", dispatch.events[-1]["message"])
